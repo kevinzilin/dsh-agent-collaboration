@@ -99,6 +99,81 @@ export function normalizeJobs(data) {
     seen.add(job.jobId); return true;
   });
 }
+// Host input defines an explicit starting job/scope, not a perpetual pin.
+// Identical notifications are replays: the protocol has no invocation identity.
+export function updateJobSelection(state = {}, action, jobs = []) {
+  const next = { selected: '', requestedJob: '', lastHostJob: '', origin: 'initial', mode: 'auto', suspended: false, pendingJob: '', scopeJob: null, ...state };
+  const choose = (job, origin) => {
+    next.selected = job.jobId; next.scopeJob = job; next.origin = origin; next.pendingJob = '';
+  };
+  if (action.type === 'host') {
+    const jobId = safeText(action.jobId);
+    if (jobId === next.lastHostJob) return next;
+    next.lastHostJob = jobId; next.requestedJob = jobId;
+    if (jobId) next.mode = 'auto';
+  } else if (action.type === 'manual') {
+    const jobId = safeText(action.jobId);
+    choose(jobs.find(job => job.jobId === jobId) || { jobId }, 'manual');
+    next.requestedJob = ''; next.mode = 'fixed'; next.suspended = false;
+  } else if (action.type === 'fixed') {
+    next.mode = 'fixed'; next.requestedJob = ''; next.pendingJob = ''; next.origin = 'manual';
+  } else if (action.type === 'reading') {
+    // Returning to the message bottom does NOT implicitly resume task switching.
+    next.suspended = true;
+  } else if (action.type === 'auto') {
+    next.mode = 'auto'; next.suspended = false; next.origin = 'auto';
+  }
+  if (action.type === 'snapshot' || action.type === 'auto') {
+    const current = jobs.find(job => job.jobId === next.selected);
+    if (current) next.scopeJob = current;
+    if (next.requestedJob) {
+      const requested = jobs.find(job => job.jobId === next.requestedJob);
+      if (requested && !next.suspended) { choose(requested, 'host'); next.requestedJob = ''; }
+      else next.pendingJob = requested?.jobId || '';
+      return next; // Never fall back to a different project while awaiting host intent.
+    }
+    if (!next.selected) {
+      const initial = latestJob(jobs) || jobs[0];
+      if (initial) choose(initial, 'initial');
+    } else {
+      // Only an observed terminal job can yield to a strictly newer related job.
+      // Keep the last known scope even if a partial catalog omits the selected job.
+      const target = newerRelatedJob(jobs, next.scopeJob);
+      next.pendingJob = target?.jobId || '';
+      if (target && next.mode === 'auto' && !next.suspended) choose(target, 'auto');
+    }
+  }
+  return next;
+}
+
+function jobCreatedTime(job) {
+  const value = job?.createdAt;
+  const match = typeof value === 'string' && /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (!match) return NaN;
+  const [, year, month, day] = match, y = Number(year), m = Number(month), d = Number(day);
+  const days = [31, y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (m < 1 || m > 12 || d < 1 || d > days[m - 1]) return NaN;
+  return Date.parse(value);
+}
+export function latestJob(jobs) {
+  return jobs.filter(job => Number.isFinite(jobCreatedTime(job))).reduce((latest, job) => !latest || jobCreatedTime(job) > jobCreatedTime(latest) ? job : latest, null);
+}
+function projectHintKey(cwd) {
+  // Display-only lexical comparison for drive-absolute Windows paths. This is
+  // not filesystem identity or authorization; no realpath, aliases or dot folding.
+  return typeof cwd === 'string' && /^[a-z]:[\\/]/i.test(cwd) ? cwd.replace(/\\/g, '/').toLowerCase() : cwd;
+}
+export function newerRelatedJob(jobs, selected) {
+  // Explicit provenance only; session names never establish a relationship.
+  if (!selected || !['completed', 'failed', 'cancelled'].includes(selected.state) ||
+      !['cwd', 'sourceBackend', 'backend'].every(key => typeof selected[key] === 'string' && selected[key].trim()) ||
+      !Number.isFinite(jobCreatedTime(selected))) return null;
+  return latestJob(jobs.filter(job => job.jobId !== selected.jobId &&
+    projectHintKey(job.cwd) === projectHintKey(selected.cwd) &&
+    ['sourceBackend', 'backend'].every(key => job[key] === selected[key]) &&
+    jobCreatedTime(job) > jobCreatedTime(selected)));
+}
+
 export function stateLabel(state) {
   const labels = { accepted: '已接收', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消', cancelling: '请求取消中', unknown: '未知' };
   return typeof state === 'string' && own(labels, state) ? labels[state] : '未知';
@@ -134,6 +209,32 @@ export function mergePage(current, page, afterSeq, maxEvents = 500) {
 // A new window alone is not a gap and must not erase a previously observed gap.
 export function observationGap(previous = false, job, page, selectionChanged = false) {
   return Boolean((!selectionChanged && previous) || job?.observationGap || page?.gap || page?.observationGap);
+}
+
+// Mirrored in the standalone DSH client; parity-tested without a renderer.
+export function observationNotice(details, gap = false, language = 'zh') {
+  const en = language === 'en', d = details?.schemaVersion === 1 ? details : null;
+  const labels = en ? {
+    overflow: 'Event delivery queue overflow', timeout: 'Event delivery timed out', failed: 'Event delivery failed', drain: 'Event delivery drain budget reached', delivery: 'Event delivery gap', limit: 'Stored event limit reached', journal: 'Incomplete journal tail', owner: 'Execution owner unavailable', truncated: 'Source final reply marked truncated',
+  } : {
+    overflow: '事件交付队列溢出', timeout: '事件交付超时', failed: '事件交付失败', drain: '事件交付排空预算耗尽', delivery: '事件交付缺口', limit: '持久事件数量或大小达到上限', journal: '日志尾部不完整', owner: '执行 owner 已不可用', truncated: '源最终回复已标记截断',
+  };
+  const codeLabels = { SINK_OVERFLOW: labels.overflow, EVENT_SINK_OVERFLOW: labels.overflow, SINK_TIMEOUT: labels.timeout, EVENT_SINK_TIMEOUT: labels.timeout, SINK_ERROR: labels.failed, EVENT_SINK_FAILED: labels.failed, EVENT_SINK_DRAIN_LIMIT: labels.drain, EVENT_DELIVERY_GAP: labels.delivery, EVENT_LIMIT: labels.limit, INCOMPLETE_JOURNAL: labels.journal, OWNER_UNAVAILABLE: labels.owner, SOURCE_TRUNCATED: labels.truncated };
+  const lines = [], seen = new Set();
+  for (const reason of Array.isArray(d?.reasons) ? d.reasons.slice(0, 8) : []) {
+    if (!Object.prototype.hasOwnProperty.call(codeLabels, reason?.code) || seen.has(reason.code)) continue;
+    seen.add(reason.code);
+    const count = Number.isSafeInteger(reason.droppedEvents) && reason.droppedEvents >= 0 ? reason.droppedEvents : null;
+    lines.push(`${codeLabels[reason.code]} (${reason.code}) · ${count === null ? (en ? 'dropped count not recorded' : '丢弃数量未记录') : (en ? `${count} events reported dropped` : `记录丢弃 ${count} 条事件`)}${reason.deliveryUncertain === true ? (en ? ' · delivery uncertain' : ' · 交付状态不确定') : ''}`);
+  }
+  if ((gap || d?.sourceGap) && (!seen.size || d?.reasonUnknown)) lines.push(en ? 'Observation gap: reason not recorded. This does not mean the task failed.' : '观测存在缺口：具体原因未记录，不表示任务失败。');
+  if (gap || d?.sourceGap) lines.push(en ? 'Stored event history may be incomplete; reading again cannot restore missing source events.' : '已存事件历史可能不完整；重新读取不会补回源端缺失事件。');
+  if (d?.final?.availability === 'independently_saved') {
+    const count = Number.isSafeInteger(d.final.characters) && d.final.characters >= 0 ? (en ? ` (${d.final.characters} UTF-16 units)` : `（${d.final.characters} 个 UTF-16 字符单元）`) : '';
+    lines.push((en ? 'Final reply independently saved' : '最终回复已独立保存') + count + (d.final.sourceTruncated === false ? (en ? '; source not marked truncated.' : '；源结果未标记截断。') : d.final.sourceTruncated === true ? (en ? '; source marked truncated.' : '；源结果已标记截断。') : (en ? '; source truncation unknown.' : '；源截断状态未知。')));
+  } else if (gap || d?.sourceGap) lines.push(en ? 'Independent final reply not confirmed; task state alone is not evidence.' : '尚未确认独立最终回复；不能仅凭任务状态推断。');
+  if (d?.snapshotRetention) lines.push(en ? 'Stored snapshot retains a window only; this is separate from source delivery gaps.' : '存储快照仅保留窗口；与源端事件交付缺口分开判断。');
+  return lines.join('\n');
 }
 
 // Mirrored in the standalone DSH client; parity-tested without a renderer.
@@ -201,7 +302,7 @@ export function eventView(event) {
   const labels = { 'request.accepted': '请求已接收', 'job.running': '开始执行', 'job.cancelling': '请求取消中', 'job.completed': '执行完成', 'job.failed': '执行失败', 'job.cancelled': '已取消', 'job.unknown': '状态未知', 'tool.started': '工具开始', 'tool.updated': '工具更新', 'tool.completed': '工具完成', 'tool.failed': '工具失败', 'observation.gap': '观测缺口' };
   return { seq: event.seq, jobId: safeText(event.jobId), kind: conversation ? 'conversation' : 'activity', type,
     role: event.actor?.role === 'user' ? '用户' : conversation ? '助手' : (labels[type] || type),
-    text: (conversation ? safeText(payload.text) : [safeText(event.toolCallId) ? `工具 ${event.toolCallId}` : '', safeText(payload.reason), safeText(payload.state), safeText(payload.toolKind), safeText(payload.status), Number.isInteger(payload.exitCode) ? `退出码 ${payload.exitCode}` : ''].filter(Boolean).join(' · ')) || '无公开详情',
+    text: (type === 'observation.gap' ? observationNotice({ schemaVersion: 1, reasons: [payload] }, true).split('\n')[0] : conversation ? safeText(payload.text) : [safeText(event.toolCallId) ? `工具 ${event.toolCallId}` : '', safeText(payload.reason), safeText(payload.state), safeText(payload.toolKind), safeText(payload.status), Number.isInteger(payload.exitCode) ? `退出码 ${payload.exitCode}` : ''].filter(Boolean).join(' · ')) || '无公开详情',
     time: safeText(event.occurredAt), messageId: safeText(event.messageId),
   };
 }

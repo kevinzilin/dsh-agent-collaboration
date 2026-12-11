@@ -36,6 +36,17 @@ test('owner reads complete public desktop schema without changing any old file/s
   assert.deepEqual(await readFile(path), before); assert.equal(await readFile(join(jobs, 'jobs.lock'), 'utf8'), 'owner lock');
   assert.deepEqual((await owner.list()).jobs, [view]);
 });
+test('desktop snapshot retention is not source loss and synthesized messages never prove independent final', async t => {
+  const { owner, save, job } = await setup(t);
+  const initial = (await owner.status(job.jobId)).observationDetails;
+  assert.equal(initial.snapshotRetention, true); assert.equal(initial.sourceGap, false);
+  assert.deepEqual(initial.final, { availability: 'unknown', sourceTruncated: null, characters: null });
+  await save({ ...job, gap: true });
+  const details = (await owner.events({ jobId: job.jobId })).observationDetails;
+  assert.equal(details.sourceGap, true); assert.equal(details.reasonUnknown, true); assert.deepEqual(details.reasons, []);
+  assert.equal(details.final.availability, 'unknown');
+});
+
 test('owner never guesses source from session namespace and keeps unknown/nonterminal stored state unchanged', async t => {
   const { owner, save, job } = await setup(t);
   await save({ ...job, state: 'unknown', sessionId: 'agy-synthetic', clientId: 'other-client' });

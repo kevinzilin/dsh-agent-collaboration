@@ -26,5 +26,5 @@ test('host desktop schema source fields/reset/full text are read only through ac
 test('apply uses explicit separate owner desktop root and registers only read endpoints', () => {
   const registered = [], effects = []; const ctx = { connection: { fetch: { register: route => registered.push(route.path) } }, effect: fn => { effects.push(fn); fn(); } };
   apply(ctx, { root: join(tmpdir(), 'not-created-core'), desktopJobsRoot: join(tmpdir(), 'not-created-desktop') });
-  assert.deepEqual(registered, ['/api/collaboration-monitor/list', '/api/collaboration-monitor/events', '/api/collaboration-monitor/text']); assert.equal(effects.length, 3);
+  assert.deepEqual(registered, ['/api/collaboration-monitor/list', '/api/collaboration-monitor/events', '/api/collaboration-monitor/text', '/api/collaboration-monitor/conversation', '/api/collaboration-monitor/result']); assert.equal(effects.length, 6);
 });

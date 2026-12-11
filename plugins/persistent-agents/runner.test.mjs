@@ -109,7 +109,7 @@ test('wire error codes survive legacy and stream exits; invalid flags never exec
     });
     assert.equal(stream?frames[0].error.code:frames[0].code,code);
   }
-  for(const patch of [{stream:'true'},{stream:1},{stream:true,action:'ensure'},{onEvent:{}},{signal:{}}]) {
+  for(const patch of [{stream:'true'},{stream:1},{stream:true,action:'ensure'},{onEvent:{}},{onEvents:{}},{onEvents:null},{signal:{}}]) {
     const frames=[];
     assert.equal(await handleRequest(JSON.stringify({...base,action:'send',prompt:'hi',...patch}),{
       write:f=>frames.push(f),withSessionLock:()=>assert.fail('must not acquire lock'),

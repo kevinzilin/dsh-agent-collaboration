@@ -4,6 +4,7 @@ import { realpath, stat } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { createStore, fault, alive, terminal } from './store.mjs';
 import { projectEvent, projectResult, publicText, publicError } from './projection.mjs';
+import { summarizeSnapshot } from './observation-details.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const now = () => new Date().toISOString();
@@ -113,26 +114,80 @@ export function createCollaborationService({ root, execute, trustedContext = {} 
     return job;
   }
   async function drive(input, jobId, control) {
-    let drain = Promise.resolve();
-    let persistenceFailed = false;
-    const onEvent = raw => {
-      const projected = projectEvent(raw);
-      if (!projected || closed) return Promise.resolve();
-      // Serialize callback writes even when an adapter doesn't await onEvent.
-      drain = drain.then(() => mutate(jobId, async snapshot => {
-        if (terminal(snapshot.job.state)) return;
-        if (snapshot.events.length >= 20000 || snapshot.validBytes >= 32 * 1024 * 1024) {
-          if (!snapshot.job.observationGap) {
-            const job = { ...snapshot.job, observationGap: true };
-            await store.append(jobId, { job, events: [event(job, snapshot.events.length + 1, 'observation.gap', { reason: 'Event limit reached; detailed events stopped. Final result remains separate.' })] });
-          }
-          return;
+    const queue = [];
+    const settled = Promise.resolve();
+    let drain = settled, worker = null, queuedBytes = 0, admitted = 0;
+    let persistenceFailed = false, intakeClosed = false, collectionLimited = false;
+    let collectionFailure;
+    const failCollection = code => {
+      collectionFailure ??= fault(code, 'Public event collection failed; outcome requires reconciliation.');
+      persistenceFailed = true; intakeClosed = true;
+      queue.length = 0; queuedBytes = 0; admitted = 0;
+      control.abort();
+    };
+    async function flush() {
+      // The worker's own finally clears ownership synchronously with loop exit:
+      // a chained .finally() leaves a microtask window that can strand new input.
+      try {
+        // Coalesce synchronous legacy callbacks without a Promise per event.
+        await new Promise(resolve => setImmediate(resolve));
+        while (queue.length && !persistenceFailed) {
+        const batch = []; let bytes = 0;
+        while (queue.length && batch.length < 256) {
+          if (batch.length && bytes + queue[0].size > 256 * 1024) break;
+          const item = queue.shift(); batch.push(item.projected); bytes += item.size;
         }
-        const { role, ...fields } = projected;
-        await store.append(jobId, { events: [event(snapshot.job, snapshot.events.length + 1, fields.kind, fields.payload, { ...fields, actor: { backend: snapshot.job.backend, role } })] });
-      })).catch(() => { persistenceFailed = true; control.abort(); });
+        await mutate(jobId, async snapshot => {
+          if (terminal(snapshot.job.state) || closed) return;
+          const events = []; let estimatedBytes = snapshot.validBytes;
+          for (const projected of batch) {
+            if (snapshot.events.length + events.length >= 20000 || estimatedBytes >= 32 * 1024 * 1024) { collectionLimited = true; break; }
+            const { role, ...fields } = projected;
+            const item = event(snapshot.job, snapshot.events.length + events.length + 1, fields.kind, fields.payload, { ...fields, actor: { backend: snapshot.job.backend, role } });
+            events.push(item);
+            // Conservative per-item JSONL overhead bounds a batch crossing the
+            // byte limit to one bounded event, never an entire batch overshoot.
+            estimatedBytes += Buffer.byteLength(JSON.stringify({ schemaVersion: 1, events: [item] })) + 1;
+          }
+          let job;
+          if (collectionLimited) {
+            job = { ...snapshot.job, observationGap: true };
+            events.push(event(job, snapshot.events.length + events.length + 1, 'observation.gap', { reason: 'Event limit reached; detailed events stopped. Final result remains separate.' }));
+          }
+          if (events.length) await store.append(jobId, { ...(job ? { job } : {}), events });
+        });
+        queuedBytes -= bytes; admitted -= batch.length;
+        if (collectionLimited) { queue.length = 0; queuedBytes = 0; admitted = 0; break; }
+        // The cross-process store retries contention every 10ms. setImmediate
+        // alone lets a hot writer repeatedly reacquire before those timers fire;
+        // leave a retry window after EVERY batch, including awaited producers.
+        await new Promise(resolve => setTimeout(resolve, 12));
+      }
+      if (collectionFailure) throw collectionFailure;
+      } catch (error) { failCollection(error?.code ?? 'EVENT_PERSISTENCE_FAILED'); throw collectionFailure; }
+      finally { worker = null; }
+    }
+    const onEvents = rawEvents => {
+      if (intakeClosed || collectionLimited || closed) return drain;
+      if (!Array.isArray(rawEvents)) failCollection('EVENT_COLLECTION_INVALID');
+      for (const raw of Array.isArray(rawEvents) ? rawEvents : []) {
+        const projected = projectEvent(raw);
+        if (!projected) continue;
+        const size = Buffer.byteLength(JSON.stringify(projected));
+        if (admitted >= 2048 || queuedBytes + size > 4 * 1024 * 1024) { failCollection('EVENT_COLLECTION_OVERFLOW'); break; }
+        queue.push({ projected, size }); queuedBytes += size; admitted++;
+      }
+      if (!worker && (queue.length || collectionFailure)) {
+        worker = flush();
+        drain = worker;
+        // Non-awaiting adapters must not produce unhandled rejections. This
+        // observer does not swallow failure for callers awaiting the durable ack.
+        drain.catch(() => {});
+      }
       return drain;
     };
+    const onEvent = raw => onEvents([raw]);
+    const finishEvents = async () => { intakeClosed = true; await drain; };
     let timer;
     try {
       const job = await mutate(jobId, async snapshot => {
@@ -151,12 +206,12 @@ export function createCollaborationService({ root, execute, trustedContext = {} 
         if (polling) return;
         polling = true;
         try { const snapshot = await store.read(jobId); if (snapshot.job.state === 'cancelling' || terminal(snapshot.job.state)) control.abort(); }
-        catch { persistenceFailed = true; control.abort(); }
+        catch { failCollection('EVENT_PERSISTENCE_FAILED'); }
         finally { polling = false; }
       }, 50);
       timer.unref?.();
-      const output = await execute(clone(input), { signal: control.signal, onEvent });
-      await drain;
+      const output = await execute(clone(input), { signal: control.signal, onEvent, onEvents });
+      await finishEvents();
       await mutate(jobId, async snapshot => {
         if (terminal(snapshot.job.state)) return;
         if (persistenceFailed) return transition(snapshot, 'unknown', { answer: '', limitations: ['Public event persistence failed; outcome requires reconciliation.'] });
@@ -173,12 +228,13 @@ export function createCollaborationService({ root, execute, trustedContext = {} 
         return transition(snapshot, 'completed', projectResult(output));
       });
     } catch (error) {
-      await drain;
+      intakeClosed = true;
+      await drain.catch(() => {});
       try {
         await mutate(jobId, snapshot => {
           if (terminal(snapshot.job.state)) return;
           const uncertain = control.signal.aborted || persistenceFailed || uncertainError(error);
-          return transition(snapshot, uncertain ? 'unknown' : 'failed', { ...projectResult({ eventWarning: error?.details?.eventWarning, eventGap: error?.details?.eventGap, traceWarning: error?.details?.traceWarning }), answer: '', error: publicError(error), limitations: uncertain ? ['Execution or cancellation outcome is unconfirmed; channel remains blocked.'] : [] });
+          return transition(snapshot, uncertain ? 'unknown' : 'failed', { ...projectResult({ eventWarning: error?.details?.eventWarning, eventGap: error?.details?.eventGap, traceWarning: error?.details?.traceWarning }), answer: '', error: publicError(error), limitations: uncertain ? [persistenceFailed ? 'Public event collection or persistence failed; outcome requires reconciliation and channel remains blocked.' : 'Execution or cancellation outcome is unconfirmed; channel remains blocked.'] : [] });
         });
       } catch { /* Journal remains pending; a subsequent read/restart must reconcile. */ }
     } finally { clearInterval(timer); active.delete(jobId); }
@@ -313,6 +369,7 @@ export function createCollaborationReader({ root } = {}) {
       job.observationNote = snapshot.tail ? 'Incomplete journal tail; read-only observation did not repair it.' : 'Owner PID is gone; read-only observation did not reconcile the journal.';
       if (!terminal(job.state) || (snapshot.tail && job.backend === 'dsh')) job.state = 'unknown';
     }
+    job.observationDetails = summarizeSnapshot(snapshot, job);
     return job;
   };
   return {
@@ -331,16 +388,23 @@ export function createCollaborationReader({ root } = {}) {
     async list({ limit = 50, offset = 0 } = {}) {
       integer(offset, 0, 10000, 'offset');
       integer(limit, 1, 500, 'limit');
-      const jobs = [];
-      for (const id of await store.ids()) jobs.push(observed(await store.read(id)));
+      const jobs = []; let unavailableCount = 0;
+      // A monitor can show healthy records without weakening execution admission.
+      // status/events/assertChannelIdle remain strict; no journal is repaired here.
+      for (const id of await store.ids()) {
+        try { jobs.push(observed(await store.read(id))); }
+        catch { unavailableCount++; }
+      }
       jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.jobId.localeCompare(a.jobId));
-      return { jobs: jobs.slice(offset, offset + limit), hasMore: jobs.length > offset + limit };
+      return { jobs: jobs.slice(offset, offset + limit), hasMore: jobs.length > offset + limit,
+        ...(unavailableCount ? { partial: true, unavailableCount } : {}) };
     },
     async events({ jobId, afterSeq = 0, limit = 100 } = {}) {
       integer(afterSeq, 0, Number.MAX_SAFE_INTEGER, 'afterSeq'); integer(limit, 1, 500, 'limit');
       const snapshot = await store.read(jobId);
       const events = snapshot.events.filter(e => e.seq > afterSeq).slice(0, limit);
-      return { events, nextSeq: events.at(-1)?.seq ?? afterSeq, hasMore: snapshot.events.length > (events.at(-1)?.seq ?? afterSeq), gap: observed(snapshot).observationGap === true };
+      const job = observed(snapshot);
+      return { events, nextSeq: events.at(-1)?.seq ?? afterSeq, hasMore: snapshot.events.length > (events.at(-1)?.seq ?? afterSeq), gap: job.observationGap === true, observationDetails: job.observationDetails };
     },
     async result(jobId) { const snapshot = await store.read(jobId); return { jobId, state: observed(snapshot).state, result: clone(snapshot.result) }; },
   };

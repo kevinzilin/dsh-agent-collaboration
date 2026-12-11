@@ -358,7 +358,7 @@ test('sync throw and async rejection sinks report gaps without failing generatio
   for(const onEvent of [()=>{throw Error('PRIVATE sink failure');},async()=>{throw Error('PRIVATE sink failure');}]) {
     const f=fixture();const result=await sharedSend({...input,onEvent},f.dependencies);
     assert.equal(result.ok,true);assert.equal(result.eventGap.code,'EVENT_SINK_FAILED');
-    assert.ok(result.eventGap.droppedEvents>0);assert.ok(result.eventWarning);
+    assert.equal(result.eventGap.droppedEvents,null);assert.ok(result.eventWarning);
     assert.equal(JSON.stringify(result).includes('PRIVATE'),false);
   }
 });
@@ -371,16 +371,54 @@ test('never-settling and late-rejecting sinks have bounded drain and no unhandle
   await new Promise(resolve=>setImmediate(resolve));
 });
 test('bounded sink overflow is explicit and failure details preserve gaps',async()=>{
-  const events=Array.from({length:600},()=>({type:'text_delta',stream:'output',tag:'agent_message_chunk',text:'x'.repeat(4096)}));
+  const events=Array.from({length:10},()=>({type:'text_delta',stream:'output',tag:'agent_message_chunk',text:'x'.repeat(900000)}));
   const f=fixture({events});
-  const result=await sharedSend({...input,onEvent:()=>new Promise(()=>{})},{...f.dependencies,sinkTimeoutMs:20});
-  assert.equal(result.eventGap.code,'EVENT_SINK_OVERFLOW');assert.ok(result.eventGap.droppedEvents>0);
+  const result=await sharedSend({...input,onEvent:()=>new Promise(()=>{})},{...f.dependencies,sinkTimeoutMs:100});
+  assert.equal(result.eventGap.code,'EVENT_SINK_OVERFLOW');assert.equal(result.eventGap.droppedEvents,null);
   const g=fixture({status:(n,s)=>n===2?{...s,backendSessionId:'changed'}:s});
   await assert.rejects(sharedSend({...input,onEvent:()=>Promise.reject(Error('sink'))},g.dependencies),e=>{
     assert.equal(e.code,'SESSION_MISMATCH');assert.equal(e.details.eventGap.code,'EVENT_SINK_FAILED');return true;
   });
 });
 
+test('event-count overflow counts known rejected events without inventing uncertain loss',async()=>{
+  const gate=deferred(),seen=[];
+  const events=Array.from({length:17000},(_,i)=>({type:'text_delta',stream:'output',tag:'agent_message_chunk',text:`${i},`}));
+  const f=fixture({events,status:(n,s)=>{if(n===2)gate.resolve();return s;}});
+  const result=await sharedSend({...input,onEvents:async batch=>{await gate.promise;seen.push(...batch);} },f.dependencies);
+  assert.equal(seen.length,16384);assert.equal(result.eventGap.code,'EVENT_SINK_OVERFLOW');
+  assert.equal(result.eventGap.droppedEvents,617);assert.deepEqual(seen.map(e=>e.text),events.slice(0,16384).map(e=>e.text));
+});
+test('batch callback has priority, preserves order and excludes private fields',async()=>{
+  const seen=[], batches=[];
+  const events=Array.from({length:1000},(_,i)=>({type:'text_delta',stream:'output',tag:'agent_message_chunk',text:`${i},`,rawInput:'PRIVATE'}));
+  events.splice(100,0,{type:'text_delta',stream:'thought',tag:'agent_thought_chunk',text:'PRIVATE'});
+  const f=fixture({events});
+  const result=await sharedSend({...input,onEvent:()=>assert.fail('legacy must not run'),onEvents:async batch=>{batches.push(batch.length);await new Promise(resolve=>setImmediate(resolve));seen.push(...batch);} },f.dependencies);
+  assert.equal(result.eventGap,undefined);assert.equal(seen.length,1001);
+  assert.deepEqual(seen.slice(0,-1).map(e=>e.text),Array.from({length:1000},(_,i)=>`${i},`));
+  assert.ok(batches.every(n=>n<=256));assert.ok(batches.length<40);
+  assert.ok(!JSON.stringify(seen).includes('PRIVATE'));
+});
+test('progressing backlog exceeds callback deadline without being treated as stalled',async()=>{
+  const seen=[];const events=Array.from({length:8},(_,i)=>({type:'text_delta',stream:'output',tag:'agent_message_chunk',text:String(i)}));
+  const f=fixture({events});
+  const result=await sharedSend({...input,onEvent:async e=>{await new Promise(resolve=>setTimeout(resolve,20));seen.push(e);} },{...f.dependencies,sinkTimeoutMs:100,sinkFinishMs:2000});
+  assert.equal(result.eventGap,undefined);assert.equal(seen.length,9);
+});
+test('absolute final drain budget is distinct from callback stall and absorbs late rejection',async()=>{
+  let reject;const f=fixture();
+  const result=await sharedSend({...input,onEvents:()=>new Promise((_,r)=>{reject=r;})},{...f.dependencies,sinkTimeoutMs:500,sinkFinishMs:10});
+  assert.equal(result.eventGap.code,'EVENT_SINK_DRAIN_LIMIT');assert.equal(result.eventGap.droppedEvents,null);
+  reject(Error('late private failure'));await new Promise(resolve=>setImmediate(resolve));
+});
+test('abort arriving during final drain applies the shorter cancellation grace',async()=>{
+  const controller=new AbortController(),gate=deferred();let abort;
+  const f=fixture();const started=Date.now();
+  const result=await sharedSend({...input,signal:controller.signal,onEvents:()=>{abort??=setTimeout(()=>controller.abort(),20);return gate.promise;} },{...f.dependencies,sinkTimeoutMs:10000,sinkFinishMs:30000});
+  assert.equal(result.eventGap.code,'EVENT_SINK_DRAIN_LIMIT');assert.equal(result.eventGap.droppedEvents,null);
+  assert.ok(Date.now()-started<4000);gate.resolve();await new Promise(resolve=>setImmediate(resolve));
+});
 test('healthy async sink drains all queued public events in order before returning',async()=>{
   const seen=[];
   const events=Array.from({length:80},(_,i)=>({type:'text_delta',stream:'output',tag:'agent_message_chunk',text:String(i)+','}));

@@ -19,6 +19,7 @@ export function validate(a) {
   if (a.stream !== undefined && typeof a.stream !== 'boolean') throw new Error('stream must be boolean');
   if (a.stream === true && a.action !== 'send') throw new Error('stream is only supported for send');
   if (a.onEvent !== undefined && typeof a.onEvent !== 'function') throw new Error('onEvent must be a function');
+  if (a.onEvents !== undefined && typeof a.onEvents !== 'function') throw new Error('onEvents must be a function');
   if (a.signal !== undefined && (typeof a.signal?.addEventListener !== 'function' || typeof a.signal?.aborted !== 'boolean')) throw new Error('signal must be an AbortSignal');
   if (!['codex','antigravity'].includes(a.backend)) throw new Error('Invalid backend');
   if (!['ensure','configure','send','status','history','trace','summary','close','cancel'].includes(a.action)) throw new Error('Invalid action');
@@ -184,7 +185,7 @@ export async function handleRequest(line, options = {}) {
     // Validate serialized input BEFORE replacing fields. A caller may not smuggle
     // an onEvent/signal object or truthy string into the in-memory API.
     validate(a);
-    if (a.signal !== undefined || a.onEvent !== undefined) throw new Error('signal/onEvent are in-memory only');
+    if (a.signal !== undefined || a.onEvent !== undefined || a.onEvents !== undefined) throw new Error('signal/onEvent/onEvents are in-memory only');
     stream = a.stream === true;
     a.signal = options.signal;
     if (stream) a.onEvent = event => write(outputFrame('event', event, true));

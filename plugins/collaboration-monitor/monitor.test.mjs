@@ -15,7 +15,7 @@ const job = { schemaVersion: 1, jobId: id, channelId: 'ch-fixture', requestId: '
 async function client() {
   let registration;
   vm.runInNewContext(await readFile(new URL('./client.js', import.meta.url), 'utf8'), { window: { __ModuleLoader__: { load: r => { registration = r; } } }, AbortController, setTimeout, clearTimeout });
-  const plugin = registration.factory(name => { assert.equal(name, 'react'); return { createElement() {} }; });
+  const plugin = registration.factory(name => { assert.equal(name, 'react'); return { createElement() {}, Component: class {} }; });
   return { registration, plugin, ...plugin.testing };
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -83,7 +83,7 @@ test('reader and Host registration create no directory, mutate no tail, and disp
     assert.equal(await readFile(file, 'utf8'), bytes);
     const disposers = []; let removed = 0;
     apply({ effect(fn) { disposers.push(fn()); }, connection: { fetch: { register(route) { assert.ok(route.path.startsWith(`${CHANNEL}/collaboration-monitor/`)); assert.equal(typeof route.fetch, 'function'); return () => { removed++; }; } } } }, { root: missing });
-    disposers.forEach(dispose => dispose()); assert.equal(removed, 3);
+    await Promise.all(disposers.reverse().map(dispose => dispose())); assert.equal(removed, 5);
     assert.deepEqual((await readdir(root)).sort(), ['jobs']);
     assert.throws(() => apply({}, { root: 'relative' }), /absolute/);
     assert.throws(() => apply({}, { execute: true }), /Invalid/);
@@ -92,11 +92,12 @@ test('reader and Host registration create no directory, mutate no tail, and disp
 
 test('Host honors environment root with explicit config precedence and absolute validation', async () => {
   const previous = process.env.DSH_COLLAB_ROOT;
+  const disposers = [];
   const root = await mkdtemp(join(tmpdir(), 'dsh-monitor-env-'));
   assert.ok(resolve(root).startsWith(resolve(tmpdir()) + '\\') || resolve(root).startsWith(resolve(tmpdir()) + '/'));
   try {
     let route;
-    const ctx = { effect(fn) { fn(); }, connection: { fetch: { register(value) { if (value.path.endsWith('/list')) route = value; return () => {}; } } } };
+    const ctx = { effect(fn) { disposers.push(fn()); }, connection: { fetch: { register(value) { if (value.path.endsWith('/list')) route = value; return () => {}; } } } };
     const list = async () => (await (await route.fetch(new Request('http://localhost/api/collaboration-monitor/list', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'env', method: 'collaboration-monitor/list', payload: {} }) }))).json()).result;
     process.env.DSH_COLLAB_ROOT = 'relative';
     assert.throws(() => apply(ctx), /absolute/);
@@ -109,6 +110,7 @@ test('Host honors environment root with explicit config precedence and absolute 
     process.env.DSH_COLLAB_ROOT = '';
     assert.throws(() => apply(ctx), /absolute/);
   } finally {
+    await Promise.all(disposers.reverse().map(dispose => dispose()));
     if (previous === undefined) delete process.env.DSH_COLLAB_ROOT; else process.env.DSH_COLLAB_ROOT = previous;
     await rm(root, { recursive: true, force: true });
   }
@@ -253,6 +255,28 @@ test('missing, ambiguous and invalid times stay unknown instead of epoch or norm
   assert.match(source, /display\.dateTime \? 'time' : 'span'/);
   assert.match(source, /dateTime: display\.dateTime, title: display\.title/);
   for (const field of ['job.updatedAt', 'row.occurredAt', 'event.occurredAt']) assert.ok(source.includes(`h(Time, { value: ${field}, t })`));
+});
+
+test('manual paused conversation page uses owner read API and rejects hidden/disposed lifecycle', async () => {
+  const { createController } = await client(); let state; const reads = [];
+  const handler = createHandler({ list: async () => ({ jobs: [job], hasMore: false }), events: async args => {
+    reads.push(args);
+    return { events: [event(args.afterSeq + 1, 'public')], nextSeq: args.afterSeq + 1, hasMore: false, gap: false };
+  } });
+  const controller = createController({ onChange: value => { state = value; }, call: async (endpoint, args, signal) => {
+    const result = await handler(endpoint, args, signal, owner);
+    if (!result.ok) throw Object.assign(new Error('fixture'), { code: result.error.code });
+    return result.value;
+  } });
+  try {
+    controller.visible(true); await settle(); controller.automatic(false);
+    const liveCursor = state.cursor;
+    const page = await controller.manualPage({ jobId: id, afterSeq: liveCursor, windowVersion: state.windowVersion });
+    assert.equal(page.page.nextSeq, liveCursor + 1); assert.equal(reads.at(-1).limit, 200);
+    assert.equal(state.cursor, liveCursor, 'manual return is not an automatic display/live-buffer mutation');
+    controller.visible(false);
+    await assert.rejects(controller.manualPage({ jobId: id, afterSeq: liveCursor }), { code: 'monitor/not-visible' });
+  } finally { controller.dispose(); }
 });
 
 test('manual pause and hidden or aborted panels never poll', async () => {

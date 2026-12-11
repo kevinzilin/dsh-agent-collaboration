@@ -57,10 +57,10 @@ export function createCollaborationTools({ service }) {
   };
 }
 export function createRunnerExecutor({ run, withSessionLock }) {
-  return async (input, { signal, onEvent }) => {
+  return async (input, { signal, onEvent, onEvents }) => {
     signal.throwIfAborted();
     const a = { backend: input.backend, cwd: input.cwd, session: input.session, action: 'send',
-      prompt: input.prompt, permissions: input.permissions, timeout: input.timeout, signal, onEvent };
+      prompt: input.prompt, permissions: input.permissions, timeout: input.timeout, signal, onEvent, onEvents };
     // Admission, optional configuration and send belong to the durable executor,
     // never to a short-lived MCP wait request. One native-session lock spans all.
     return withSessionLock(a, async () => {

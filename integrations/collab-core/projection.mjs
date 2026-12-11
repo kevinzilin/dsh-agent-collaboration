@@ -61,7 +61,7 @@ export function projectResult(value) {
   const warnings = Array.isArray(value?.warnings) ? value.warnings.filter(v => typeof v === 'string').slice(0, 20).map(v => publicText(v).slice(0, 4000)) : [];
   for (const key of ['traceWarning', 'eventWarning']) if (typeof value?.[key] === 'string') warnings.push(publicText(value[key]).slice(0, 4000));
   const gap = value?.eventGap?.deliveryUncertain === true ? {
-    code: ['SINK_TIMEOUT', 'SINK_ERROR', 'SINK_OVERFLOW', 'EVENT_SINK_TIMEOUT', 'EVENT_SINK_FAILED', 'EVENT_SINK_OVERFLOW'].includes(value.eventGap.code) ? value.eventGap.code : 'EVENT_DELIVERY_GAP',
+    code: ['SINK_TIMEOUT', 'SINK_ERROR', 'SINK_OVERFLOW', 'EVENT_SINK_TIMEOUT', 'EVENT_SINK_FAILED', 'EVENT_SINK_OVERFLOW', 'EVENT_SINK_DRAIN_LIMIT'].includes(value.eventGap.code) ? value.eventGap.code : 'EVENT_DELIVERY_GAP',
     droppedEvents: Number.isSafeInteger(value.eventGap.droppedEvents) && value.eventGap.droppedEvents >= 0 ? value.eventGap.droppedEvents : null,
     deliveryUncertain: true,
   } : undefined;

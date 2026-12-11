@@ -40,6 +40,22 @@ test('worker persists live public events before return, preserves raw return onl
   assert.equal(JSON.stringify(stored).includes('PRIVATE'),false);
   assert.equal(stored.result.answer,'public final'); assert.ok(stored.result.warnings.includes('delivery warning'));
 });
+test('worker forwards batch callback and persists public events in batch order', async t => {
+  const f = await fixture(t, async a => {
+    assert.equal(typeof a.onEvents, 'function');
+    await a.onEvents([
+      {type:'text_delta',stream:'output',tag:'agent_message_chunk',text:'first'},
+      {type:'text_delta',stream:'thought',tag:'agent_thought_chunk',text:'PRIVATE_BATCH'},
+      {type:'text_delta',stream:'output',tag:'agent_message_chunk',text:'second'},
+    ]);
+    return {ok:true,text:'batch final'};
+  });
+  const result = await runCollaboration(f.a, f.deps);
+  const page = await f.reader.events({jobId:result.jobId});
+  assert.deepEqual(page.events.filter(e=>e.kind==='message.delta').map(e=>e.payload.text), ['first','second']);
+  assert.equal(JSON.stringify(page).includes('PRIVATE_BATCH'), false);
+  assert.equal(result.jobState, 'completed');
+});
 test('worker preserves original error code/details to parent but public journal excludes raw failure',async t=>{
   const f=await fixture(t,async()=>{throw Object.assign(Error('PRIVATE_ERROR'),{code:'MODEL_AT_CAPACITY',details:{raw:'PRIVATE_DETAIL',eventWarning:'event warning'}});});
   await assert.rejects(runCollaboration(f.a,f.deps),e=>{
@@ -131,7 +147,7 @@ test('monitor close failure cannot replace the original runner error code/detail
   });
 });
 test('worker serialized protocol refuses stream and injected callback objects before execute',async()=>{
-  for(const patch of [{stream:true},{stream:'true'},{onEvent:{}},{signal:{}}]) {
+  for(const patch of [{stream:true},{stream:'true'},{onEvent:{}},{onEvents:{}},{onEvents:null},{signal:{}}]) {
     const frames=[];
     assert.equal(await handleCollaborationRequest(JSON.stringify({action:'send',backend:'codex',cwd:resolve('.'),prompt:'hi',requestId:'req',...patch}),{
       write:v=>frames.push(v),runCollaboration:()=>assert.fail('execution forbidden'),

@@ -38,7 +38,7 @@ export async function runCollaboration(a, deps = {}) {
     trustedContext: { sourceBackend: deps.sourceBackend ?? 'dsh', transport: 'acp' },
     execute: async (_input, context) => {
       invoked = true;
-      const args = { ...a, signal: AbortSignal.any([signal, context.signal]), onEvent: context.onEvent };
+      const args = { ...a, signal: AbortSignal.any([signal, context.signal]), onEvent: context.onEvent, onEvents: context.onEvents };
       try {
         // A cancellation arriving during durable admission must not reach CLI,
         // even before the job receipt is available for its CAS cancel.
@@ -131,7 +131,7 @@ export async function handleCollaborationRequest(line, options = {}) {
   try {
     const a = JSON.parse(line);
     validate(a);
-    if (a.signal !== undefined || a.onEvent !== undefined || a.stream === true) throw errorWith('INVALID_INPUT', 'Worker accepts single-result JSON input only');
+    if (a.signal !== undefined || a.onEvent !== undefined || a.onEvents !== undefined || a.stream === true) throw errorWith('INVALID_INPUT', 'Worker accepts single-result JSON input only');
     const result = await (options.runCollaboration ?? runCollaboration)({ ...a, signal: options.signal });
     await write(result);
     return true;

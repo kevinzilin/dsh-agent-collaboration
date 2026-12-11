@@ -43,6 +43,7 @@ function validate(a) {
   if (r.agentArgv && JSON.stringify(r.agentArgv) !== JSON.stringify(a.argv)) throw failure('SESSION_MISMATCH', 'Session launch argv differs from resolved CLI configuration');
   if (a.signal !== undefined && (typeof a.signal.addEventListener !== 'function' || typeof a.signal.aborted !== 'boolean')) throw failure('INVALID_INPUT', 'signal must be an AbortSignal');
   if (a.onEvent !== undefined && typeof a.onEvent !== 'function') throw failure('INVALID_INPUT', 'onEvent must be a function');
+  if (a.onEvents !== undefined && typeof a.onEvents !== 'function') throw failure('INVALID_INPUT', 'onEvents must be a function');
 }
 // The inspected 0.23 CLI setter reconnects with allow-new. Use its engine's
 // explicit strictResume seam instead. These pinned exports fail closed on upgrade.
@@ -262,60 +263,80 @@ function addTrace(trace, event) {
   trace.events.push(item);
 }
 
-// One in-flight callback, bounded queued bytes/count, and one bounded final drain.
-// A stalled callback is detached with rejection handlers already installed; it
-// cannot stall generation or create unhandled rejections, even if it rejects late.
-function createEventSink(onEvent, timeoutMs = 1000) {
+// A burst budget, NOT transport backpressure: ACPX 0.23's synchronous parser
+// pushes into its own unbounded AsyncEventQueue. Never await disk in that iterator.
+// One callback at a time; bounds include in-flight data. Batch acknowledgement
+// means durable delivery, not enqueue. Legacy callbacks remain serial.
+function createEventSink(onEvent, onEvents, timeoutMs = 1000, finishMs = 30000) {
   const queue = [];
-  let queuedBytes = 0, worker = null, closed = false, disabled = false;
-  let droppedEvents = 0, reason;
+  const maxCount = 16384, maxBytes = 8 * 1024 * 1024;
+  let queuedBytes = 0, admitted = 0, worker = null, closed = false, disabled = false;
+  let droppedEvents = 0, uncertain = false, reason;
   const markGap = (code, count = 1) => { reason ??= code; droppedEvents += count; };
   const disable = code => {
+    if (disabled) return;
     disabled = true;
     markGap(code, queue.length);
     queue.length = 0;
     queuedBytes = 0;
+    admitted = 0;
   };
   async function drain() {
     while (queue.length && !disabled) {
-      const { event, size } = queue.shift();
-      // Account for the in-flight item until it settles, too.
-      try { await bounded(() => onEvent(event), timeoutMs, 'Public event sink'); }
-      catch (error) {
-        markGap(error?.code === 'CLEANUP_TIMEOUT' ? 'EVENT_SINK_TIMEOUT' : 'EVENT_SINK_FAILED');
-        disable(reason);
+      const batch = [];
+      let size = 0;
+      while (queue.length && batch.length < (onEvents ? 256 : 1)) {
+        const next = queue[0];
+        if (batch.length && size + next.size > 256 * 1024) break;
+        queue.shift(); batch.push(next.event); size += next.size;
       }
-      finally { if (!disabled) queuedBytes -= size; }
+      try { await bounded(() => onEvents ? onEvents(batch) : onEvent(batch[0]), timeoutMs, 'Public event sink'); }
+      catch (error) {
+        // Rejection/timeout does not prove an in-flight write did not commit.
+        uncertain = true;
+        disable(error?.code === 'CLEANUP_TIMEOUT' ? 'EVENT_SINK_TIMEOUT' : 'EVENT_SINK_FAILED');
+      }
+      finally { if (!disabled) { queuedBytes -= size; admitted -= batch.length; } }
+      if (queue.length && !disabled) await new Promise(resolve => setImmediate(resolve));
     }
   }
   function startDrain() {
     if (worker || !queue.length || disabled) return;
-    worker = drain().catch(() => disable('EVENT_SINK_FAILED')).finally(() => { worker = null; startDrain(); });
+    worker = drain().catch(() => { uncertain = true; disable('EVENT_SINK_FAILED'); }).finally(() => { worker = null; startDrain(); });
   }
   return {
     push(source) {
-      if (!onEvent || closed) return;
+      if ((!onEvent && !onEvents) || closed) return;
       const event = sanitizeEvent(source);
       if (!event) return;
       if (disabled) { markGap(reason); return; }
       const size = Buffer.byteLength(JSON.stringify(event));
-      if (queue.length >= 256 || queuedBytes + size > 1024 * 1024) {
+      if (admitted >= maxCount || queuedBytes + size > maxBytes) {
         markGap('EVENT_SINK_OVERFLOW');
         return;
       }
       queue.push({ event, size });
-      queuedBytes += size;
+      queuedBytes += size; admitted++;
       startDrain();
     },
-    async finish() {
+    async finish(signal) {
       closed = true;
       if (worker) {
-        try { await bounded(async () => { while (worker) await worker; }, timeoutMs, 'Public event drain'); }
-        catch { disable('EVENT_SINK_TIMEOUT'); }
+        // A progressing backlog is not a stalled callback. Cancellation has a
+        // shorter grace, including aborts arriving during a normal final drain.
+        let abortTimer, onAbort;
+        const cancelled = new Promise((_, reject) => {
+          onAbort = () => { abortTimer ??= setTimeout(() => reject(failure('EVENT_SINK_DRAIN_LIMIT', 'Cancelled event drain exhausted its grace')), 2000); };
+          signal?.addEventListener('abort', onAbort, { once: true });
+          if (signal?.aborted) onAbort();
+        });
+        try { await bounded(() => Promise.race([(async () => { while (worker) await worker; })(), cancelled]), finishMs, 'Public event drain'); }
+        catch { uncertain = true; disable('EVENT_SINK_DRAIN_LIMIT'); }
+        finally { clearTimeout(abortTimer); signal?.removeEventListener('abort', onAbort); }
       }
       return reason ? {
         eventWarning: `Public event delivery incomplete (${reason}); do not treat the live stream as complete.`,
-        eventGap: { code: reason, droppedEvents: Math.max(1, droppedEvents), deliveryUncertain: true },
+        eventGap: { code: reason, droppedEvents: uncertain ? null : droppedEvents, deliveryUncertain: true },
       } : {};
     },
   };
@@ -368,12 +389,16 @@ async function bounded(task, ms, label) {
  * caller observation hint; it never cancels execution. executionTimeout optionally
  * sets a distinct execution budget in seconds (no default). signal is explicit
  * cancellation only; permissions defaults to approve-reads.
- * onEvent(publicEvent) may return a Promise. It receives complete public assistant
- * deltas (not trace's 1024-character excerpts), sanitized tool/status metadata,
- * and a backendReported terminal notification, NEVER overall job success. Delivery
- * is bounded (256 queued events/1 MiB, 1s callback/drain); eventWarning/eventGap on
- * the final result or error.details explicitly mark incomplete observation. A
- * timed-out callback cannot be forcibly stopped and may still finish later.
+ * onEvents(publicEvents) is preferred; otherwise onEvent(publicEvent) remains
+ * serial. A callback Promise must acknowledge durable delivery, not enqueue.
+ * Both receive complete public assistant deltas, sanitized tool/status metadata,
+ * and a backendReported notification, NEVER overall job success. Limits include
+ * in-flight data: 16384 events/8 MiB burst budget, batches of 256/256 KiB (one
+ * larger bounded event allowed). Callback stall=1s; final drain=30s, shortened to
+ * 2s on cancellation. eventWarning/eventGap explicitly mark incomplete delivery;
+ * null droppedEvents means in-flight delivery is uncertain, not a known loss.
+ * A timed-out callback cannot be stopped and may finish later. This is NOT ACP
+ * transport backpressure: ACPX's synchronous producer queue has no bounded API.
  * Caller owns CLI global/project config resolution. Optional cliConfig passes resolved
  * authCredentials/authPolicy/permissionPolicy/nonInteractivePermissions; this helper
  * never reads, re-merges or writes config. Explicit permissions overrides its mode.
@@ -406,7 +431,7 @@ export async function sharedSend(a, dependencies = {}) {
   });
   let turn, timer, abortHandler, interrupted, primaryError, result, text = '', bytes = 0, finished = false;
   const trace = createTrace();
-  const sink = createEventSink(a.onEvent, dependencies.sinkTimeoutMs ?? 1000);
+  const sink = createEventSink(a.onEvent, a.onEvents, dependencies.sinkTimeoutMs ?? 1000, dependencies.sinkFinishMs ?? 30000);
   let eventDelivery = {};
   const cleanupErrors = [];
   const deadline = new Promise((_, reject) => {
@@ -439,7 +464,11 @@ export async function sharedSend(a, dependencies = {}) {
     // Observe this separate promise even if admission fails before prompt dispatch.
     turn.promptStarted.catch(() => {});
     const collect = async () => {
+      let collected = 0;
       for await (const event of turn.events) {
+        // Let disk callbacks/cancellation run during an already-buffered ACP burst;
+        // do not wait for persistence and relocate the backlog into ACPX.
+        if (++collected % 64 === 0) await new Promise(resolve => setImmediate(resolve));
         checkActive();
         addTrace(trace, event);
         sink.push(event);
@@ -497,7 +526,7 @@ export async function sharedSend(a, dependencies = {}) {
     // independently of the send deadline; failure to confirm cleanup is never success.
     try { await bounded(() => runtime.shutdown(), CLEANUP_MS, 'Shared runtime shutdown'); }
     catch (error) { cleanupErrors.push({ code: error.code, message: error.message }); }
-    eventDelivery = await sink.finish();
+    eventDelivery = await sink.finish(a.signal);
   }
   if (primaryError || cleanupErrors.length) {
     const error = primaryError ?? failure('CLEANUP_FAILED', 'Shared runtime cleanup failed');

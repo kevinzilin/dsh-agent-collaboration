@@ -2,6 +2,10 @@ import { lstat, realpath, open, readdir, mkdir, link, unlink } from 'node:fs/pro
 import { isAbsolute, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { publicText } from '../collab-core/projection.mjs';
+import { publicObservationDetails } from '../collab-core/observation-details.mjs';
+
+// Desktop snapshots are retained public observations, never an independent result.
+const desktopObservation = (job, gap = job.gap) => publicObservationDetails({ schemaVersion: 1, sourceGap: gap === true, reasons: [], reasonUnknown: gap === true, final: { availability: 'unknown' }, snapshotRetention: job.baseSeq > 0 });
 
 const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const desktopId = new RegExp(`^djob-${uuid}$`), nativeId = new RegExp(`^job-${uuid}$`), pairId = new RegExp(`^${uuid}$`);
@@ -63,7 +67,7 @@ function validStored(j) {
 /** Safe public projection, shared by owner and externally authorized routes. */
 export function desktopJobView(job) {
   if (!statusValid(job)) fail();
-  return { schemaVersion: 1, jobId: job.jobId, requestId: job.requestId, backend: 'dsh', transport: 'desktop-bridge', ...(job.clientId === 'antigravity' ? { sourceBackend: 'antigravity' } : {}), session: job.sessionId, cwd: '(DSH owner-paired session)', state: job.state, version: job.version, createdAt: job.createdAt, updatedAt: job.updatedAt, observationGap: job.gap };
+  return { schemaVersion: 1, jobId: job.jobId, requestId: job.requestId, backend: 'dsh', transport: 'desktop-bridge', ...(job.clientId === 'antigravity' ? { sourceBackend: 'antigravity' } : {}), session: job.sessionId, cwd: '(DSH owner-paired session)', state: job.state, version: job.version, createdAt: job.createdAt, updatedAt: job.updatedAt, observationGap: job.gap, observationDetails: desktopObservation(job) };
 }
 function eventView(e, job) {
   return { schemaVersion: 1, jobId: job.jobId, requestId: job.requestId, seq: e.seq, occurredAt: e.occurredAt, kind: e.kind, visibility: 'public', actor: { backend: e.actor.role === 'user' ? (job.clientId === 'antigravity' ? 'antigravity' : 'client') : 'dsh', role: e.actor.role }, ...(e.kind.startsWith('message.') ? { messageId: e.id } : e.kind.startsWith('tool.') ? { toolCallId: e.id } : {}), payload: structuredClone(e.payload) };
@@ -73,7 +77,7 @@ function eventPage(job, { afterSeq, limit }) {
   const cursor = reset ? job.baseSeq : afterSeq;
   const events = job.events.filter(e => e.seq > cursor).slice(0, limit).map(e => eventView(e, job));
   const nextSeq = events.at(-1)?.seq ?? cursor;
-  return { jobId: job.jobId, events, nextSeq, hasMore: nextSeq < job.nextSeq, reset, snapshotVersion: job.snapshotVersion, gap: job.gap, observationGap: job.gap };
+  return { jobId: job.jobId, events, nextSeq, hasMore: nextSeq < job.nextSeq, reset, snapshotVersion: job.snapshotVersion, gap: job.gap, observationGap: job.gap, observationDetails: desktopObservation(job) };
 }
 function sortedPage(jobs, options, unavailableCount = 0) {
   const { limit, offset } = listing(options);
@@ -161,7 +165,7 @@ export function createDesktopExternalReader({ registry, client } = {}) {
       // Compatibility with old desktop writers that reported gap = gap || reset.
       let gap = page.gap || page.observationGap === true;
       if (page.reset && gap) { const latest = (await authorized(args.jobId)).job; if (latest.snapshotVersion === page.snapshotVersion && latest.nextSeq >= page.nextSeq && latest.gap === false && page.observationGap !== true) gap = false; }
-      return { jobId: job.jobId, events: page.events.map(e => eventView(e, job)), nextSeq: page.nextSeq, hasMore: page.hasMore, reset: page.reset, snapshotVersion: page.snapshotVersion, gap, observationGap: gap };
+      return { jobId: job.jobId, events: page.events.map(e => eventView(e, job)), nextSeq: page.nextSeq, hasMore: page.hasMore, reset: page.reset, snapshotVersion: page.snapshotVersion, gap, observationGap: gap, observationDetails: desktopObservation(job, gap) };
     },
   };
 }

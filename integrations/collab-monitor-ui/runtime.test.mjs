@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Script } from 'node:vm';
-import { createBridge, decodeToolResult, PROTOCOL_VERSION, normalizeJobs, stateLabel, pollDelay, nearBottom, mergePage, observationGap, visibleEvents } from './runtime.mjs';
+import { createBridge, decodeToolResult, PROTOCOL_VERSION, normalizeJobs, stateLabel, pollDelay, nearBottom, mergePage, observationGap, visibleEvents, updateJobSelection, latestJob, newerRelatedJob } from './runtime.mjs';
 import { resources, readResource, renderHtml, RESOURCE_URI, monitorToolMeta } from './resources.mjs';
-import { jobOptionLabel, jobDetails, jobDirection, jobConnection, catalogNotice, retentionNotice } from './app.mjs';
+import { jobOptionLabel, jobDetails, jobDirection, jobConnection, catalogNotice, retentionNotice, selectionNotice } from './app.mjs';
 
 function harness(options = {}) {
   const sent = [], listeners = new Set(), timers = new Map(); let tick = 0;
@@ -15,6 +15,15 @@ function harness(options = {}) {
   const initialize = async () => { const promise = bridge.connect(); reply({ protocolVersion: PROTOCOL_VERSION, hostInfo: { name: 'fixture-host', version: '1' }, hostCapabilities: { serverTools: {} }, hostContext: { theme: 'dark' } }); await promise; };
   return { bridge, sent, listeners, timers, emit, reply, initialize, parent };
 }
+test('observation-gap activity never renders raw warning text and uses reason fallback', () => {
+  const rows = visibleEvents([
+    { seq: 1, jobId: 'j', visibility: 'public', kind: 'observation.gap', payload: { reason: 'PRIVATE_SENTINEL' } },
+    { seq: 2, jobId: 'j', visibility: 'public', kind: 'observation.gap', payload: { code: 'EVENT_SINK_OVERFLOW', droppedEvents: 482, deliveryUncertain: true, reason: 'PRIVATE_SENTINEL' } },
+  ]);
+  assert.match(rows[0].text, /具体原因未记录/); assert.match(rows[1].text, /记录丢弃 482 条事件/);
+  assert.doesNotMatch(JSON.stringify(rows), /PRIVATE_SENTINEL/);
+});
+
 const event = (seq, kind = 'message.delta', extra = {}) => ({ schemaVersion: 1, jobId: 'j1', channelId: 'c1', requestId: 'r1', seq, kind, occurredAt: '2026-12-10T12:00:00Z', visibility: 'public', actor: { backend: 'codex', role: 'assistant' }, payload: { text: `text ${seq}` }, ...extra });
 
 test('official JSON-RPC handshake: init → result → initialized → tools/call', async () => {
@@ -91,6 +100,109 @@ test('snapshot validation and unknown state are conservative', () => {
   assert.throws(() => normalizeJobs({}), /jobs/);
   assert.deepEqual(normalizeJobs({ jobs: [null, { jobId: 'a' }, { jobId: 'a' }, { state: 'running' }] }), [{ jobId: 'a' }]);
   assert.equal(stateLabel('made-up'), '未知'); assert.equal(stateLabel('cancelling'), '请求取消中');
+});
+
+const oldSelectionJob = Object.freeze({ jobId: 'job-b86-fixture', state: 'failed', session: 'agy-ckb-review', cwd: 'C:\\projects\\fixture', sourceBackend: 'antigravity', backend: 'codex', createdAt: '2026-12-11T06:00:00Z' });
+const newSelectionJob = Object.freeze({ ...oldSelectionJob, jobId: 'job-d134-fixture', state: 'completed', session: 'agy-project-review-gpt62sol-20261211', createdAt: '2026-12-11T07:00:00Z' });
+
+test('manual selection releases pending host pin and repeated input cannot undo it on refresh', () => {
+  const jobs = [newSelectionJob, oldSelectionJob];
+  let state = updateJobSelection({}, { type: 'host', jobId: oldSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'snapshot' }, jobs);
+  assert.equal(state.selected, oldSelectionJob.jobId);
+  // Host input can arrive while an async snapshot is still outstanding.
+  state = updateJobSelection(state, { type: 'host', jobId: newSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'manual', jobId: oldSelectionJob.jobId });
+  assert.equal(state.requestedJob, '');
+  state = updateJobSelection(state, { type: 'host', jobId: newSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'snapshot' }, jobs);
+  assert.equal(state.selected, oldSelectionJob.jobId);
+  state = updateJobSelection(state, { type: 'manual', jobId: newSelectionJob.jobId });
+  for (let i = 0; i < 3; i++) state = updateJobSelection(state, { type: 'snapshot' }, jobs);
+  assert.equal(state.selected, newSelectionJob.jobId);
+  assert.match(selectionNotice(state, jobs), /手动固定.*刷新不会切换/);
+});
+
+test('changed host input can reselect, absent pending input waits and manual action releases it', () => {
+  const jobs = [newSelectionJob, oldSelectionJob];
+  let state = updateJobSelection({}, { type: 'host', jobId: oldSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'snapshot' }, jobs);
+  state = updateJobSelection(state, { type: 'manual', jobId: newSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'host', jobId: newSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'host', jobId: oldSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'snapshot' }, jobs);
+  assert.equal(state.selected, oldSelectionJob.jobId); assert.equal(state.origin, 'host');
+  state = updateJobSelection(state, { type: 'host', jobId: 'not-listed' });
+  state = updateJobSelection(state, { type: 'snapshot' }, jobs);
+  assert.equal(state.selected, oldSelectionJob.jobId); assert.equal(state.requestedJob, 'not-listed');
+  const arrived = updateJobSelection(state, { type: 'snapshot' }, [...jobs, { jobId: 'not-listed' }]);
+  assert.equal(arrived.selected, 'not-listed'); assert.equal(arrived.requestedJob, '');
+  state = updateJobSelection(state, { type: 'manual', jobId: newSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'snapshot' }, [...jobs, { jobId: 'not-listed' }]);
+  assert.equal(state.selected, newSelectionJob.jobId); assert.equal(state.requestedJob, '');
+  // No protocol invocation id: an empty input is an observable boundary.
+  state = updateJobSelection(state, { type: 'host' });
+  state = updateJobSelection(state, { type: 'host', jobId: oldSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'snapshot' }, jobs);
+  assert.equal(state.selected, oldSelectionJob.jobId);
+});
+
+test('catalog disappearance and newer jobs do not steal selected history', () => {
+  let state = updateJobSelection({}, { type: 'manual', jobId: oldSelectionJob.jobId });
+  state = updateJobSelection(state, { type: 'snapshot' }, [newSelectionJob]);
+  assert.equal(state.selected, oldSelectionJob.jobId);
+  assert.match(selectionNotice(state, [newSelectionJob]), /暂未列.*未自动切换/);
+  state = updateJobSelection(state, { type: 'snapshot' }, []);
+  assert.equal(state.selected, oldSelectionJob.jobId);
+});
+
+test('terminal older job gets a non-causal newer-job hint without merging sessions or states', () => {
+  const jobs = [oldSelectionJob, newSelectionJob];
+  assert.equal(newerRelatedJob(jobs, oldSelectionJob), newSelectionJob);
+  assert.equal(latestJob(jobs), newSelectionJob);
+  const notice = selectionNotice({ selected: oldSelectionJob.jobId }, jobs);
+  assert.match(notice, /job-d134-fixture（已完成）/);
+  assert.match(notice, /不表示重试、接续或同一任务.*旧任务状态不变/);
+  assert.match(jobDetails(oldSelectionJob), /^失败/);
+  assert.match(jobDetails(oldSelectionJob), /仅为所选 job 的历史/);
+  assert.equal(oldSelectionJob.state, 'failed'); assert.equal(newSelectionJob.state, 'completed');
+  assert.equal(newerRelatedJob(jobs, { ...oldSelectionJob, state: 'unknown' }), null);
+  assert.equal(newerRelatedJob(jobs, { ...oldSelectionJob, state: 'running' }), null);
+});
+
+test('related hint requires explicit identical project source backend and a strictly later creation time', () => {
+  for (const change of [{ cwd: 'C:\\other' }, { sourceBackend: 'dsh' }, { backend: 'dsh' }, { sourceBackend: undefined }, { createdAt: oldSelectionJob.createdAt }, { createdAt: 'invalid' }, { createdAt: '2027-02-30T09:00:00Z' }, { createdAt: '2026-12-11T09:00:00' }]) {
+    assert.equal(newerRelatedJob([{ ...newSelectionJob, ...change }], oldSelectionJob), null);
+  }
+  for (const field of ['cwd', 'sourceBackend', 'backend', 'createdAt']) {
+    assert.equal(newerRelatedJob([newSelectionJob], { ...oldSelectionJob, [field]: undefined }), null);
+  }
+  // Session labels never establish a relationship; different sessions are allowed.
+  assert.equal(newerRelatedJob([{ ...newSelectionJob, cwd: 'elsewhere', session: oldSelectionJob.session }], oldSelectionJob), null);
+  assert.equal(latestJob([{ ...newSelectionJob, createdAt: undefined }]), null);
+  assert.equal(newerRelatedJob([oldSelectionJob], oldSelectionJob), null);
+});
+
+test('Windows drive-absolute project hints normalize only case and slashes, never job identity', () => {
+  const old = Object.freeze({ ...oldSelectionJob, cwd: 'd:\\code\\sample-project' });
+  for (const cwd of ['D:\\code\\sample-project', 'D:/code/sample-project', 'd:/CODE/sample-project']) {
+    const newer = Object.freeze({ ...newSelectionJob, cwd });
+    assert.equal(newerRelatedJob([old, newer], old), newer);
+    const state = updateJobSelection({ selected: old.jobId }, { type: 'snapshot' }, [newer, old]);
+    assert.equal(state.selected, newer.jobId); assert.equal(old.state, 'failed');
+    assert.notEqual(old.jobId, newer.jobId); assert.notEqual(old.session, newer.session);
+  }
+  for (const cwd of ['E:/code/sample-project', 'D:/other/sample-project', 'D:/code/sample-project-copy', 'D:code/sample-project', '/code/sample-project']) {
+    assert.equal(newerRelatedJob([{ ...newSelectionJob, cwd }], old), null);
+  }
+  // Non-drive paths are exact, including Unix, UNC and relative forms.
+  for (const [a, b] of [['/Work/project', '/work/project'], ['project', 'PROJECT'], ['D:project', 'd:project'], ['\\\\host\\share', '\\\\HOST\\share']]) {
+    assert.equal(newerRelatedJob([{ ...newSelectionJob, cwd: b }], { ...oldSelectionJob, cwd: a }), null);
+  }
+  assert.equal(newerRelatedJob([{ ...newSelectionJob, cwd: '/work/project' }], { ...oldSelectionJob, cwd: '/work/project' }).jobId, newSelectionJob.jobId);
+  for (const change of [{ sourceBackend: 'Antigravity' }, { backend: 'Codex' }]) {
+    assert.equal(newerRelatedJob([{ ...newSelectionJob, cwd: 'D:/code/sample-project', ...change }], old), null);
+  }
 });
 
 test('active/idle cadence, hidden/manual pause and bounded catch-up', () => {
@@ -193,11 +305,12 @@ test('resources/read emits actual self-contained HTML, not mock or external serv
 
 test('renderer uses text nodes and does not expose writable tool entrypoints', async () => {
   const app = await readFile(new URL('app.mjs', import.meta.url), 'utf8');
-  assert.match(app, /text\.textContent = row\.text/);
+  assert.match(app, /setText\(text, row\.text\)/);
   assert.doesNotMatch(app, /innerHTML|collab_send|collab_cancel|ui\/message/);
   assert.match(app, /token !== generation/); assert.match(app, /doc\.hidden/);
-  assert.match(app, /if \(follow && !focusedDetail\)/, 'keyboard disclosure focus must suppress automatic scroll');
-  assert.match(app, /details\.open = openDetails\.has/);
+  assert.match(app, /protectedReading.*SUMMARY/, 'keyboard disclosure focus must defer timeline mutations');
+  assert.match(app, /reconcileNodes\(ui\.log/);
+  assert.doesNotMatch(app, /replaceChildren|details\.open\s*=/, 'keep existing disclosure nodes and their state');
   assert.match(app, /focus\(\{ preventScroll: true \}\)/);
 });
 

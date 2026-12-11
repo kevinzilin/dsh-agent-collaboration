@@ -31,11 +31,13 @@ test('poll and wait are passive, cursor and version pass through exactly', async
 test('executor delegates through shared runner lock and forwards signal and event sink', async () => {
   const signal = new AbortController().signal;
   const onEvent = () => {};
+  const onEvents = () => {};
   const calls = [];
   const execute = createRunnerExecutor({ withSessionLock: async (a, f) => { calls.push(['lock', a]); return f(); }, run: async a => { calls.push(['run', a]); return { text: 'done' }; } });
-  assert.deepEqual(await execute({ backend: 'codex', cwd: resolve('.'), session: 'agy-default', prompt: 'hello' }, { signal, onEvent }), { text: 'done' });
+  assert.deepEqual(await execute({ backend: 'codex', cwd: resolve('.'), session: 'agy-default', prompt: 'hello' }, { signal, onEvent, onEvents }), { text: 'done' });
   assert.equal(calls[1][1].signal, signal);
   assert.equal(calls[1][1].onEvent, onEvent);
+  assert.equal(calls[2][1].onEvents, onEvents, 'send forwards durable batch sink');
   assert.equal(calls[1][1].action, 'ensure');
   assert.equal(calls[2][1].action, 'send');
   assert.equal(calls[2][1].autoEnsure, false);
