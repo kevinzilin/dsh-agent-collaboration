@@ -1,0 +1,1 @@
+{"meta":{"title":"外部子代理模型选择","description":"在 subagent_codex / subagent_antigravity 每次调用中指定 model 与 reasoning_effort；list_external_agent_models 无生成查询准确选项。先验证选项再发送任务，不支持时拒绝，不自动换模型或重试。保持各后端默认权限：Codex 拒绝交互式申请，Antigravity 沿用自动批准。一次性委派，最长30分钟；仅适用于本机已安装的 CLI 路径。"}}

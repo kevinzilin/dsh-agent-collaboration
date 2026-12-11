@@ -1,0 +1,8 @@
+{
+  "name": "dsh-native-acp-control-overlay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Invocation-only private control channel over native DSH permission services; not an ACP extension or Desktop bundle",
+  "scripts": { "test": "node --test runtime.test.mjs" }
+}

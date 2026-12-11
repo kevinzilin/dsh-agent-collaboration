@@ -1,0 +1,6 @@
+- insert:
+    - id: local-persistent-agents
+      name: '@local/dsh-persistent-agents'
+      config:
+        runtimeDir: !!js process.env.DSH_INSTALL_DIR
+        node: !!js process.env.DSH_NODE_EXECUTABLE

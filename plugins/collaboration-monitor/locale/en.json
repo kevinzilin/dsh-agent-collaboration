@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Collaboration monitor",
+    "description": "Adds a compact, theme-aware Collaboration monitor to the right sidebar guide. Search friendly session titles (original identifiers remain searchable and available in details), inspect public replies and activity with browser-local timestamps, expand task details, and pause automatic reads. Combines shared-store and registered desktop tasks within owner access, not only the current DSH session. Direction uses the source recorded by trusted entry points; missing legacy sources are never inferred from namespaces. ACP and desktop bridge connections are labeled separately. The narrow sidebar keeps history in a scrolling body and actions in a separate footer; temporary unavailability, reset windows and full-text paging remain distinct. Shows gaps and persisted states from the operator-owned local collaboration store. Does not send prompts, pair clients, authorize, cancel tasks, repair journals, or verify process liveness. Local-directory install requires this checkout's shared collab-core; not a standalone packed distribution."
+  }
+}

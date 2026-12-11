@@ -1,0 +1,8 @@
+# Invocation-only overlay; do not install into the Desktop profile.
+- insert:
+    - id: native-acp-control
+      name: ./index.js
+
+# Do not publish ACP before the private control listener is actually mounted.
+- id: acp
+  inject: [acpAppStartup, nativeAcpControlReady]

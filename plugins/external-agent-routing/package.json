@@ -1,0 +1,11 @@
+{
+ "name":"@local/dsh-external-agent-routing",
+ "version":"1.0.0",
+ "private":true,
+ "type":"module",
+ "description":"Per-delegation native model and reasoning selection for Codex and Antigravity.",
+ "engines":{"dsh":"0.2.2-rc.5"},
+ "exports":{".":"./index.js","./locale/*.json":"./locale/*.json","./icon":"./icon.svg"},
+ "files":["index.js","acp-client.js","cordis.patch.yml","locale","icon.svg"],
+ "dsh":{"bundle":{"patch":"./cordis.patch.yml"}}
+}

@@ -1,0 +1,347 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+import { realpath, stat } from 'node:fs/promises';
+import { hostname } from 'node:os';
+import { createStore, fault, alive, terminal } from './store.mjs';
+import { projectEvent, projectResult, publicText, publicError } from './projection.mjs';
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const now = () => new Date().toISOString();
+const clone = value => structuredClone(value);
+const uncertainError = error => ['ABORTED', 'TIMEOUT', 'EXECUTION_TIMEOUT', 'SESSION_OUTCOME_UNKNOWN', 'CONFIGURATION_OUTCOME_UNKNOWN', 'CLEANUP_TIMEOUT', 'CLEANUP_FAILED', 'TURN_INCOMPLETE', 'DSH_ACP_OUTCOME_UNKNOWN', 'DSH_ACP_TURN_INCOMPLETE', 'DSH_ACP_CONTROL_UNKNOWN', 'DSH_ACP_DISCONNECTED', 'DSH_ACP_CLEANUP_UNKNOWN'].includes(error?.code) || (Array.isArray(error?.details?.cleanupErrors) && error.details.cleanupErrors.length > 0);
+function integer(value, min, max, field) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw fault('INVALID_INPUT', `${field} must be ${min}..${max}.`);
+  return value;
+}
+function validate(input) {
+  if (!input || !['codex', 'antigravity', 'dsh'].includes(input.backend)) throw fault('INVALID_INPUT', 'Unsupported backend.');
+  if (typeof input.cwd !== 'string' || !isAbsolute(input.cwd) || input.cwd.includes('\0')) throw fault('INVALID_INPUT', 'Absolute cwd required.');
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(input.session ?? '')) throw fault('INVALID_INPUT', 'Invalid session.');
+  if (typeof input.requestId !== 'string' || !/^[\w.:-]{1,128}$/.test(input.requestId)) throw fault('INVALID_INPUT', 'Invalid requestId.');
+  if (typeof input.prompt !== 'string' || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 1024 * 1024) throw fault('INVALID_INPUT', 'Prompt required, maximum 1 MiB.');
+  const permissions = input.permissions ?? 'approve-reads';
+  if (!['deny-all', 'approve-reads'].includes(permissions)) throw fault('INVALID_INPUT', 'Only deny-all and approve-reads are supported.');
+  const timeout = integer(input.timeout ?? 180, 10, 1800, 'timeout');
+  const allowed = new Set(['backend', 'cwd', 'session', 'requestId', 'prompt', 'permissions', 'timeout', 'executionConfig']);
+  if (Object.keys(input).some(k => !allowed.has(k))) throw fault('INVALID_INPUT', 'Unknown send fields are not supported.');
+  let executionConfig;
+  if (input.executionConfig !== undefined) {
+    const value = input.executionConfig;
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length) throw fault('INVALID_INPUT', 'Invalid execution configuration.');
+    if (input.backend === 'dsh') {
+      if (Object.keys(value).length !== 1 || !Object.hasOwn(value, 'permissionMode') || typeof value.permissionMode !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(value.permissionMode)) throw fault('INVALID_INPUT', 'Invalid DSH permission mode name.');
+      // Syntax only: the adapter must enforce its operator-approved snapshot.
+      executionConfig = { permissionMode: value.permissionMode };
+    } else {
+      if (Object.keys(value).some(key => !['model', 'reasoningEffort'].includes(key)) || Object.values(value).some(item => typeof item !== 'string' || !item.trim() || item.length > 256 || /[\u0000-\u001f\u007f]/.test(item))) throw fault('INVALID_INPUT', 'Invalid execution configuration.');
+      // Canonical key order stabilizes request hashing; values remain opaque native IDs.
+      executionConfig = Object.fromEntries(['model', 'reasoningEffort'].filter(key => value[key] !== undefined).map(key => [key, value[key]]));
+    }
+  }
+  return { backend: input.backend, cwd: input.cwd, session: input.session, requestId: input.requestId, prompt: input.prompt, permissions, timeout, ...(executionConfig ? { executionConfig } : {}) };
+}
+function validateIdentity(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['backend', 'cwd', 'session'].includes(key)) || !['codex', 'antigravity', 'dsh'].includes(input.backend) || typeof input.cwd !== 'string' || !isAbsolute(input.cwd) || input.cwd.includes('\0') || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(input.session ?? '')) throw fault('INVALID_INPUT', 'Exact channel identity required.');
+  return { backend: input.backend, cwd: input.cwd, session: input.session };
+}
+async function canonicalDirectory(cwd) {
+  try {
+    const path = await realpath(cwd);
+    if (!(await stat(path)).isDirectory()) throw new Error();
+    return process.platform === 'win32' ? path.toLowerCase() : path;
+  } catch { throw fault('INVALID_INPUT', 'DSH cwd must resolve to an existing directory.'); }
+}
+const channelFor = input => `ch-${hash([input.backend, input.cwd, input.session])}`;
+const unresolved = snapshot => snapshot.tail || !terminal(snapshot.job.state) || snapshot.job.state === 'unknown';
+async function matchingSnapshots(snapshots, identity) {
+  if (identity.backend !== 'dsh') return snapshots.filter(snapshot => snapshot.job.channelId === channelFor(identity)).map(snapshot => ({ ...snapshot, identityCertain: true }));
+  const matches = [];
+  for (const snapshot of snapshots) {
+    const job = snapshot.job;
+    if (job.backend !== identity.backend || job.session !== identity.session) continue;
+    if (job.cwd === identity.cwd) { matches.push({ ...snapshot, identityCertain: true }); continue; }
+    try {
+      if (await canonicalDirectory(job.cwd) === identity.cwd) matches.push({ ...snapshot, identityCertain: true });
+    } catch {
+      // A deleted/inaccessible legacy link cannot be proven to name another
+      // workspace. Never admit against possibly identical unresolved work.
+      matches.push({ ...snapshot, identityCertain: false });
+    }
+  }
+  return matches;
+}
+function visible(job) { const { owner, payloadHash, ...rest } = job; return clone(rest); }
+function event(job, seq, kind, payload = {}, extra = {}) {
+  return { schemaVersion: 1, channelId: job.channelId, jobId: job.jobId, requestId: job.requestId, seq, occurredAt: now(), kind, actor: { backend: job.backend, role: 'system' }, visibility: 'public', payload, ...extra };
+}
+
+/** No runtime imports, default roots, model calls or automatic execution retry. */
+export function createCollaborationService({ root, execute, trustedContext = {} } = {}) {
+  if (typeof execute !== 'function') throw fault('INVALID_EXECUTOR', 'An execute function is required.');
+  if (!trustedContext || typeof trustedContext !== 'object' || Array.isArray(trustedContext) || Object.keys(trustedContext).some(k => !['sourceBackend', 'transport'].includes(k)) || (trustedContext.sourceBackend !== undefined && !['dsh', 'codex', 'antigravity'].includes(trustedContext.sourceBackend)) || (trustedContext.transport !== undefined && !['acp', 'desktop-bridge'].includes(trustedContext.transport))) throw fault('INVALID_INPUT', 'Invalid trusted caller context.');
+  // Construction-time operator context only. Never accept caller provenance in send.
+  const provenance = Object.fromEntries(Object.entries(trustedContext).filter(([, value]) => value !== undefined));
+  const store = createStore(root);
+  const owner = { pid: process.pid, host: hostname(), token: randomUUID() };
+  const active = new Map();
+  let closed = false;
+  const assertOpen = () => { if (closed) throw fault('SERVICE_CLOSED', 'Service is closed.'); };
+
+  async function load(id) {
+    const snapshot = await store.read(id);
+    const lost = !terminal(snapshot.job.state) && !alive(snapshot.job.owner);
+    if (snapshot.tail || lost) {
+      if (snapshot.tail) await store.repairTail(id, snapshot.validBytes);
+      const job = { ...snapshot.job, state: !terminal(snapshot.job.state) || (snapshot.tail && snapshot.job.backend === 'dsh') ? 'unknown' : snapshot.job.state, version: snapshot.job.version + 1, updatedAt: now(), observationGap: true };
+      const reason = snapshot.tail ? 'Incomplete journal tail discarded; backend outcome cannot be inferred.' : 'Execution owner is gone; no automatic retry or lease release.';
+      const events = [event(job, snapshot.events.length + 1, 'observation.gap', { reason })];
+      if (job.state === 'unknown') events.push(event(job, snapshot.events.length + 2, 'job.state', { state: 'unknown' }));
+      await store.append(id, { job, events });
+      return { ...snapshot, job, events: [...snapshot.events, ...events], tail: false };
+    }
+    return snapshot;
+  }
+  async function mutate(id, fn) { return store.transaction(async () => fn(await load(id))); }
+  async function transition(snapshot, state, result) {
+    const notices = [...(result?.warnings ?? []), ...(result?.limitations ?? [])].filter(text => !['Tool activity is a schema-limited observation, not a complete audit or independent verification.', 'Public-text filtering is not comprehensive secret detection.'].includes(text));
+    const job = { ...snapshot.job, state, version: snapshot.job.version + 1, updatedAt: now(), ...(result?.eventGap || notices.length || result?.truncated ? { observationGap: true } : {}) };
+    const events = [event(job, snapshot.events.length + 1, `job.${state}`, { state, version: job.version })];
+    if (result?.eventGap) events.push(event(job, snapshot.events.length + events.length + 1, 'observation.gap', result.eventGap));
+    for (const reason of notices) events.push(event(job, snapshot.events.length + events.length + 1, 'observation.gap', { reason }));
+    if (result?.answer) events.push(event(job, snapshot.events.length + events.length + 1, 'message.completed', { text: result.answer, ...(result.truncated ? { truncated: true } : {}) }, { actor: { backend: job.backend, role: 'assistant' }, messageId: `${job.jobId}:answer` }));
+    await store.append(job.jobId, { job, events, result });
+    return job;
+  }
+  async function drive(input, jobId, control) {
+    let drain = Promise.resolve();
+    let persistenceFailed = false;
+    const onEvent = raw => {
+      const projected = projectEvent(raw);
+      if (!projected || closed) return Promise.resolve();
+      // Serialize callback writes even when an adapter doesn't await onEvent.
+      drain = drain.then(() => mutate(jobId, async snapshot => {
+        if (terminal(snapshot.job.state)) return;
+        if (snapshot.events.length >= 20000 || snapshot.validBytes >= 32 * 1024 * 1024) {
+          if (!snapshot.job.observationGap) {
+            const job = { ...snapshot.job, observationGap: true };
+            await store.append(jobId, { job, events: [event(job, snapshot.events.length + 1, 'observation.gap', { reason: 'Event limit reached; detailed events stopped. Final result remains separate.' })] });
+          }
+          return;
+        }
+        const { role, ...fields } = projected;
+        await store.append(jobId, { events: [event(snapshot.job, snapshot.events.length + 1, fields.kind, fields.payload, { ...fields, actor: { backend: snapshot.job.backend, role } })] });
+      })).catch(() => { persistenceFailed = true; control.abort(); });
+      return drain;
+    };
+    let timer;
+    try {
+      const job = await mutate(jobId, async snapshot => {
+        if (snapshot.job.state === 'accepted') return transition(snapshot, 'running');
+        if (snapshot.job.state === 'cancelling') return transition(snapshot, 'cancelled', { answer: '', limitations: ['Cancelled before executor invocation.'] });
+        return snapshot.job;
+      });
+      if (terminal(job.state) || closed) return;
+      if (control.signal.aborted) {
+        await mutate(jobId, snapshot => snapshot.job.state === 'cancelling' ? transition(snapshot, 'cancelled', { answer: '', limitations: ['Cancelled before executor invocation.'] }) : undefined);
+        return;
+      }
+      // Cross-process cancellation is a durable request, never a session-wide kill.
+      let polling = false;
+      timer = setInterval(async () => {
+        if (polling) return;
+        polling = true;
+        try { const snapshot = await store.read(jobId); if (snapshot.job.state === 'cancelling' || terminal(snapshot.job.state)) control.abort(); }
+        catch { persistenceFailed = true; control.abort(); }
+        finally { polling = false; }
+      }, 50);
+      timer.unref?.();
+      const output = await execute(clone(input), { signal: control.signal, onEvent });
+      await drain;
+      await mutate(jobId, async snapshot => {
+        if (terminal(snapshot.job.state)) return;
+        if (persistenceFailed) return transition(snapshot, 'unknown', { answer: '', limitations: ['Public event persistence failed; outcome requires reconciliation.'] });
+        const confirmed = output?.status === 'cancelled' && output?.cancellationConfirmed === true;
+        if (confirmed && snapshot.job.state === 'cancelling') return transition(snapshot, 'cancelled', projectResult(output));
+        if (output?.ok === false || output?.status === 'failed') {
+          const uncertain = uncertainError(output?.error);
+          const result = projectResult(output);
+          return transition(snapshot, uncertain ? 'unknown' : 'failed', { ...result, error: publicError(output?.error), ...(uncertain ? { limitations: [...result.limitations, 'Execution or cancellation outcome is unconfirmed; channel remains blocked.'] } : {}) });
+        }
+        if (output?.status === 'cancelled') return transition(snapshot, 'unknown', { answer: '', limitations: ['Cancellation was not confirmed for a requested job.'] });
+        if (output?.status !== undefined && output.status !== 'completed') return transition(snapshot, 'unknown', { ...projectResult(output), limitations: [...projectResult(output).limitations, 'Executor returned an explicit non-success status; outcome is unconfirmed.'] });
+        if (!output || typeof output !== 'object' || !(typeof output.text === 'string' || typeof output.answer === 'string' || output.ok === true || output.status === 'completed')) return transition(snapshot, 'unknown', { answer: '', limitations: ['Executor returned no recognized completion result.'] });
+        return transition(snapshot, 'completed', projectResult(output));
+      });
+    } catch (error) {
+      await drain;
+      try {
+        await mutate(jobId, snapshot => {
+          if (terminal(snapshot.job.state)) return;
+          const uncertain = control.signal.aborted || persistenceFailed || uncertainError(error);
+          return transition(snapshot, uncertain ? 'unknown' : 'failed', { ...projectResult({ eventWarning: error?.details?.eventWarning, eventGap: error?.details?.eventGap, traceWarning: error?.details?.traceWarning }), answer: '', error: publicError(error), limitations: uncertain ? ['Execution or cancellation outcome is unconfirmed; channel remains blocked.'] : [] });
+        });
+      } catch { /* Journal remains pending; a subsequent read/restart must reconcile. */ }
+    } finally { clearInterval(timer); active.delete(jobId); }
+  }
+  const api = {
+    async send(raw) {
+      assertOpen();
+      const input = validate(raw);
+      if (input.backend === 'dsh') input.cwd = await canonicalDirectory(input.cwd);
+      const channelId = channelFor(input);
+      const payloadHash = hash(input);
+      let created = false;
+      const job = await store.transaction(async () => {
+        assertOpen();
+        const snapshots = [];
+        for (const id of await store.ids()) {
+          // DSH admission is an observation, not recovery: keep tails intact
+          // so another admission cannot mistake a repaired tail for idle.
+          snapshots.push(input.backend === 'dsh' ? await store.read(id) : await load(id));
+        }
+        const matches = await matchingSnapshots(snapshots, input);
+        const previous = matches.filter(snapshot => snapshot.job.requestId === input.requestId);
+        if (previous.length) {
+          if (previous.length !== 1 || !previous[0].identityCertain) throw fault('REQUEST_CONFLICT', 'Legacy request identity is ambiguous; no execution was started.');
+          const job = previous[0].job;
+          // Legacy journals hashed the original cwd. Reconstruct that hash
+          // using the stored spelling, never weaken comparison of other fields.
+          const samePayload = job.payloadHash === payloadHash || (input.backend === 'dsh' && job.payloadHash === hash({ ...input, cwd: job.cwd }));
+          if (!samePayload || ['sourceBackend', 'transport'].some(key => job[key] !== undefined && provenance[key] !== undefined && job[key] !== provenance[key])) throw fault('REQUEST_CONFLICT', 'requestId was already used with different payload or recorded caller context.');
+          // Old records remain unchanged: replay never backfills a guessed origin.
+          return job;
+        }
+        if (matches.some(snapshot => input.backend === 'dsh' ? unresolved(snapshot) : !terminal(snapshot.job.state) || snapshot.job.state === 'unknown')) throw fault('CHANNEL_BUSY', 'Channel has an active or unresolved job; this version does not queue or retry.');
+        const timestamp = now();
+        const job = { schemaVersion: 1, jobId: `job-${randomUUID()}`, channelId, requestId: input.requestId, backend: input.backend, ...provenance, cwd: input.cwd, session: input.session, state: 'accepted', version: 1, createdAt: timestamp, updatedAt: timestamp, payloadHash, owner };
+        await store.append(job.jobId, { job, events: [event(job, 1, 'request.accepted', { state: 'accepted' }), event(job, 2, 'message.completed', { text: publicText(input.prompt) }, { actor: { backend: 'client', role: 'user' }, messageId: `${job.jobId}:prompt` })] }, true);
+        created = true;
+        return job;
+      });
+      if (created && closed) {
+        const stopped = await mutate(job.jobId, snapshot => transition(snapshot, 'unknown', { answer: '', limitations: ['Service closed during admission; executor was not invoked.'] }));
+        return visible(stopped);
+      }
+      if (created) {
+        const control = new AbortController();
+        const entry = { control, done: null };
+        active.set(job.jobId, entry);
+        // Do not invoke execute inline with send: the durable receipt returns first.
+        entry.done = new Promise(resolve => setImmediate(resolve)).then(() => drive(input, job.jobId, control));
+      }
+      return visible(job);
+    },
+    async withIdleChannel(raw, fn) {
+      assertOpen();
+      const identity = validateIdentity(raw);
+      if (typeof fn !== 'function') throw fault('INVALID_INPUT', 'An idle configuration callback is required.');
+      if (identity.backend === 'dsh') identity.cwd = await canonicalDirectory(identity.cwd);
+      return store.transaction(async () => {
+        assertOpen();
+        const snapshots = [];
+        for (const id of await store.ids()) snapshots.push(await store.read(id));
+        const matches = await matchingSnapshots(snapshots, identity);
+        if (matches.some(unresolved)) throw fault('CHANNEL_BUSY', 'Channel has active or unresolved work; idle configuration is blocked.');
+        // Only bounded control operations (adapter-enforced <=30s), never a
+        // native prompt. Await settlement: timeout-racing fn and releasing the
+        // lock would permit send while configuration is still in flight.
+        return await fn();
+      });
+    },
+    async status(jobId) { assertOpen(); return mutate(jobId, snapshot => visible(snapshot.job)); },
+    async events({ jobId, afterSeq = 0, limit = 100 } = {}) {
+      assertOpen(); integer(afterSeq, 0, Number.MAX_SAFE_INTEGER, 'afterSeq'); integer(limit, 1, 500, 'limit');
+      return mutate(jobId, snapshot => {
+        const events = snapshot.events.filter(e => e.seq > afterSeq).slice(0, limit);
+        return { events, nextSeq: events.at(-1)?.seq ?? afterSeq, hasMore: snapshot.events.length > (events.at(-1)?.seq ?? afterSeq), gap: snapshot.job.observationGap === true };
+      });
+    },
+    async result(jobId) { assertOpen(); return mutate(jobId, snapshot => ({ jobId, state: snapshot.job.state, result: clone(snapshot.result) })); },
+    async list({ limit = 50, offset = 0 } = {}) {
+      integer(offset, 0, 10000, 'offset');
+      assertOpen(); integer(limit, 1, 500, 'limit');
+      return store.transaction(async () => {
+        const jobs = [];
+        for (const id of await store.ids()) jobs.push(visible((await load(id)).job));
+        jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.jobId.localeCompare(a.jobId));
+        return { jobs: jobs.slice(offset, offset + limit), hasMore: jobs.length > offset + limit };
+      });
+    },
+    async wait(jobId, timeoutMs = 25000) {
+      assertOpen(); integer(timeoutMs, 0, 60000, 'timeoutMs');
+      const deadline = Date.now() + timeoutMs;
+      while (true) {
+        const job = await api.status(jobId);
+        if (terminal(job.state)) return { job, timedOut: false };
+        if (Date.now() >= deadline) return { job, timedOut: true };
+        await new Promise(resolve => setTimeout(resolve, Math.min(50, deadline - Date.now())));
+      }
+    },
+    async cancel(jobId, expectedVersion) {
+      assertOpen(); integer(expectedVersion, 1, Number.MAX_SAFE_INTEGER, 'expectedVersion');
+      const job = await mutate(jobId, snapshot => {
+        if (snapshot.job.version !== expectedVersion) throw fault('VERSION_CONFLICT', 'Job state changed; read status before cancelling.');
+        if (terminal(snapshot.job.state) || snapshot.job.state === 'cancelling') return snapshot.job;
+        return transition(snapshot, 'cancelling');
+      });
+      if (job.state === 'cancelling') active.get(jobId)?.control.abort();
+      return visible(job);
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      // Closing is not proof of backend cancellation. Avoid waiting forever on an
+      // executor that ignores abort; retain unknown and prevent late completion.
+      for (const [jobId, entry] of active) {
+        entry.control.abort();
+        await mutate(jobId, snapshot => terminal(snapshot.job.state) ? undefined : transition(snapshot, 'unknown', { answer: '', limitations: ['Service closed before a confirmed terminal outcome.'] }));
+      }
+    },
+  };
+  return api;
+}
+
+/** Strictly read-only projection: no mkdir, lock, repair, recovery or execution. */
+export function createCollaborationReader({ root } = {}) {
+  const store = createStore(root, { readOnly: true });
+  const observed = snapshot => {
+    const job = visible(snapshot.job);
+    const dead = !terminal(job.state) && !alive(snapshot.job.owner);
+    if (snapshot.tail || dead) {
+      job.observationGap = true;
+      job.storedState = job.state;
+      job.observationNote = snapshot.tail ? 'Incomplete journal tail; read-only observation did not repair it.' : 'Owner PID is gone; read-only observation did not reconcile the journal.';
+      if (!terminal(job.state) || (snapshot.tail && job.backend === 'dsh')) job.state = 'unknown';
+    }
+    return job;
+  };
+  return {
+    async assertChannelIdle(input) {
+      const identity = validateIdentity(input);
+      if (identity.backend === 'dsh') identity.cwd = await canonicalDirectory(identity.cwd);
+      // Scan the complete read-only catalog, not a recent UI page. Unknown and
+      // incomplete/dead-owner observations remain blocked; never repair/release.
+      const snapshots = [];
+      for (const id of await store.ids()) snapshots.push(await store.read(id));
+      const matches = await matchingSnapshots(snapshots, identity);
+      if (matches.some(unresolved)) throw fault('CHANNEL_BUSY', 'Channel has active or unresolved work; idle configuration is blocked.');
+      return { idle: true, channelId: channelFor(identity) };
+    },
+    async status(jobId) { return observed(await store.read(jobId)); },
+    async list({ limit = 50, offset = 0 } = {}) {
+      integer(offset, 0, 10000, 'offset');
+      integer(limit, 1, 500, 'limit');
+      const jobs = [];
+      for (const id of await store.ids()) jobs.push(observed(await store.read(id)));
+      jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.jobId.localeCompare(a.jobId));
+      return { jobs: jobs.slice(offset, offset + limit), hasMore: jobs.length > offset + limit };
+    },
+    async events({ jobId, afterSeq = 0, limit = 100 } = {}) {
+      integer(afterSeq, 0, Number.MAX_SAFE_INTEGER, 'afterSeq'); integer(limit, 1, 500, 'limit');
+      const snapshot = await store.read(jobId);
+      const events = snapshot.events.filter(e => e.seq > afterSeq).slice(0, limit);
+      return { events, nextSeq: events.at(-1)?.seq ?? afterSeq, hasMore: snapshot.events.length > (events.at(-1)?.seq ?? afterSeq), gap: observed(snapshot).observationGap === true };
+    },
+    async result(jobId) { const snapshot = await store.read(jobId); return { jobId, state: observed(snapshot).state, result: clone(snapshot.result) }; },
+  };
+}

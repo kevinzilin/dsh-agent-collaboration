@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 2,
+  "approved": false,
+  "profileScope": "local-native-acp-v2",
+  "policyRevision": "reviewed-v2-1",
+  "runtime": {
+    "mode": "installed",
+    "expectedVersion": "0.2.2-rc.5"
+  },
+  "workspacePolicy": {
+    "mode": "explicit-cwd"
+  },
+  "permissionModes": ["read-only", "workspace-write"],
+  "defaultPermissionMode": "read-only",
+  "allowedSelections": [],
+  "defaultSelection": null,
+  "permissionPolicy": "reject-all",
+  "mcpServers": [],
+  "promptTimeoutMs": 0
+}

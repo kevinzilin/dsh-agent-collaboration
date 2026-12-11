@@ -1,0 +1,17 @@
+{
+  "name": "dsh-agent-collaboration",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Persistent DSH, Codex and Antigravity collaboration with authorized shared monitoring",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start:mcp": "node integrations/antigravity-codex-mcp/server.mjs",
+    "test": "node scripts/test.mjs"
+  },
+  "dependencies": {
+    "acpx": "0.23.0",
+    "@agentclientprotocol/codex-acp": "2.13.0"
+  }
+}

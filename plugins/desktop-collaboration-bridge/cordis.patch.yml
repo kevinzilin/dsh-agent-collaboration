@@ -1,0 +1,5 @@
+- insert:
+    - id: local-desktop-collaboration-bridge
+      name: '@local/desktop-collaboration-bridge'
+      config:
+        runtimeDir: !!js process.env.DSH_INSTALL_DIR

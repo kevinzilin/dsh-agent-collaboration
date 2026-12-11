@@ -1,0 +1,16 @@
+{
+  "name": "@local/desktop-collaboration-bridge",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Owner-authorized existing and created DSH desktop sessions, bounded workspace tools and idle-only model changes.",
+  "license": "MIT",
+  "engines": { "dsh": "0.2.2-rc.5" },
+  "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
+  "files": ["index.js", "client.js", "grants.mjs", "transport.mjs", "desktop-adapter.mjs", "jobs.mjs", "session-projection.mjs", "protocol.mjs", "owner-creation.mjs", "creation-grants.mjs", "creation-store.mjs", "creation-adapter.mjs", "creation-router.mjs", "cordis.patch.yml", "locale/*.json", "icon.svg", "LICENSE", "README.md"],
+  "scripts": { "test": "node --test *.test.mjs" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-sidebar-right"] }
+  }
+}

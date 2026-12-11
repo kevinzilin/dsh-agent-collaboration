@@ -1,0 +1,34 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+*.bak
+*.diff
+.DS_Store
+Thumbs.db
+coverage/
+.vscode/
+.idea/
+# Operator configuration and runtime state never belong in this repository.
+.dsh/
+.acpx/
+credentials*
+auth.json
+tokens.json
+acp-policy.json
+provider-*.patch.json
+*-evidence.json
+sessions/
+jobs/
+traces/
+journals/
+pairings/
+grants/
+locks/
+*.lock
+!package-lock.json
+# Optional local deployment overlay; reviewed templates remain tracked.
+*.local.json
+*.local.yml

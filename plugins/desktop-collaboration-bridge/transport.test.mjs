@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createGrantRegistry } from './grants.mjs';
+import { createBridgeDispatcher, startBridgeListener } from './transport.mjs';
+test('dispatcher pins registry session and never accepts arbitrary RPC/session or approval fields', async () => {
+  const grants = createGrantRegistry({ hostInstanceId: 'host1' });
+  const pair = grants.issue({ owner: true }, { sessionId: 'session1', clientId: 'agy', confirmed: true });
+  const calls = [];
+  const dispatch = createBridgeDispatcher({ grants, adapter: { invoke: async input => { calls.push(input); return { accepted: true, jobId: 'j1' }; } } });
+  const request = { remoteAddress: '127.0.0.1', host: '127.0.0.1:1', expectedHost: '127.0.0.1:1', method: 'POST', url: '/collaboration/send', authorization: `Bearer ${pair.token}` };
+  const body = { hostInstanceId: 'host1', clientId: 'agy', requestId: 'r1', prompt: 'read only' };
+  assert.equal((await dispatch(request, JSON.stringify(body))).accepted, true);
+  assert.equal(calls[0].grant.sessionId, 'session1');
+  assert.equal(calls[0].args.prompt, 'read only');
+  assert.ok(!JSON.stringify(calls[0]).includes(pair.token));
+  for (const patch of [{ sessionId: 'other' }, { principal: { owner: true } }, { mode: 'steer' }, { permissions: 'approve-all' }, { clientId: 'other' }]) await assert.rejects(dispatch(request, JSON.stringify({ ...body, ...patch })));
+  assert.equal(calls.length, 1);
+  grants.revoke({ owner: true }, pair.grantId);
+  await assert.rejects(dispatch(request, JSON.stringify(body)), { code: 'UNAUTHORIZED' });
+});
+test('listener binds loopback, gates origin/token, hides backend errors and cleans up', async t => {
+  const grants = createGrantRegistry({ hostInstanceId: 'host1' });
+  const pair = grants.issue({ owner: true }, { sessionId: 's1', clientId: 'agy', confirmed: true });
+  const listener = await startBridgeListener({ grants, adapter: { invoke: async () => { throw new Error('PRIVATE_BACKEND_DETAIL'); } } });
+  t.after(() => listener.close());
+  assert.match(listener.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const init = { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pair.token}` }, body: JSON.stringify({ hostInstanceId: 'host1', clientId: 'agy', requestId: 'r1', prompt: 'test' }) };
+  const invalid = await fetch(listener.url + '/collaboration/send', { ...init, headers: { ...init.headers, Origin: 'null' } });
+  assert.equal(invalid.status, 403);
+  const result = await fetch(listener.url + '/collaboration/send', init);
+  assert.equal(result.status, 409);
+  const text = await result.text();
+  assert.ok(!text.includes('PRIVATE_BACKEND_DETAIL'));
+  assert.equal(JSON.parse(text).error.code, 'BRIDGE_FAILED');
+});

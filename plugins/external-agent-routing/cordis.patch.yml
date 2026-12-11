@@ -1,0 +1,19 @@
+- insert:
+    - id: local-external-agent-routing
+      name: '@local/dsh-external-agent-routing'
+      config:
+        runtimeDir: !!js process.env.DSH_INSTALL_DIR
+        runTimeoutMs: 1800000
+        backends:
+          codex:
+            command: !!js process.env.DSH_NODE_EXECUTABLE
+            # Empty args selects this repository's integrations/acpx/codex-launch.mjs.
+            args: []
+            permission: reject
+            env:
+              ELECTRON_RUN_AS_NODE: '1'
+          antigravity:
+            command: !!js process.env.AGY_EXECUTABLE
+            args: ['acp']
+            permission: reject
+            env: {}

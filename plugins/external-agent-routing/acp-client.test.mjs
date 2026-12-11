@@ -1,0 +1,20 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import { AcpClient, selectSession, optionValues } from './acp-client.js';
+const fixture=()=>({sessionId:'s',configOptions:[{id:'model',category:'model',currentValue:'a',options:[{value:'a'},{value:'b'}]},{id:'reasoning_effort',category:'thought_level',currentValue:'high',options:[{value:'low'},{value:'high'}]}]});
+test('select model then effort, verify exact acknowledgement',async()=>{const s=fixture(),calls=[];const rpc=async(m,p)=>{calls.push(p);s.configOptions=s.configOptions.map(o=>o.id===p.configId?({...o,currentValue:p.value}):o);return {configOptions:s.configOptions}};const selected=await selectSession({rpc},s,{model:'b',reasoning_effort:'low'});assert.deepEqual(calls.map(c=>c.configId),['model','reasoning_effort']);assert.equal(selected.reasoning_effort,'low')});
+test('unknown model fails before RPC',async()=>{await assert.rejects(selectSession({rpc:()=>assert.fail()},fixture(),{model:'fake'}),/Unsupported model/)});
+test('unsupported effort fails, never silently ignored',async()=>{await assert.rejects(selectSession({rpc:()=>assert.fail()},fixture(),{reasoning_effort:'ultra'}),/Unsupported thought_level/)});
+test('unconfirmed setter fails closed',async()=>{await assert.rejects(selectSession({rpc:async()=>({configOptions:fixture().configOptions})},fixture(),{model:'b'}),/did not apply/)});
+test('defaults are preserved without setter',async()=>{assert.deepEqual(await selectSession({rpc:()=>assert.fail()},fixture(),{}),{model:'a',reasoning_effort:'high'})});
+test('legacy ACP model setter allowed, effort rejected',async()=>{const s={sessionId:'s',models:{currentModelId:'a',availableModels:[{modelId:'b'}]}};assert.equal((await selectSession({rpc:async(m)=>{assert.equal(m,'session/set_model');return {}}},s,{model:'b'})).model,'b');await assert.rejects(selectSession({},s,{reasoning_effort:'high'}),/does not advertise/)});
+test('grouped options flattened',()=>assert.deepEqual(optionValues({options:[{group:'g',options:[{value:'x'}]}]}),[{value:'x'}]));
+test('model-specific effort choices refreshed',async()=>{const s=fixture();await assert.rejects(selectSession({rpc:async()=>({configOptions:[{...s.configOptions[0],currentValue:'b'},{...s.configOptions[1],options:[{value:'low'}]}]})},s,{model:'b',reasoning_effort:'high'}),/Unsupported/)});
+test('setting effort cannot change confirmed model',async()=>{const s=fixture();let n=0;await assert.rejects(selectSession({rpc:async()=>({configOptions:s.configOptions.map(o=>o.id==='model'?({...o,currentValue:++n===1?'b':'a'}):({...o,currentValue:'low'}))})},s,{model:'b',reasoning_effort:'low'}),/changed the requested model/)});
+test('orchestrator without thought-level rejects explicit effort',async()=>{const s={sessionId:'s',configOptions:[{id:'model',category:'model',currentValue:'orchestrator',options:[{value:'orchestrator'}]}]};await assert.rejects(selectSession({},s,{reasoning_effort:'high'}),/does not advertise/)});
+function child(){return {stdin:new PassThrough(),stdout:new PassThrough(),done:new Promise(()=>{})}}
+test('abort rejects pending RPC',async()=>{const c=child(),a=new AbortController(),rpc=new AcpClient(c,{signal:a.signal});const p=rpc.rpc('initialize',{});a.abort();await assert.rejects(p,/cancelled/);rpc.close()});
+test('unexpected EOF rejects pending RPC',async()=>{const c=child(),rpc=new AcpClient(c);const p=rpc.rpc('initialize',{});c.stdout.end();await assert.rejects(p,/closed/);rpc.close()});
+test('RPC timeout is bounded',async()=>{const c=child(),rpc=new AcpClient(c,{timeoutMs:5});await assert.rejects(rpc.rpc('initialize',{}),/timeout/);rpc.close()});
+test('default rejects permission, no filesystem capability',async()=>{const c=child(),rpc=new AcpClient(c);let response='';c.stdin.on('data',b=>response+=b);c.stdout.write(JSON.stringify({id:12,method:'session/request_permission',params:{options:[{kind:'allow_once',optionId:'yes'}]}})+'\n');assert.equal(JSON.parse(response).result.outcome.outcome,'cancelled');rpc.close()});

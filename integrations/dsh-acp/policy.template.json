@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "approved": false,
+  "profileScope": "REPLACE_WITH_REVIEWED_INDEPENDENT_DEPLOYMENT_ID",
+  "policyRevision": "REPLACE_WITH_USER_APPROVED_POLICY_REVISION",
+  "allowedWorkspaces": [],
+  "allowedSelections": [],
+  "defaultSelection": null,
+  "permissionPolicy": "reject-all",
+  "promptTimeoutMs": 0,
+  "mcpServers": [],
+  "launch": {
+    "executable": "REPLACE_WITH_VERIFIED_ABSOLUTE_NODE_OR_ELECTRON_PATH",
+    "args": ["REPLACE_WITH_VERIFIED_ABSOLUTE_CLI_ENTRY", "--profile", "REPLACE_WITH_REVIEWED_DEDICATED_PROFILE"],
+    "cwd": "REPLACE_WITH_APPROVED_ABSOLUTE_WORKSPACE",
+    "env": {
+      "DSH_HOME": "REPLACE_WITH_ABSOLUTE_DEDICATED_HOME",
+      "DSH_AGENTS_HOME": "REPLACE_WITH_ABSOLUTE_DEDICATED_AGENTS_HOME"
+    }
+  }
+}

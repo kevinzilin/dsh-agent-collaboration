@@ -1,0 +1,260 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { Script } from 'node:vm';
+import { createBridge, decodeToolResult, PROTOCOL_VERSION, normalizeJobs, stateLabel, pollDelay, nearBottom, mergePage, observationGap, visibleEvents } from './runtime.mjs';
+import { resources, readResource, renderHtml, RESOURCE_URI, monitorToolMeta } from './resources.mjs';
+import { jobOptionLabel, jobDetails, jobDirection, jobConnection, catalogNotice, retentionNotice } from './app.mjs';
+
+function harness(options = {}) {
+  const sent = [], listeners = new Set(), timers = new Map(); let tick = 0;
+  const parent = { postMessage(message, origin) { sent.push({ message, origin }); } };
+  const bridge = createBridge({ target: parent, listen: fn => listeners.add(fn), unlisten: fn => listeners.delete(fn), setTimer: fn => { timers.set(++tick, fn); return tick; }, clearTimer: id => timers.delete(id), ...options });
+  const emit = (message, source = parent) => { for (const fn of [...listeners]) fn({ data: message, source }); };
+  const reply = (result, index = sent.length - 1) => emit({ jsonrpc: '2.0', id: sent[index].message.id, result });
+  const initialize = async () => { const promise = bridge.connect(); reply({ protocolVersion: PROTOCOL_VERSION, hostInfo: { name: 'fixture-host', version: '1' }, hostCapabilities: { serverTools: {} }, hostContext: { theme: 'dark' } }); await promise; };
+  return { bridge, sent, listeners, timers, emit, reply, initialize, parent };
+}
+const event = (seq, kind = 'message.delta', extra = {}) => ({ schemaVersion: 1, jobId: 'j1', channelId: 'c1', requestId: 'r1', seq, kind, occurredAt: '2026-12-10T12:00:00Z', visibility: 'public', actor: { backend: 'codex', role: 'assistant' }, payload: { text: `text ${seq}` }, ...extra });
+
+test('official JSON-RPC handshake: init → result → initialized → tools/call', async () => {
+  let context;
+  const h = harness({ onContext: x => { context = x; } });
+  await assert.rejects(h.bridge.callTool('collab_app_snapshot', {}), /尚未连接/);
+  await h.initialize();
+  assert.deepEqual(h.sent[0].message, { jsonrpc: '2.0', id: 'collab-ui-1', method: 'ui/initialize', params: { appInfo: { name: 'collab-monitor', version: '1.0.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' } });
+  assert.deepEqual(h.sent[1].message, { jsonrpc: '2.0', method: 'ui/notifications/initialized' });
+  assert.equal(h.sent[0].origin, '*'); assert.equal(context.theme, 'dark');
+  const pending = h.bridge.callTool('collab_app_snapshot', {});
+  assert.deepEqual(h.sent[2].message.params, { name: 'collab_app_snapshot', arguments: {} });
+  h.reply({ structuredContent: { jobs: [] } }); assert.deepEqual(await pending, { jobs: [] });
+  const events = h.bridge.callTool('collab_app_events', { jobId: 'j1', afterSeq: 2, limit: 100 });
+  assert.deepEqual(h.sent[3].message.params, { name: 'collab_app_events', arguments: { jobId: 'j1', afterSeq: 2, limit: 100 } });
+  h.reply({ structuredContent: { events: [], nextSeq: 2, hasMore: false, gap: false } }); await events;
+  assert.equal(h.timers.size, 0); h.bridge.close();
+});
+
+test('reject foreign sources, unrelated ids and malformed JSON-RPC responses', async () => {
+  const h = harness(); const promise = h.bridge.connect(); const id = h.sent[0].message.id;
+  const result = { protocolVersion: PROTOCOL_VERSION, hostInfo: {}, hostCapabilities: { serverTools: {} } };
+  h.emit({ jsonrpc: '2.0', id, result }, {});
+  h.emit({ jsonrpc: '2.0', id: 'unrelated', result });
+  h.emit({ jsonrpc: '2.0', id, result, error: { code: -1, message: 'bad' } });
+  h.emit({ jsonrpc: '2.0', id, error: { code: 'bad' } });
+  assert.equal(h.bridge.ready, false); assert.equal(h.timers.size, 1);
+  h.reply(result); await promise; h.bridge.close();
+});
+
+test('capability/version negotiation fails closed and allows manual reconnect', async () => {
+  const h = harness(); let p = h.bridge.connect(); h.reply({ protocolVersion: '1999', hostInfo: {}, hostCapabilities: {} }); await assert.rejects(p, /不兼容/);
+  p = h.bridge.connect(); h.reply({ protocolVersion: PROTOCOL_VERSION, hostInfo: {}, hostCapabilities: {} }); await assert.rejects(p, /serverTools/);
+  assert.equal(h.sent.some(s => s.message.method === 'tools/call'), false);
+  await h.initialize(); h.bridge.close();
+});
+
+test('only snapshot and events can be called; no send, cancel, approval, model requests', async () => {
+  const h = harness(); await h.initialize(); const count = h.sent.length;
+  for (const name of ['collab_send', 'collab_cancel', 'approve', 'ui/message', 'sampling/createMessage']) await assert.rejects(h.bridge.callTool(name), /禁止/);
+  assert.equal(h.sent.length, count); h.bridge.close();
+});
+
+test('timeout removes pending request; late result cannot satisfy next request', async () => {
+  const h = harness(); await h.initialize(); const p = h.bridge.callTool('collab_app_snapshot');
+  const oldId = h.sent.at(-1).message.id;
+  const reject = assert.rejects(p, /超时.*未知/); [...h.timers.values()][0](); await reject;
+  const next = h.bridge.callTool('collab_app_snapshot');
+  h.emit({ jsonrpc: '2.0', id: oldId, result: { structuredContent: { jobs: ['old'] } } });
+  h.reply({ structuredContent: { jobs: [] } }); assert.deepEqual(await next, { jobs: [] }); h.bridge.close();
+});
+
+test('context/tool input notifications and teardown are official method names', async () => {
+  let context, input, torn = false;
+  const h = harness({ onContext: c => { context = c; }, onInput: i => { input = i; }, onTeardown: () => { torn = true; } }); await h.initialize();
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme: 'light' } }); assert.equal(context.theme, 'light');
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { arguments: { jobId: 'j1' } } }); assert.equal(input.jobId, 'j1');
+  h.emit({ jsonrpc: '2.0', id: 0, method: 'ping' }); assert.deepEqual(h.sent.at(-1).message, { jsonrpc: '2.0', id: 0, result: {} });
+  h.emit({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'anything' } }); assert.equal(h.sent.at(-1).message.error.code, -32601);
+  const p = h.bridge.callTool('collab_app_snapshot'); const reject = assert.rejects(p, /关闭/);
+  h.emit({ jsonrpc: '2.0', id: 2, method: 'ui/resource-teardown', params: {} }); await reject;
+  assert.equal(torn, true); assert.equal(h.bridge.ready, false); assert.equal(h.listeners.size, 0); assert.equal(h.timers.size, 0);
+});
+
+test('tool errors, RPC errors and text JSON fallback surface without success fabrication', async () => {
+  assert.deepEqual(decodeToolResult({ content: [{ type: 'text', text: '{"jobs":[]}' }] }), { jobs: [] });
+  assert.throws(() => decodeToolResult({ isError: true, content: [{ type: 'text', text: 'ACCESS_DENIED' }] }), /ACCESS_DENIED/);
+  assert.throws(() => decodeToolResult({ content: [{ type: 'text', text: 'prefix {"jobs":[]}' }] }), /未返回/);
+  const h = harness(); await h.initialize(); const p = h.bridge.callTool('collab_app_snapshot');
+  h.emit({ jsonrpc: '2.0', id: h.sent.at(-1).message.id, error: { code: -32601, message: 'not found' } }); await assert.rejects(p, /not found/); h.bridge.close();
+});
+
+test('snapshot validation and unknown state are conservative', () => {
+  assert.throws(() => normalizeJobs({}), /jobs/);
+  assert.deepEqual(normalizeJobs({ jobs: [null, { jobId: 'a' }, { jobId: 'a' }, { state: 'running' }] }), [{ jobId: 'a' }]);
+  assert.equal(stateLabel('made-up'), '未知'); assert.equal(stateLabel('cancelling'), '请求取消中');
+});
+
+test('active/idle cadence, hidden/manual pause and bounded catch-up', () => {
+  assert.equal(pollDelay([{ state: 'accepted' }]), 1000);
+  assert.equal(pollDelay([{ state: 'cancelling' }]), 1000);
+  assert.equal(pollDelay([{ state: 'unknown' }]), 3500);
+  assert.equal(pollDelay([], { hasMore: true }), 50);
+  assert.equal(pollDelay([{ state: 'running' }], { hidden: true, hasMore: true }), null);
+  assert.equal(pollDelay([], { paused: true }), null);
+});
+
+test('event pages deduplicate, bound retention and preserve gaps/cursors', () => {
+  const p = mergePage([event(1)], { events: [event(1), event(3), event(2), event(2)], nextSeq: 3, hasMore: true, gap: true }, 1, 2);
+  assert.deepEqual(p.events.map(e => e.seq), [2, 3]); assert.equal(p.trimmed, 1); assert.equal(p.gap, true); assert.equal(p.nextSeq, 3);
+  assert.throws(() => mergePage([], { events: [], nextSeq: 2, hasMore: true }, 2), /未前进/);
+  assert.throws(() => mergePage([], { events: [event(9)], nextSeq: 2, hasMore: false }, 0), /序号/);
+  assert.throws(() => mergePage([], { events: [], nextSeq: 0, hasMore: false }, 1), /分页/);
+});
+
+test('reset replaces the whole window even with reused or backwards sequence numbers', () => {
+  const old = [event(1, 'message.completed', { payload: { text: 'stale answer' } }), event(9)];
+  for (const nextSeq of [2, 9, 12]) {
+    const replacement = event(1, 'message.completed', { payload: { text: 'replacement answer' } });
+    const page = mergePage(old, { events: [event(2), replacement, replacement], nextSeq, hasMore: true, reset: true, gap: false }, 9);
+    assert.deepEqual(page.events.map(e => e.seq), [1, 2]);
+    assert.equal(page.events[0].payload.text, 'replacement answer');
+    assert.equal(page.nextSeq, nextSeq); assert.equal(page.reset, true); assert.equal(page.gap, false);
+    assert.equal(page.added.length, 2);
+  }
+  assert.equal(old[0].payload.text, 'stale answer');
+  const empty = mergePage(old, { events: [], nextSeq: 0, hasMore: false, reset: true }, 9);
+  assert.deepEqual(empty.events, []); assert.equal(empty.nextSeq, 0); assert.equal(empty.gap, false);
+  assert.throws(() => mergePage(old, { events: [], nextSeq: -1, hasMore: false, reset: true }, 9), /分页/);
+  assert.throws(() => mergePage(old, { events: [], nextSeq: 0, hasMore: true, reset: true }, 9), /未前进/);
+  assert.throws(() => mergePage(old, { events: [], nextSeq: 2, hasMore: false, reset: 'true' }, 9), /分页/);
+});
+
+test('true observation gaps stay sticky across clean resets, not across selected jobs', () => {
+  const cleanReset = mergePage([event(1)], { events: [event(1)], nextSeq: 1, hasMore: false, reset: true, gap: false }, 1);
+  assert.equal(observationGap(false, {}, cleanReset), false);
+  assert.equal(observationGap(true, {}, cleanReset), true);
+  assert.equal(observationGap(false, { observationGap: true }, cleanReset), true);
+  const snapshotGap = observationGap(false, { observationGap: true });
+  assert.equal(observationGap(snapshotGap, { observationGap: false }, cleanReset), true);
+  const realGap = mergePage([], { events: [], nextSeq: 0, hasMore: false, reset: true, gap: true, observationGap: false }, 0);
+  assert.equal(realGap.gap, true); assert.equal(observationGap(false, {}, realGap), true);
+  const explicitGap = mergePage([], { events: [], nextSeq: 0, hasMore: false, observationGap: true }, 0);
+  assert.equal(explicitGap.gap, true);
+  assert.equal(observationGap(true, {}, undefined, true), false);
+  assert.equal(observationGap(true, undefined, undefined, true), false);
+  assert.equal(observationGap(false, { observationGap: true }, undefined, true), true);
+});
+
+test('UI retention is distinct from missing observations and only claims actual trimming', () => {
+  const page = mergePage([], { events: [event(1), event(2), event(3)], nextSeq: 3, hasMore: false, gap: false }, 0, 2);
+  assert.equal(page.trimmed, 1); assert.equal(page.gap, false);
+  assert.match(retentionNotice(page.trimmed > 0), /界面仅保留/);
+  assert.equal(retentionNotice(false), '');
+});
+
+test('canonical final text suppresses prior deltas; private events are omitted', () => {
+  const rows = visibleEvents([event(1), event(2, 'message.completed', { payload: { text: '<img src=x onerror=alert(1)>' } }), event(3, 'message.completed', { visibility: 'private' }), event(4, 'tool.started', { payload: { toolKind: 'read', privateReasoning: 'not rendered' } })]);
+  assert.equal(rows.length, 2); assert.equal(rows[0].text, '<img src=x onerror=alert(1)>');
+  assert.equal(rows[1].text, 'read · started'); assert.equal(JSON.stringify(rows).includes('not rendered'), false);
+  assert.equal(visibleEvents([event(1)], 'activity').length, 0);
+});
+
+test('chunks coalesce, canonical answer replaces named stream, and unknown kinds never dump payloads', () => {
+  const chunks = [event(1, 'message.delta', { messageId: 'stream', payload: { text: 'A' } }), event(2, 'message.delta', { messageId: 'stream', payload: { text: 'B' } })];
+  assert.equal(visibleEvents(chunks)[0].text, 'AB');
+  const answer = event(3, 'message.completed', { messageId: 'j1:answer', payload: { text: 'AB final' } });
+  assert.deepEqual(visibleEvents([...chunks, answer]).map(r => r.text), ['AB final']);
+  assert.equal(visibleEvents([event(1, 'private.reasoning', { payload: { text: 'never' } })]).length, 0);
+  assert.equal(visibleEvents([event(1, 'tool.updated', { payload: { toolKind: 'execute', status: 'completed', exitCode: 0 } })])[0].text, 'execute · completed · 退出码 0');
+});
+
+test('message folding cannot hide or coalesce messages from another job', () => {
+  const a = event(1, 'message.delta', { messageId: 'same', payload: { text: 'A' } });
+  const b = event(2, 'message.delta', { jobId: 'j2', messageId: 'same', payload: { text: 'B' } });
+  assert.deepEqual(visibleEvents([a, b]).map(row => row.text), ['A', 'B']);
+  assert.deepEqual(visibleEvents([a, { ...b, kind: 'message.completed', messageId: 'j2:answer' }]).map(row => row.text), ['A', 'B']);
+});
+
+test('scroll follow only near bottom, not while user reads history', () => {
+  assert.equal(nearBottom({ scrollHeight: 1000, scrollTop: 650, clientHeight: 300 }), false);
+  assert.equal(nearBottom({ scrollHeight: 1000, scrollTop: 690, clientHeight: 300 }), true);
+});
+
+test('resources/read emits actual self-contained HTML, not mock or external server', async () => {
+  const result = await readResource(RESOURCE_URI), item = result.contents[0];
+  assert.equal(resources[0].uri, item.uri); assert.equal(item.mimeType, 'text/html;profile=mcp-app'); assert.equal(item._meta.ui.csp.connectDomains.length, 0);
+  assert.equal(monitorToolMeta['com.google.antigravity/ui'].entrypoints[0].type, 'aux_pane');
+  assert.match(item.text, /<html lang="zh-CN"/);
+  assert.doesNotMatch(item.text, /(?:\bimport\s|\bexport\s|innerHTML|outerHTML|insertAdjacentHTML|fetch\(|XMLHttpRequest|WebSocket|<script[^>]*src=|<link)/);
+  const script = item.text.match(/<script type="module">([\s\S]*?)<\/script>/)[1]; new Script(script);
+  assert.match(script, /startMonitor\(\)/);
+  await assert.rejects(readResource('file:///secret'), /Unknown/);
+  assert.equal(await renderHtml(), item.text);
+});
+
+test('renderer uses text nodes and does not expose writable tool entrypoints', async () => {
+  const app = await readFile(new URL('app.mjs', import.meta.url), 'utf8');
+  assert.match(app, /text\.textContent = row\.text/);
+  assert.doesNotMatch(app, /innerHTML|collab_send|collab_cancel|ui\/message/);
+  assert.match(app, /token !== generation/); assert.match(app, /doc\.hidden/);
+  assert.match(app, /if \(follow && !focusedDetail\)/, 'keyboard disclosure focus must suppress automatic scroll');
+  assert.match(app, /details\.open = openDetails\.has/);
+  assert.match(app, /focus\(\{ preventScroll: true \}\)/);
+});
+
+test('same-session jobs remain distinguishable by backend project and job suffix', () => {
+  const first = { jobId:'job-00000000-0000-0000-0000-000000000001', state:'running', backend:'codex', session:'agy-default', cwd:'C:\\projects\\one', channelId:'ch-first', version:2 };
+  const second = { ...first, jobId:'job-00000000-0000-0000-0000-000000000002', cwd:'C:\\projects\\two' };
+  assert.notEqual(jobOptionLabel(first),jobOptionLabel(second));
+  for(const part of ['来源未记录 → Codex','agy-default','one','#00000001'])assert.ok(jobOptionLabel(first).includes(part));
+  assert.notEqual(jobOptionLabel(first),jobOptionLabel({...first,backend:'antigravity'}));
+  assert.ok(jobDetails(first).includes(`项目 ${first.cwd}`));
+  assert.ok(jobDetails(first).includes(`任务 ${first.jobId}`));
+  assert.ok(jobDetails(first).includes('会话 agy-default'));
+});
+test('explicit source and transport show Antigravity to DSH without inventing a channel', () => {
+  const job = { jobId: 'desktop-1', state: 'completed', backend: 'dsh', sourceBackend: 'antigravity', transport: 'desktop-bridge', session: 'collab-created-1', cwd: 'C:\\projects' };
+  assert.equal(jobDirection(job), 'Antigravity → DSH');
+  assert.match(jobOptionLabel(job), /Antigravity → DSH/);
+  assert.match(jobDetails(job), /Antigravity → DSH/);
+  assert.match(jobDetails(job), /连接方式 桌面桥接/);
+  assert.doesNotMatch(jobDetails(job), /频道|ACP|后端未知/);
+  assert.match(jobConnection({ ...job, channelId: 'recorded-channel' }), /连接方式 桌面桥接 · 频道 recorded-channel/);
+  assert.deepEqual(normalizeJobs({ jobs: [job] }), [job]);
+});
+
+test('legacy jobs retain target and channel while missing source is never guessed from labels', () => {
+  for (const session of ['agy-default', 'antigravity', 'dsh-to-codex']) {
+    const job = { jobId: 'legacy-1', backend: 'codex', session, cwd: 'C:\\antigravity\\workspace', channelId: 'legacy-channel' };
+    assert.equal(jobDirection(job), '来源未记录 → Codex');
+    assert.match(jobDetails(job), /连接方式 未记录 · 频道 legacy-channel/);
+    assert.deepEqual(normalizeJobs({ jobs: [job] }), [job]);
+  }
+  assert.equal(jobDirection({ backend: 'antigravity', sourceBackend: 'dsh' }), 'DSH → Antigravity');
+  assert.equal(jobDirection({ backend: 'dsh', sourceBackend: null }), '来源未记录 → DSH');
+  assert.equal(jobDirection({ backend: 'dsh', sourceBackend: '  ' }), '来源未记录 → DSH');
+  assert.equal(jobDirection({ backend: 'custom', sourceBackend: 'custom-source' }), 'custom-source → custom');
+  assert.equal(jobDirection({ backend: 'constructor' }), '来源未记录 → constructor');
+  assert.equal(jobConnection({}), '连接方式 未记录');
+});
+
+test('option paths are bounded but details retain full project text as data', () => {
+  const cwd='C:\\'+('long-project-name\\'.repeat(30))+'<script>alert(1)</script>';
+  const job={jobId:'job-12345678',backend:'codex',session:'default',state:'unknown',cwd};
+  assert.ok(jobOptionLabel(job).length<150);
+  assert.ok(jobOptionLabel(job).includes('…'));
+  assert.ok(jobDetails(job).includes(cwd));
+  assert.match(jobOptionLabel({}),/后端未知.*会话未知.*项目目录未知/);
+  assert.match(jobDetails(null),/请选择任务/);
+});
+test('catalog truncation remains explicit independently of event history gap', () => {
+  assert.equal(catalogNotice(), '');
+  assert.match(catalogNotice({ partial: true, count: 0 }), /目录不完整.*未显示不代表没有任务/);
+  assert.match(catalogNotice({ unavailableCount: 1 }), /授权已失效/);
+  assert.doesNotMatch(catalogNotice({ partial: true }), /观测存在缺口/);
+  const catalog=catalogNotice({hasMore:true,count:50});
+  assert.match(catalog,/最新 50 项/);assert.match(catalog,/更早任务未列出/);
+  assert.match(catalog,/没有任务列表翻页入口/);assert.match(catalog,/collab_status \/ collab_events/);
+  const both=catalogNotice({gap:true,hasMore:true,count:100});
+  assert.match(both,/观测存在缺口/);assert.match(both,/最新 100 项/);
+  assert.doesNotMatch(catalogNotice({gap:true,hasMore:false}),/更早任务/);
+});

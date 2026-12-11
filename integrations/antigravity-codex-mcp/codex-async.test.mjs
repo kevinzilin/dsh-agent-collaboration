@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { submitCodex, configureCodex } from './codex-async.mjs';
+const cwd = process.cwd();
+test('Codex returns job receipt without waiting or attaching request cancellation to execution', async () => {
+  let seen;
+  const job = { jobId: 'job-1', state: 'accepted' };
+  const result = await submitCodex({ cwd, prompt: 'review', model: 'm', reasoning_effort: 'xhigh', requestId: 'r1', timeout: 180 }, { service: async () => ({ send: async args => { seen = args; return job; } }) });
+  assert.equal(result.asynchronous, true); assert.equal(result.answer, ''); assert.equal(result.jobId, 'job-1');
+  assert.deepEqual(seen.executionConfig, { model: 'm', reasoningEffort: 'xhigh' });
+  assert.equal(seen.timeout, 180); assert.equal(seen.signal, undefined); assert.equal(seen.executionTimeout, undefined);
+});
+test('explicit configure checks durable idle before and inside the original session lock', async () => {
+  const calls = []; const idles = [];
+  const result = await configureCodex({ cwd, session: 'existing', reasoning_effort: 'high' }, { reader: async () => ({ assertChannelIdle: async id => { idles.push(id); calls.push('idle'); } }), withSessionLock: async (args, fn) => { calls.push('lock'); return fn(); }, run: async args => { calls.push('configure'); return args; } });
+  assert.deepEqual(calls, ['idle', 'lock', 'idle', 'configure']); assert.equal(result.session, 'agy-existing'); assert.equal(result.action, 'configure');
+  assert.deepEqual(idles[0], { backend: 'codex', cwd, session: 'agy-existing' });
+  await assert.rejects(configureCodex({ cwd, model: 'm' }, { reader: async () => ({ assertChannelIdle: async () => { throw Object.assign(Error('busy'), { code: 'CHANNEL_BUSY' }); } }), run: () => assert.fail(), withSessionLock: () => assert.fail() }), { code: 'CHANNEL_BUSY' });
+});
+test('unknown configuration keeps its code but never exposes native error details', async () => {
+  await assert.rejects(configureCodex({ cwd, model: 'm' }, { reader: async () => ({ assertChannelIdle: async () => {} }), withSessionLock: async (_a, fn) => fn(), run: async () => { throw Object.assign(new Error('PRIVATE_NATIVE_SECRET'), { code: 'CONFIGURATION_OUTCOME_UNKNOWN', details: { raw: 'PRIVATE_NATIVE_SECRET' } }); } }), e => e.code === 'CONFIGURATION_OUTCOME_UNKNOWN' && !e.message.includes('PRIVATE_NATIVE_SECRET') && e.details === undefined);
+});
+test('async admission does not silently change explicit approval policy or allow source injection', async () => {
+  const deps = { service: () => assert.fail('Must not admit') };
+  for (const extra of [{ permissions: 'approve-all' }, { sourceBackend: 'dsh' }, { session: '../x' }, { timeout: 0 }]) await assert.rejects(submitCodex({ cwd, prompt: 'x', ...extra }, deps), { code: 'INVALID_INPUT' });
+});
