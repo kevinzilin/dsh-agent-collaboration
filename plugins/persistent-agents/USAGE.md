@@ -15,12 +15,19 @@
 > 查看这个会话的状态和历史。
 
 推荐使用 `external_subagent_send`（`external_session_send` 保留为兼容别名）。它会按 backend + session + 精确 cwd 找到或创建会话，
-随后继续同一上下文。模型和推理强度如需指定，应在首轮前通过
-`external_session` 的 `configure` 设置；已有历史不会被重新绑定到另一个模型。
+随后继续同一上下文。已有会话的模型和推理强度，可在确认空闲后通过
+`external_session` 的 `configure` 设置；有历史不禁止配置，但不能因此更换原生会话。
+不要把“ensure 创建空会话后再 configure”当作可靠的首次初始化流程：Codex 的空会话可能尚未持久化，创建进程退出后不能严格恢复。DSH 与 Antigravity 的带配置 Codex 首轮发送都使用同连接初始化路径；未知旧会话不会迁移到该路径。
+
+## 会话独立选模型
+
+例如：「让 Codex 用 `gpt-6.2-sol`、`high` 新开一个独立审查，保持我当前的 `gpt-6.3-astra` 会话不变。」调度者应给这项独立工作使用单独的会话名，在首次发送时传 `model`，可选传 `reasoning_effort`。两者均只作用于该会话，实际支持范围由原生客户端返回。后续不传模型即沿用该会话选择；全新会话未指定时使用原生默认值。切换已有会话不应更换会话名，也不修改桌面配置。
+
+acpx 0.23 会把进程以 SIGTERM 退出的会话也显示为 `dead`。仅对 Codex，且进程已退出、没有队列租约、原生锁可取得、最后请求 ID 与完整日志中正常结束的终态相匹配时，才允许严格恢复原 ID 进行配置。`dead` 本身不证明空闲；已有 owner、未知结果、损坏日志或身份变化仍阻止操作。配置需要原生返回所选值，不能只依赖本地缓存回填。
 
 ## Antigravity 桌面端用法
 
-本机已注册 `antigravity-codex` stdio MCP 服务。Antigravity 桌面聊天可以直接
+请先注册 `antigravity-codex` stdio MCP 服务。Antigravity 桌面聊天可以直接
 调用 Codex，不需要手写终端命令：
 
 > Ask Codex to inspect the authentication flow.
@@ -51,9 +58,23 @@ DSH send activation → [collaboration-worker](<collaboration-worker.mjs>) → �
 - 根目录优先级：测试/内部显式 `deps.root` → 环境变量 `DSH_COLLAB_ROOT` → `~/.acpx/collaboration-v1`。根必须是绝对、受信任的本地目录；DSH worker、MCP 和监控器必须使用同一根才能看到同一批 jobs。
 - channel 身份严格为 `backend + exact cwd + session`，不改写为 Git 根、不改变原生持久会话身份。公共日志保留跨轮 jobs；旧 `trace` 仍是有界的最近一轮兼容摘要，不能还原过去的完整历史。
 - 最终父 Agent 返回兼容的 runner 结果，加 `jobId/channelId/requestId/jobState`。raw runner 对象及错误详情仅走内存/父进程输出，不作为公共日志存储；公共存储先投影，不保存 thought/reasoning/raw 输入输出。文本凭据过滤是尽力防护，不是完整 DLP。
-- `eventWarning/eventGap/traceWarning/monitorWarning` 表示观察不完整，不能隐去。正常共享 sink 有 256 条／1MiB 队列及有界 drain；大于 trace 的公开消息正文不会按 1024 字符裁切。父进程仍保留原先 1MiB stdout 收集上限；超限报错，不宣称完整返回。
+- `eventWarning/eventGap/traceWarning/monitorWarning` 表示观察不完整，不能隐去。公共 sink 将正在处理的批次计入 16384 条／8MiB 总预算，每批最多 256 条／256KiB，普通收尾最多 30 秒、取消宽限 2 秒；大于 trace 的公开消息正文不会按 1024 字符裁切。父进程仍保留原先 1MiB stdout 收集上限；超限报错，不宣称完整返回。
 - activation 的取消只向该 job 发 CAS 取消请求及其 executor 的 AbortSignal，绝不改为 session-wide CLI cancel。`ABORTED/TIMEOUT` 本身不是取消确认；未确认状态为 `unknown`，不能显示“已取消成功”。显式控制工具 `external_session cancel` 仍是既有 session 级动作。
-- `approve-all` 不受当前 core 支持：worker 显式走原 legacy runner，保留原审批策略，返回 `monitorUnavailable`，不悄悄降为 approve-reads，也不声称存在公共 job 监控。
+- 仅明确授权的 DSH `approve-all` 入口使用相同通道的持久准入、互斥和请求去重，不降低原有审批级别。协作记录为 `metadataOnly`：只记任务标识、状态等必要元数据，不写提示词、正文、工具活动或兼容 trace。重放不会重新执行，也不返回旧答案。原生后端自己的历史不属于该承诺。
+- 断链或队列回执不明确时，任务进入 `unknown`，同通道禁止另发或改配置。配置只占用本通道；控制结果不确定、进程中断时保留占用，不靠 PID 或超时自动解锁。
+- `history` 从结构化会话中只取用户和助手的公开文字，不再使用 CLI 拼接的预览。新输出在进入 trace、事件队列和结果前跨分片过滤常见凭据格式。已存在的历史日志不改写，任意敏感自然语言不能保证完全过滤。
+
+## 首轮带配置的 Codex 请求
+
+Antigravity 的 `delegate_to_codex` / `codex_send` 可在发送时携带模型／推理强度。新会话不再先执行独立 ensure 再 configure，而由受控适配层在同一连接内完成创建、确认配置和首轮发送。它沿用原生日志写入与请求标识，创建前持有 scope 与预分配 record 的保护锁；不以自动重试、占位消息或模型降级解决初始化失败。
+
+适配层只支持已校验的 acpx 0.23.0 源码及依赖组合。版本或摘要不匹配时拒绝执行，不修改全局安装、不自动降级。已有记录（包括空记录、关闭记录和未完成记录）不会被当作新会话重建；原有空会话的单独 configure 仍要求能够严格恢复。
+
+首次初始化如果收到明确的参数拒绝，且没有任何已确认配置项、任何提示发送或历史，并已完成连接清理，可使用**同一会话名、新请求 ID、显式修正被拒字段**进行纠正。保留原 acpx 记录标识，并说明空线程原生 ID 的变化；原请求重放不执行。历史会话、未确认结果和部分成功不适用。恢复已有会话时，按最初选定的身份及模型／强度检查配置和发送，发现变化即中止。`codex_status` 保留 `session` 名称并用 `sessionDetails` 单独返回配置。
+
+公共配置错误可附加 `{ causeCode, phase, acknowledged }` 三个有限字段，区分恢复、模型、强度、持久化与核验阶段；原始异常文本、堆栈、嵌套原因和路径不随这些字段落盘。旧历史没有记录的原因不补造。
+
+详细验收要求见[首轮配置修复约束](<../../docs/first-turn-configuration-fix.md>)。离线模拟通过不等于真实模型或常驻 MCP 已更新，实际测试结果与加载状态以交付说明为准。
 
 ## 重连与安装边界
 

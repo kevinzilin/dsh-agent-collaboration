@@ -36,7 +36,8 @@ test('fresh worker imports updated transitive store schema while same-process ca
   for (const name of ['collab-core', 'collab-monitor-reader']) await cp(new URL(`../../integrations/${name}`, import.meta.url), join(base, 'integrations', name), { recursive: true });
   const storePath = join(base, 'integrations', 'collab-core', 'store.mjs');
   const freshStore = await readFile(storePath, 'utf8');
-  const oldStore = freshStore.replace(", 'sourceBackend', 'transport']", ']');
+  // Simulate the old allowlist independently of newer optional job fields.
+  const oldStore = freshStore.replace(", 'sourceBackend', 'transport'", '');
   assert.notEqual(oldStore, freshStore);
   await writeFile(storePath, oldStore);
   const { createCollaborationReader } = await import(pathToFileURL(join(base, 'integrations', 'collab-core', 'index.mjs')));

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, writeFile, rm, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDshAcpService } from './index.mjs';
@@ -31,9 +31,10 @@ async function setup(t, flags = {}) {
           return { sessionId: params.sessionId, configOptions: state.options, ...(flags.resumeOverride ?? {}) };
         }
         if (method === 'session/close') return {};
-        if (method === 'session/set_config_option') { if (flags.modelFail) throw Object.assign(new Error('rejected'), { code: 'DSH_ACP_RPC_ERROR' }); state.options = params.configId === 'model' ? options(params.value) : options(state.options[0].currentValue, params.value); return { configOptions: state.options }; }
+        if (method === 'session/set_config_option') { if (flags.modelFail || (flags.rejectEffort && params.configId === 'reasoning_effort')) throw Object.assign(new Error('rejected'), { code: 'DSH_ACP_RPC_ERROR', rpcCode: -32602 }); state.options = flags.setterOverride ?? (params.configId === 'model' ? options(params.value) : options(state.options[0].currentValue, params.value)); return { configOptions: state.options }; }
         if (method === 'session/prompt') {
           if (flags.holdPrompt) return new Promise(resolve => { release = resolve; flags.promptStarted?.(); });
+          if (flags.prompt) return flags.prompt(listeners.get(params.sessionId));
           listeners.get(params.sessionId)?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'public answer' } }); return { stopReason: 'end_turn' };
         }
         throw new Error('Unexpected ACP method');
@@ -157,7 +158,7 @@ test('uncertain control failures persist unknown and prohibit retry resume or cl
 test('preprompt actual control mismatch blocks prompt and persists observed policy', async t => {
   const flags = {}; const x = await setup(t, flags); await x.service.ensure(x.identity);
   flags.subscribe = () => { Object.assign(x.states.get('native-1'), nativePolicy('workspace-write')); };
-  assert.equal((await x.send('drift')).status, 'unknown'); const status = await x.service.status(x.identity); assert.equal(status.state, 'configuration_failed'); assert.equal(status.permissionMode, 'workspace-write'); assert.equal(x.calls.some(x => x.method === 'session/prompt'), false);
+  await assert.rejects(x.send('drift'), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' }); const status = await x.service.status(x.identity); assert.equal(status.state, 'configuration_failed'); assert.equal(status.permissionMode, 'workspace-write'); assert.equal(x.calls.some(x => x.method === 'session/prompt'), false);
 });
 test('resume binds persisted permission without restoring default over native drift', async t => {
   const x = await setup(t); await x.service.ensure(x.identity); await x.service.configure({ ...x.identity, permissionMode: 'workspace-write' }); await x.service.dispose(); Object.assign(x.states.get('native-1'), nativePolicy('read-only'));
@@ -174,6 +175,26 @@ test('in-flight permission control excludes ACP and second configuration', async
   flags.control = async method => { if (method === 'configure') { entered(); await hold; } };
   const pending = x.service.configure({ ...x.identity, permissionMode: 'workspace-write' }); await started;
   await assert.rejects(x.send('during-control'), { code: 'DSH_ACP_SESSION_BUSY' }); await assert.rejects(x.service.configure({ ...x.identity, model: 'model-b' }), { code: 'DSH_ACP_SESSION_BUSY' }); finish(); assert.equal((await pending).permissionMode, 'workspace-write');
+});
+test('partial model change plus rejected effort cannot be adopted by permission-only recovery', async t => {
+  const flags = {};
+  const x = await setup(t, flags);
+  const original = await x.service.configure({ ...x.identity, model: 'model-b' });
+  flags.rejectEffort = true;
+  // model-a/low is permitted, but it is only the intermediate native value.
+  await assert.rejects(x.service.configure({ ...x.identity, model: 'model-a', reasoningEffort: 'high' }), { code: 'DSH_ACP_CONFIG_UNAVAILABLE' });
+  const failed = await x.service.status(x.identity);
+  assert.deepEqual(failed.selection, original.selection);
+  assert.equal(failed.selectionDrift, true);
+  assert.equal(failed.state, 'configuration_failed');
+  await assert.rejects(x.service.configure({ ...x.identity, permissionMode: 'workspace-write' }), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
+  await assert.rejects(x.send('intermediate'), { code: 'DSH_ACP_CONFIG_INVALID' });
+  assert.ok(!x.calls.some(call => ['session/prompt', 'control/configure'].includes(call.method)));
+  flags.rejectEffort = false;
+  const fixed = await x.service.configure({ ...x.identity, model: 'model-a', reasoningEffort: 'high' });
+  assert.deepEqual(fixed.selection, { model: 'model-a', reasoningEffort: 'high' });
+  assert.equal(fixed.nativeSessionId, original.nativeSessionId);
+  assert.equal((await x.send('corrected')).status, 'completed');
 });
 test('combined partial failure preserves actual model and requires explicit recovery', async t => {
   const flags = {}; const x = await setup(t, flags); await x.service.ensure(x.identity); flags.controlError = { method: 'configure', code: 'DSH_ACP_CONTROL_DENIED' };
@@ -218,6 +239,127 @@ test('cancellation during preprompt control read never submits prompt', async t 
   flags.subscribe = () => { flags.control = method => { if (method === 'get') controller.abort(); }; };
   const result = await x.send('cancel-get', {}, { signal: controller.signal }); assert.equal(result.status, 'cancelled'); assert.equal(x.calls.some(x => x.method === 'session/prompt'), false); assert.equal((await x.service.status(x.identity)).state, 'idle');
 });
+for (const reconnect of [false, true]) for (const target of ['model', 'effort', 'unapproved']) {
+  test(`v2 ${reconnect ? 'resume' : 'live update'} rejects ${target} drift; only explicit correction restores same ID`, async t => {
+    const x = await setup(t);
+    const requested = { model: 'model-a', reasoningEffort: 'high' };
+    const first = await x.service.configure({ ...x.identity, ...requested });
+    if (reconnect) await x.service.dispose();
+    const s = reconnect ? x.create() : x.service;
+    const native = x.states.get(first.nativeSessionId);
+    native.options = target === 'effort' ? options('model-a', 'low') : options(target === 'model' ? 'model-b' : 'outside');
+    const task = { ...x.identity, backend: 'dsh', requestId: 'drift', prompt: 'must not send' };
+    await assert.rejects(s.execute(task), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
+    const failed = await s.status(x.identity);
+    assert.equal(failed.state, 'configuration_failed'); assert.deepEqual(failed.selection, requested);
+    await assert.rejects(s.configure({ ...x.identity, permissionMode: 'workspace-write' }), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
+    assert.equal(x.calls.some(c => ['control/configure', 'session/prompt'].includes(c.method)), false);
+    await s.dispose();
+    const restarted = x.create();
+    await assert.rejects(restarted.execute({ ...task, requestId: 'blocked' }), { code: 'DSH_ACP_CONFIG_INVALID' });
+    const corrected = await restarted.configure({ ...x.identity, ...requested });
+    assert.equal(corrected.nativeSessionId, first.nativeSessionId); assert.deepEqual(corrected.selection, requested);
+    assert.deepEqual(native.options, options('model-a', 'high'));
+    assert.equal((await restarted.execute({ ...task, requestId: 'fixed' })).status, 'completed');
+    assert.equal(x.calls.filter(c => c.method === 'session/new').length, 1);
+    assert.equal(x.calls.filter(c => c.method === 'session/prompt').length, 1);
+  });
+}
+
+test('permission read race: check cached selection after final await and reserve rejected request', async t => {
+  for (const changed of [options('model-b'), options('model-a', 'high'), options('outside'), undefined, [...options(), ...options()]]) {
+    const flags = {}, x = await setup(t, flags); const original = await x.service.ensure(x.identity);
+    flags.subscribe = () => { flags.control = async (method, { sessionId }, states) => {
+      if (method === 'get') { await Promise.resolve(); states.get(sessionId).options = changed; }
+    }; };
+    await assert.rejects(x.send('last-rpc'), e => ['DSH_ACP_CONFIG_INVALID', 'DSH_ACP_CONFIGURATION_MISMATCH'].includes(e.code));
+    assert.equal(x.calls.some(c => c.method === 'session/prompt'), false);
+    delete flags.control; delete flags.subscribe;
+    const state = await x.service.status(x.identity);
+    assert.equal(state.state, 'configuration_failed'); assert.deepEqual(state.selection, original.selection);
+    x.states.get(original.nativeSessionId).options = options();
+    await x.service.configure({ ...x.identity, ...original.selection });
+    assert.equal((await x.send('last-rpc')).status, 'unknown');
+    assert.equal(x.calls.some(c => c.method === 'session/prompt'), false);
+    assert.equal((await x.send('next')).status, 'completed');
+  }
+});
+
+test('drift during configuration control cannot be acknowledged; explicit choice may match observed native state', async t => {
+  const flags = {}, x = await setup(t, flags); const original = await x.service.ensure(x.identity);
+  flags.control = (method, { sessionId }, states) => { if (method === 'configure') states.get(sessionId).options = options('model-b'); };
+  await assert.rejects(x.service.configure({ ...x.identity, permissionMode: 'workspace-write' }), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
+  const failed = await x.service.status(x.identity);
+  assert.equal(failed.state, 'configuration_failed'); assert.deepEqual(failed.selection, original.selection);
+  const corrected = await x.service.configure({ ...x.identity, model: 'model-b' });
+  assert.deepEqual(corrected.selection, { model: 'model-b' }); assert.equal(corrected.nativeSessionId, original.nativeSessionId);
+});
+
+test('a mismatched effort response cannot promote a different approved model or trigger permission mutation', async t => {
+  const flags = {}, x = await setup(t, flags); const original = await x.service.ensure(x.identity);
+  flags.setterOverride = options('model-b');
+  await assert.rejects(x.service.configure({ ...x.identity, reasoningEffort: 'high', permissionMode: 'workspace-write' }), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
+  const failed = await x.service.status(x.identity);
+  assert.deepEqual(failed.selection, original.selection); assert.equal(failed.selectionDrift, true);
+  await assert.rejects(x.service.configure({ ...x.identity, permissionMode: 'workspace-write' }), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
+  assert.equal(x.calls.some(c => c.method === 'control/configure'), false);
+  delete flags.setterOverride;
+  const fixed = await x.service.configure({ ...x.identity, ...original.selection });
+  assert.equal(fixed.state, 'idle'); assert.equal(fixed.selectionDrift, undefined);
+});
+
+test('drifted native permission is observable but cannot be adopted by a model-only change', async t => {
+  const x = await setup(t); const original = await x.service.ensure(x.identity);
+  Object.assign(x.states.get(original.nativeSessionId), nativePolicy('workspace-write'));
+  const failed = await x.service.status(x.identity);
+  assert.equal(failed.state, 'configuration_failed'); assert.equal(failed.permissionMode, 'workspace-write');
+  await x.service.dispose(); const resumed = x.create();
+  await assert.rejects(resumed.configure({ ...x.identity, model: 'model-b' }), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
+  assert.equal(x.calls.some(c => ['control/configure','session/set_config_option','session/prompt'].includes(c.method)), false);
+  const fixed = await resumed.configure({ ...x.identity, permissionMode: 'read-only', model: 'model-b' });
+  assert.equal(fixed.permissionMode, 'read-only'); assert.equal(fixed.nativeSessionId, original.nativeSessionId);
+});
+
+test('a failed pre-submit state write is unknown and retains the affected guard if no marker can be written', async t => {
+  const flags = {}, x = await setup(t, flags); await x.service.ensure(x.identity);
+  const directory = join(x.root, 'ledger');
+  const filename = (await readdir(directory)).find(name => name.endsWith('.json'));
+  assert.match(filename, /^[a-f0-9]{64}\.json$/);
+  const target = join(directory, filename);
+  flags.subscribe = () => { flags.control = async (method, {sessionId}, states) => {
+    if (method !== 'get') return;
+    states.get(sessionId).options = options('outside');
+    await rename(target, `${target}.before`); await mkdir(target);
+  }; };
+  await assert.rejects(x.send('write-fault'), { code: 'DSH_ACP_CONTROL_UNKNOWN' });
+  assert.equal(x.calls.some(c => c.method === 'session/prompt'), false);
+  await assert.rejects(x.send('no-retry'), { code: 'DSH_ACP_OUTCOME_UNKNOWN' });
+  assert.equal((await x.service.status(x.identity)).state, 'unknown');
+  await assert.rejects(x.service.dispose(), { code: 'DSH_ACP_CLEANUP_UNKNOWN' });
+  assert.equal((await readdir(directory)).filter(name => name.endsWith('.lock')).length, 1);
+});
+
+test('stream credentials split across tools are filtered before event delivery; only normal completion flushes a pending prefix', async t => {
+  for (const ending of ['end_turn', 'cancelled', 'throw']) {
+    const events = [], flags = {}, x = await setup(t, flags); const controller = new AbortController();
+    flags.prompt = emit => {
+      const text = value => emit({ sessionUpdate:'agent_message_chunk', content:{type:'text', text:value} });
+      text('pass'); text('word='); emit({sessionUpdate:'tool_call',kind:'read',toolCallId:'safe-tool'});
+      text('SYNTHETIC_SE'); text('NTINEL '); text('sk');
+      if (ending === 'throw') throw new Error('disconnect');
+      if (ending === 'cancelled') controller.abort();
+      return {stopReason:ending};
+    };
+    const result = await x.send('split', {}, { signal:controller.signal, onEvent: async e => events.push(e) });
+    assert.doesNotMatch(JSON.stringify({ result, events }), /SYNTHETIC|NTINEL/);
+    assert.equal(events.some(e => e.toolCallId === 'safe-tool'), true);
+    const body = events.filter(e => e.type === 'text_delta').map(e => e.text).join('');
+    assert.equal(body, `password=[REDACTED] ${ending === 'end_turn' ? 'sk' : ''}`);
+    assert.equal(result.status, ending === 'end_turn' ? 'completed' : ending === 'cancelled' ? 'cancelled' : 'unknown');
+    if (result.status !== 'unknown') assert.equal(result.answer, body);
+  }
+});
+
 test('v2 rejects unknown task fields, outside snapshot and legacy approval escalation', async t => {
   const x = await setup(t);
   for (const extra of [{ executionConfig: { permissionMode: 'danger-full-access' } }, { executionConfig: { permissionMode: 'read-only', launch: {} } }, { executionConfig: {} }, { permissions: 'approve-all' }]) await assert.rejects(x.send('invalid', extra));

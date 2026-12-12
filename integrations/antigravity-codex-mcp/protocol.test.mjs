@@ -5,7 +5,16 @@ import { createInterface } from 'node:readline';
 import { resolve, join } from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { startMcpServer, persistent } from './server.mjs';
+import { startMcpServer, persistent, inspect } from './server.mjs';
+
+test('codex_status preserves both the public label and native session selection',async()=>{
+  const summary={model:'selected',desiredOptions:{reasoning_effort:'high'},nativeSessionId:'original',configOptions:[{category:'thought_level',currentValue:'high'}]};
+  const result=await inspect('status',{session:'review',cwd:resolve('fixture')},{
+    lock:async(a,fn)=>{assert.equal(a.session,'agy-review');return fn();},
+    execute:async a=>{assert.equal(a.action,'status');return {ok:true,status:[],session:summary};},
+  });
+  assert.equal(result.session,'review');assert.deepEqual(result.sessionDetails,summary);
+});
 
 test('legacy persistent entry retains synchronous result and exposes monitor job without changing permissions', async () => {
   const calls = [];

@@ -15,6 +15,19 @@ test('async tools pin Codex and agy scope; omit approvals that cannot be granted
   await assert.rejects(call('collab_send', { requestId: 'r2', cwd: 'relative', prompt: 'hello' }), { code: 'INVALID_INPUT' });
 });
 
+test('collab_send selects the model per new session and never silently drops a choice',async()=>{
+  const inputs=[];
+  const call=createCollaborationTools({service:{send:async input=>inputs.push(input)}});
+  const base={cwd:resolve('fixture'),prompt:'test'};
+  await call('collab_send',{...base,session:'first',requestId:'a',model:'gpt-6.2-sol',reasoning_effort:'high'});
+  await call('collab_send',{...base,session:'second',requestId:'b',model:'gpt-6.3-astra'});
+  await call('collab_send',{...base,session:'first',requestId:'c'});
+  assert.deepEqual(inputs.map(x=>[x.session,x.executionConfig]),[
+    ['agy-first',{model:'gpt-6.2-sol',reasoningEffort:'high'}],['agy-second',{model:'gpt-6.3-astra'}],['agy-first',undefined]]);
+  await assert.rejects(call('collab_send',{...base,requestId:'d',model:' bad '}),{code:'INVALID_INPUT'});
+  assert.equal(inputs.length,3);
+});
+
 test('poll and wait are passive, cursor and version pass through exactly', async () => {
   const calls = [];
   const service = Object.fromEntries(['status', 'events', 'result', 'list', 'wait', 'cancel'].map(k => [k, async (...args) => (calls.push([k, ...args]), {})]));
@@ -46,6 +59,6 @@ test('executor delegates through shared runner lock and forwards signal and even
   assert.equal(calls.length, 3);
   calls.length = 0;
   await execute({ backend: 'codex', cwd: resolve('.'), session: 'agy-default', prompt: 'next', executionConfig: { model: 'native-m', reasoningEffort: 'high' } }, { signal, onEvent });
-  assert.deepEqual(calls.map(([kind, input]) => kind === 'run' ? input.action : kind), ['lock', 'ensure', 'configure', 'send']);
-  assert.equal(calls[2][1].reasoning_effort, 'high');
+  assert.deepEqual(calls.map(([kind, input]) => kind === 'run' ? input.action : kind), ['lock', 'send']);
+  assert.deepEqual(calls[1][1].executionConfig,{model:'native-m',reasoningEffort:'high'});
 });

@@ -1,6 +1,9 @@
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { open, readFile, unlink, writeFile, rename } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, open, readFile, realpath, unlink, writeFile, rename } from 'node:fs/promises';
+import { normalizeConfigurationFailure } from './configuration-error.mjs';
+import { uncertainQueueCode } from '../../integrations/collab-core/projection.mjs';
+import { createStreamRedactor, redactText } from '../../integrations/collab-core/stream-redaction.mjs';
 
 import { resolveAcpxPaths, resolveAcpxConfigurePaths } from '../../integrations/acpx/runtime-paths.mjs';
 // Resolved lazily from this release's dependencies or an explicit package path.
@@ -59,6 +62,34 @@ export async function loadConfigureRuntime(testOptions={}) {
     resolveRequestedModelId: engine.et, resolveRequestedConfigOption: engine.$,
     readRecord: storage.R, writeRecord: storage.B,
     readTail: record => new storage.J(record).readTail(),
+    async verifyRetiredTurn(record, tail, signal) {
+      // Re-read only the last event into the page. An anchored but empty or
+      // mismatched log is not evidence that THIS request finished.
+      const page = await new storage.J(record).read(signal, {after:tail.sequence-1,maxBytes:65536});
+      const [last] = page.events;
+      return page.events.length===1 && page.sequence===tail.sequence && page.activeAnchored &&
+        !page.activePartial && page.requestId===null && last.type==='turn_result' &&
+        last.requestId===record.lastRequestId && last.result?.status==='completed' && last.result.stopReason==='end_turn';
+    },
+    async guardAbsentOwner(record, signal) {
+      // Match acpx 0.23's queueLockFilePath + lease mutation guard. A CLI
+      // health probe alone collapses unreadable/stale leases into 'no owner'.
+      const queueDir=path.join(storage.gt(),'..','queues');
+      await mkdir(queueDir,{recursive:true,mode:0o700});
+      const key=createHash('sha256').update(record.acpxRecordId).digest('hex').slice(0,24);
+      const lease=path.join(await realpath(queueDir),key+'.lock');
+      const owner=await storage.T({signal});
+      const guard=await locks.acquireFileLock(lease,{
+        managerKey:'acpx.queue-lease-mutation',lockPath:lease+'.guard',staleMs:Infinity,
+        timeoutMs:15,retry:{retries:0},payload:()=>owner.payload,
+        shouldReclaim:()=>false,shouldRemoveStaleLock:()=>false,
+      }).catch(()=>{throw failure('SESSION_LOCKED','Queue ownership is changing or unverified');});
+      try {
+        const absent=await lstat(lease).then(()=>false,e=>e.code==='ENOENT');
+        if(!absent || !await guard.verifyStillHeld())throw failure('SESSION_STATUS_UNKNOWN','Queue lease is present or unreadable');
+        return async()=>guard.release();
+      } catch(error) {await guard.release();throw error;}
+    },
     async readConfigState(record) {
       try {
         const state=JSON.parse(await readFile(lockPathFor(record)+'.dsh-config.json','utf8'));
@@ -105,6 +136,14 @@ function assertConfigIdentity(snapshot, expected) {
     throw failure('SESSION_MISMATCH','Session identity changed during configure; no replacement is allowed');
   }
 }
+// codex-acp returns the full option list. Never treat acpx's fallback to
+// the requested value in applyModelSelection as acknowledgement by Codex.
+export function confirmCodexOption(response, id, value) {
+  const options=response?.configOptions;
+  const matches=Array.isArray(options) ? options.filter(o=>o?.id===id) : [];
+  if(matches.length!==1 || matches[0].currentValue!==value)
+    throw failure('CONFIGURATION_MISMATCH','Codex did not confirm the requested session option');
+}
 function confirmConfig(record, requested) {
   const options=record.acpx?.config_options ?? [];
   if(requested.model!==undefined && record.acpx?.current_model_id!==requested.model &&
@@ -121,21 +160,39 @@ export async function strictConfigure(a, dependencies={}) {
   const api=await (dependencies.loadConfigureRuntime ?? loadConfigureRuntime)();
   check();
   const release=await api.acquire(a.record,a.signal);
-  let mutationStarted=false, acknowledged=[];
+  let mutationStarted=false, acknowledged=[], phase='verify', releaseLease;
   try {
     const prior=await api.readConfigState(a.record);
+    if(prior?.state==='failed' && prior.firstTurnRejected===true)
+      throw failure('CONFIGURATION_FAILED','The empty first turn was rejected. Send a new request with an explicitly corrected selection in the original session.');
     if(prior && !['confirmed','failed'].includes(prior.state))throw failure('CONFIGURATION_OUTCOME_UNKNOWN','Previous configuration outcome is unknown; inspect without retrying');
-    check(); await a.checkIdle(); check();
+    check();
+    if(a.backend==='codex')releaseLease=await api.guardAbsentOwner(a.record,a.signal);
+    check(); const ownerState=await a.checkIdle(); check();
     const record=await api.readRecord(a.record.acpxRecordId);
     assertConfigIdentity(record,a.record);
+    if(ownerState==='retired') {
+      if(a.backend!=='codex' || record.pid!=null || record.lastAgentExitSignal!=='SIGTERM' ||
+        record.lastAgentExitCode!=null || record.lastAgentDisconnectReason!=='process_exit' ||
+        !nonempty(record.lastRequestId) || !record.messages?.length ||
+        ['lastRequestId','lastAgentExitAt','lastPromptAt','lastSeq'].some(k=>record[k]!==a.record[k]) ||
+        !(Date.parse(record.lastAgentExitAt)>=Date.parse(record.lastPromptAt)))
+        throw failure('SESSION_STATUS_UNKNOWN','Cannot verify the retired Codex owner');
+    }
     const tail=await api.readTail(record);
     // No owner is not enough: a partial/unsettled journal is an unknown turn.
     if(!tail || tail.requestId!==null || tail.activePartial || (record.lastRequestId && !tail.activeAnchored))
       throw failure('SESSION_OUTCOME_UNKNOWN','Previous turn is not confirmed settled; inspect before configure');
+    if(ownerState==='retired' && (!Number.isSafeInteger(tail.sequence) || tail.sequence<1 ||
+      tail.messageSequence!==record.lastSeq || !await api.verifyRetiredTurn(record,tail,a.signal)))
+      throw failure('SESSION_OUTCOME_UNKNOWN','No matching completed turn for the retired Codex owner');
+    check();
     const authority={signal:a.signal,assertActive:check};
     const request={model:a.model,reasoning_effort:a.reasoning_effort};
+    phase='persist';
     await api.writeConfigState(record,{state:'pending',requested:request});
     mutationStarted=true;
+    phase='resume';
     const control=task=>bounded(task,dependencies.controlTimeoutMs??(a.timeout??180)*1000,'Configuration control');
     const result=await api.withConnectedSession({
       sessionRecordId:record.acpxRecordId,
@@ -145,50 +202,65 @@ export async function strictConfigure(a, dependencies={}) {
       authPolicy:a.cliConfig?.authPolicy,
       replacingConfigOption:{key:a.model!==undefined?'model':a.backend==='codex'?'reasoning_effort':'thought_level'},
       loadRecord:async()=>structuredClone(record),
-      saveRecord:async snapshot=>{assertConfigIdentity(snapshot,a.record);await api.writeRecord(snapshot);},
+      saveRecord:async snapshot=>{assertConfigIdentity(snapshot,a.record);try {await api.writeRecord(snapshot);} catch(error) {phase='persist';throw error;}},
       onClientAvailable:()=>check(),
       run:async ({client,sessionId,record:current})=>{
         check(); assertConfigIdentity(current,a.record);
         if(sessionId!==a.record.acpSessionId)throw failure('SESSION_MISMATCH','Native session changed during strict reconnect');
         if(a.model!==undefined) {
+          phase='configure_model';
           const models=api.advertisedModelState(current.acpx);
           const resolved=api.resolveRequestedModelId({requestedModel:a.model,models,agentCommand:current.agentCommand});
           const response=await control(()=>client.setSessionModel(sessionId,a.model,models,authority));
+          phase='verify';
+          if(a.backend==='codex')confirmCodexOption(response,models?.configId??'model',a.model);
           current.acpx=api.applyModelSelection(current.acpx,a.model,response,resolved);
-          check();confirmConfig(current,{model:a.model});await api.writeRecord(current);acknowledged.push('model');
+          phase='verify';check();confirmConfig(current,{model:a.model});
+          phase='persist';await api.writeRecord(current);acknowledged.push('model');
         }
         if(a.reasoning_effort!==undefined) {
-          check();
+          check();phase='configure_effort';
           const key=a.backend==='codex'?'reasoning_effort':'thought_level';
           const models=api.advertisedModelState(current.acpx);
           const {modelConfigId,resolvedValue}=api.resolveRequestedConfigOption({configId:key,value:a.reasoning_effort,models,agentCommand:current.agentCommand});
           const response=await control(()=>client.setSessionConfigOption(sessionId,key,a.reasoning_effort,models,authority));
+          phase='verify';
+          if(a.backend==='codex') {
+            confirmCodexOption(response,key,a.reasoning_effort);
+            if(a.model!==undefined)confirmCodexOption(response,modelConfigId??'model',a.model);
+          }
           current.acpx=api.applyConfigOptionSelection(current.acpx,key,a.reasoning_effort,response,modelConfigId,resolvedValue);
-          check();confirmConfig(current,a);await api.writeRecord(current);acknowledged.push('reasoning_effort');
+          phase='verify';check();confirmConfig(current,a);
+          phase='persist';await api.writeRecord(current);acknowledged.push('reasoning_effort');
         }
       },
     });
-    check(); assertConfigIdentity(result.record,a.record);confirmConfig(result.record,a);
+    phase='verify';check(); assertConfigIdentity(result.record,a.record);confirmConfig(result.record,a);
     const confirmed=await api.readRecord(a.record.acpxRecordId);
     assertConfigIdentity(confirmed,a.record);confirmConfig(confirmed,a);
-    await api.writeConfigState(record,{state:'confirmed',requested:request});
+    phase='persist';await api.writeConfigState(record,{state:'confirmed',requested:request});
     return confirmed;
   } catch(error) {
     if(mutationStarted) {
       // Any uncertain transport, identity, persistence or timeout stays blocked.
       // A definitive native invalid-parameter response may be corrected explicitly.
-      const known=error?.code===-32602 || error?.code==='REQUESTED_MODEL_UNSUPPORTED';
-      await api.writeConfigState(a.record,{state:known?'failed':'unknown',acknowledged}).catch(()=>{});
+      const controlling=phase==='configure_model'||phase==='configure_effort';
+      const invalidParam=error?.code===-32602 || error?.acp?.code===-32602;
+      const known=controlling && (invalidParam || ['ACP_MODEL_UNSUPPORTED','REQUESTED_MODEL_UNSUPPORTED'].includes(error?.code));
+      const details=normalizeConfigurationFailure(known && invalidParam ? {code:-32602} : error,phase,acknowledged);
+      await api.writeConfigState(a.record,{state:known?'failed':'unknown',...details}).catch(()=>{});
       throw failure(known?'CONFIGURATION_FAILED':'CONFIGURATION_OUTCOME_UNKNOWN',
         known?'Configuration rejected; explicitly configure before sending':'Configuration outcome is unknown; inspect before sending or reconfiguring',
-        {causeCode:error?.code,acknowledged});
+        details);
     }
     throw error;
-  } finally { await release(); }
+  } finally { try { await releaseLease?.(); } finally { await release(); } }
 }
 export async function assertConfigurationReady(record, dependencies={}) {
   const api=await (dependencies.loadConfigureRuntime ?? loadConfigureRuntime)();
   const state=await api.readConfigState(record);
+  if(state?.state==='failed' && state.recordId===record.acpxRecordId && state.nativeSessionId===record.acpSessionId)
+    throw failure('CONFIGURATION_FAILED','Configuration was rejected; explicitly correct it before sending');
   if(state && (state.state!=='confirmed' || state.recordId!==record.acpxRecordId || state.nativeSessionId!==record.acpSessionId))
     throw failure('CONFIGURATION_OUTCOME_UNKNOWN','Previous configuration is incomplete or unknown; inspect before sending');
 }
@@ -232,11 +304,7 @@ export function sanitizeEvent(event) {
   if (event.type === 'turn_result' && event.backendReported === true) out.backendReported = true;
   return out;
 }
-function redactPublicText(text) {
-  return text.replace(/Bearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
-    .replace(/\b(?:sk|ghp|github_pat)-?[A-Za-z0-9_]{20,}\b/g, '[REDACTED]')
-    .replace(/\b(api[_-]?key|access[_-]?token|authorization|password|secret)\s*[:=]\s*([^\s,;]+)/gi, '$1=[REDACTED]');
-}
+const redactPublicText = redactText;
 function createTrace() {
   // Includes array delimiters; each additional entry also needs a comma.
   return { events: [], bytes: 2, truncated: false };
@@ -354,6 +422,23 @@ function finishTrace(trace) {
     },
   };
 }
+// The second sessions/show is an observation, not authority to change the
+// caller's requested selection or the IDs confirmed by configure.
+function assertBoundSelection(expected, record, status) {
+  if (!expected) return;
+  if ((expected.recordId!==undefined && expected.recordId!==record.acpxRecordId) ||
+      (expected.nativeSessionId!==undefined && expected.nativeSessionId!==record.acpSessionId) ||
+      (expected.agentSessionId!==undefined && expected.agentSessionId!==record.agentSessionId))
+    throw failure('SESSION_MISMATCH','Configured native session no longer matches the selected record');
+  const options = status ? status.details?.configOptions : record.acpx?.config_options;
+  const model = status ? status.models?.currentModelId : record.acpx?.current_model_id;
+  const saved = record.acpx?.session_options?.model;
+  if (expected.model!==undefined && (model!==expected.model || (saved!==undefined && saved!==expected.model) ||
+      options?.some(o=>o.category==='model' && o.currentValue!==expected.model)))
+    throw failure('CONFIGURATION_MISMATCH','Selected model changed before or during the turn');
+  if (expected.reasoningEffort!==undefined && !options?.some(o=>o.category==='thought_level' && o.currentValue===expected.reasoningEffort))
+    throw failure('CONFIGURATION_MISMATCH','Selected effort changed before or during the turn');
+}
 function assertConfiguration(status, record) {
   const state = record.acpx ?? {};
   const model = state.current_model_id;
@@ -366,6 +451,23 @@ function assertConfiguration(status, record) {
   for (const [id, value] of expected) {
     if (!current.some(o => o.id === id && o.currentValue === value)) throw failure('CONFIGURATION_MISMATCH', `Saved option ${id} is not confirmed`);
   }
+}
+function queueFailure(value) {
+  const detailCode = uncertainQueueCode(value);
+  if (detailCode) return failure('SESSION_OUTCOME_UNKNOWN', 'Queue delivery or completion is unconfirmed; inspect this request without resubmitting.', {detailCode});
+}
+// Some Codex adapters wrap a refusal in an ordinary end_turn. Match only a
+// complete, standalone diagnostic for the actual model, never a substring of
+// the assistant's answer, a quoted transcript or a tool result.
+function codexRefusal(text, model) {
+  if (!nonempty(model) || text.length>2048) return;
+  const body=text.trim().replaceAll('\r\n','\n');
+  const warning='Warning: Model metadata for `'+model+'` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.';
+  const message=body.startsWith(warning+'\n') ? body.slice(warning.length).trimStart() : body;
+  if (message===`The '${model}' model is not supported when using Codex with a ChatGPT account.`)
+    return failure('MODEL_UNSUPPORTED','Codex rejected the selected model for this account.');
+  if (/^(?:The )?selected model is at capacity\. Please try a different model\.$/i.test(message))
+    return failure('MODEL_AT_CAPACITY','The selected model is at capacity.');
 }
 async function bounded(task, ms, label) {
   let timer;
@@ -410,15 +512,17 @@ async function bounded(task, ms, label) {
 export async function sharedSend(a, dependencies = {}) {
   validate(a);
   const record = structuredClone(a.record);
+  const expected = structuredClone(dependencies.expectedSelection ?? a.executionConfig);
+  assertBoundSelection(expected, record);
   if (a.signal?.aborted) throw failure('ABORTED', 'Send aborted before admission');
   await (dependencies.assertConfigurationReady ?? assertConfigurationReady)(record);
-  const api = await (dependencies.loadRuntime ?? (() => import(resolveAcpxPaths().runtimeUrl)))();
+  const api = dependencies.createRuntime ? null : await (dependencies.loadRuntime ?? (() => import(resolveAcpxPaths().runtimeUrl)))();
   if (a.signal?.aborted) throw failure('ABORTED', 'Send aborted before admission');
   // Observation deadlines belong to the caller. Only an explicitly requested
   // execution budget is allowed to reach ACPX or cancel this turn.
   const timeoutMs = a.executionTimeout === undefined ? undefined : a.executionTimeout * 1000;
   const config = a.cliConfig ?? {};
-  const runtime = api.createSharedAcpRuntime({
+  const runtime = dependencies.createRuntime ? await dependencies.createRuntime() : api.createSharedAcpRuntime({
     cwd: a.cwd,
     agentRegistry: api.createAgentRegistry({ overrides: { [a.backend]: [...a.argv] } }),
     permissionMode: a.permissions ?? config.permissionMode ?? 'approve-reads',
@@ -429,7 +533,7 @@ export async function sharedSend(a, dependencies = {}) {
     timeoutMs,
     ttlMs: 30000,
   });
-  let turn, timer, abortHandler, interrupted, primaryError, result, text = '', bytes = 0, finished = false;
+  let turn, timer, abortHandler, interrupted, primaryError, result, text = '', bytes = 0, finished = false, confirmedRefusal;
   const trace = createTrace();
   const sink = createEventSink(a.onEvent, a.onEvents, dependencies.sinkTimeoutMs ?? 1000, dependencies.sinkFinishMs ?? 30000);
   let eventDelivery = {};
@@ -456,46 +560,62 @@ export async function sharedSend(a, dependencies = {}) {
     checkActive();
     assertIdentity(before, record, a.cwd, true);
     assertConfiguration(before, record);
+    assertBoundSelection(expected, record, before);
     // 0.23.0 hardcodes same-session-only/requireSharedRuntime, but its reconnect
     // engine has the documented empty-new-session exception above. Never retry
     // here. Use turn.cancel (request-targeted), never runtime.cancel.
-    const requestId = randomUUID();
+    const requestId = a.requestId ?? randomUUID();
     turn = runtime.startTurn({ handle, text: a.prompt, mode: 'prompt', requestId, timeoutMs, signal: a.signal });
     // Observe this separate promise even if admission fails before prompt dispatch.
     turn.promptStarted.catch(() => {});
     const collect = async () => {
-      let collected = 0;
+      const stream = createStreamRedactor();
+      let collected = 0, rawBytes = 0;
+      const publish = part => {
+        if (!part) return;
+        bytes += Buffer.byteLength(part);
+        if (bytes > OUTPUT_LIMIT) throw failure('OUTPUT_LIMIT', 'Assistant output exceeded 16 MiB');
+        const event={type:'text_delta',stream:'output',tag:'agent_message_chunk',text:part};
+        text += part;
+        addTrace(trace,event);sink.push(event);
+      };
       for await (const event of turn.events) {
         // Let disk callbacks/cancellation run during an already-buffered ACP burst;
         // do not wait for persistence and relocate the backlog into ACPX.
         if (++collected % 64 === 0) await new Promise(resolve => setImmediate(resolve));
         checkActive();
-        addTrace(trace, event);
-        sink.push(event);
-        if (event.type === 'error') throw failure(event.code ?? 'TURN_FAILED', event.message);
-        if (event.type !== 'text_delta' || event.stream !== 'output' || event.tag !== 'agent_message_chunk') continue;
+        if (event.type === 'error') throw queueFailure(event) ?? failure(event.code ?? 'TURN_FAILED', event.message);
+        if (event.type !== 'text_delta') { addTrace(trace,event); sink.push(event); continue; }
+        if (event.stream !== 'output' || event.tag !== 'agent_message_chunk') continue;
         if (typeof event.text !== 'string') throw failure('INVALID_EVENT', 'Malformed assistant text event');
-        const publicEvent = sanitizeEvent(event);
-        if (!publicEvent) continue;
-        bytes += Buffer.byteLength(publicEvent.text);
-        if (bytes > OUTPUT_LIMIT) throw failure('OUTPUT_LIMIT', 'Assistant output exceeded 16 MiB');
-        text += publicEvent.text;
+        // Check visibility before buffering. Never pre-redact just the first
+        // part of a credential: the stream needs the original token boundary.
+        if (!sanitizeEvent({...event,text:''})) continue;
+        rawBytes += Buffer.byteLength(event.text);
+        if (rawBytes > OUTPUT_LIMIT) throw failure('OUTPUT_LIMIT','Assistant output exceeded 16 MiB');
+        publish(stream.push(event.text));
       }
+      checkActive();
+      publish(stream.finish());
     };
     const [terminal] = await Promise.all([turn.result, collect()]);
-    const terminalEvent = { type: 'turn_result', status: terminal.status, stopReason: terminal.stopReason, backendReported: true };
+    const refusal = a.backend==='codex' && terminal.status==='completed' && terminal.stopReason==='end_turn'
+      ? codexRefusal(text,before.models?.currentModelId) : undefined;
+    const terminalEvent = { type: 'turn_result', status: refusal ? 'failed' : terminal.status, stopReason: refusal?.code ?? terminal.stopReason, backendReported: true };
     addTrace(trace, terminalEvent);
     sink.push(terminalEvent);
     checkActive();
     if (terminal.status !== 'completed' || terminal.stopReason !== 'end_turn') {
-      throw failure(terminal.error?.code ?? 'TURN_INCOMPLETE', terminal.error?.message ?? 'Shared turn did not complete normally', {
+      throw queueFailure(terminal.error) ?? failure(terminal.error?.code ?? 'TURN_INCOMPLETE', terminal.error?.message ?? 'Shared turn did not complete normally', {
         status: terminal.status, stopReason: terminal.stopReason, detailCode: terminal.error?.detailCode,
       });
     }
     const after = await runtime.getStatus({ handle });
     checkActive();
-    assertIdentity(after, record, a.cwd, true, canInitializeFirstTurn(record));
+    assertIdentity(after, record, a.cwd, true, !expected && !dependencies.strictInitialIdentity && canInitializeFirstTurn(record));
     assertConfiguration(after, record);
+    assertBoundSelection(expected, record, after);
+    if (refusal) { confirmedRefusal=refusal; throw refusal; }
     const firstTurnInitialized = after.backendSessionId !== record.acpSessionId ||
       (Boolean(record.agentSessionId) && after.agentSessionId !== record.agentSessionId);
     return {
@@ -513,12 +633,12 @@ export async function sharedSend(a, dependencies = {}) {
     };
   };
   try { result = await Promise.race([work(), deadline]); }
-  catch (error) { primaryError = error; }
+  catch (error) { primaryError = queueFailure(error) ?? error; }
   finally {
     finished = true;
     (dependencies.clearTimeout ?? clearTimeout)(timer);
     a.signal?.removeEventListener('abort', abortHandler);
-    if (primaryError && turn) {
+    if (primaryError && turn && primaryError!==confirmedRefusal) {
       try { await bounded(() => turn.cancel({ reason: primaryError.code ?? 'send_failed' }), CLEANUP_MS, 'Targeted turn cancellation'); }
       catch (error) { cleanupErrors.push({ code: error.code, message: error.message }); }
     }
@@ -532,6 +652,8 @@ export async function sharedSend(a, dependencies = {}) {
     const error = primaryError ?? failure('CLEANUP_FAILED', 'Shared runtime cleanup failed');
     error.details = { ...error.details, recordId: record.acpxRecordId, nativeSessionId: record.acpSessionId,
       partialText: text.slice(-16000), ...finishTrace(trace), ...eventDelivery, ...(cleanupErrors.length ? { cleanupErrors } : {}) };
+    delete error.details.confirmedBackendRejection;
+    if (error===confirmedRefusal && !cleanupErrors.length) error.details.confirmedBackendRejection=true;
     throw error;
   }
   return { ...result, ...eventDelivery };

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runCollaboration, handleCollaborationRequest } from './collaboration-worker.mjs';
@@ -96,11 +96,70 @@ test('completion can win cancellation race without converting success to cancell
   const pending=runCollaboration({...f.a,signal:c.signal},f.deps);await started.promise;c.abort();
   const result=await pending;assert.equal(result.ok,true);assert.equal(result.jobState,'completed');
 });
-test('approve-all bypass is explicit and never downgrades permissions or creates core',async()=>{
-  const a={action:'send',backend:'codex',cwd:resolve('.'),session:'default',prompt:'hi',requestId:'req',permissions:'approve-all'};
-  const result=await runCollaboration(a,{createService:()=>assert.fail('core must not be created'),withSessionLock:(_a,fn)=>fn(),run:async input=>{assert.equal(input.permissions,'approve-all');return {ok:true,text:'legacy'};}});
-  assert.match(result.monitorUnavailable,/approve-all/);assert.equal(result.jobId,undefined);
-  await assert.rejects(runCollaboration(a,{withSessionLock:(_a,fn)=>fn(),run:async()=>{throw Object.assign(Error('failure'),{code:'TIMEOUT'});}}),e=>e.code==='TIMEOUT'&&Boolean(e.details.monitorUnavailable));
+test('approve-all records only metadata, preserves approval and executes identical requests once',async t=>{
+  let calls=0;
+  const f=await fixture(t,async input=>{
+    calls++;
+    assert.equal(input.permissions,'approve-all');assert.equal(input.prompt,'PRIVATE prompt');
+    assert.equal(input.onEvent,undefined);assert.equal(input.onEvents,undefined);
+    return {ok:true,text:'PRIVATE answer',trace:[{text:'PRIVATE trace'}],warnings:['PRIVATE warning'],limitations:['PRIVATE limitation']};
+  });
+  const a={...f.a,permissions:'approve-all',prompt:'PRIVATE prompt'};
+  const first=await runCollaboration(a,f.deps), replay=await runCollaboration(a,f.deps);
+  assert.equal(first.text,'PRIVATE answer');assert.equal(first.jobState,'completed');
+  assert.equal(first.metadataOnly,true);assert.match(first.monitorUnavailable,/approve-all/);
+  assert.equal(replay.jobId,first.jobId);assert.equal(replay.text,'');assert.equal(replay.replayed,true);
+  assert.equal(replay.publicResultOnly,true);assert.equal(replay.metadataOnly,true);
+  assert.doesNotMatch(JSON.stringify(replay),/PRIVATE/);
+  const page=await f.reader.events({jobId:first.jobId});
+  assert.ok(page.events.every(e=>!e.kind.startsWith('message.')&&!e.kind.startsWith('tool.')));
+  assert.equal((await f.reader.result(first.jobId)).result.answer,'');
+  assert.doesNotMatch(await readFile(join(f.root,'jobs',first.jobId+'.jsonl'),'utf8'),/PRIVATE/);
+  for(const patch of [{permissions:'approve-reads'},{prompt:'different'},{executionConfig:{model:'another'}}]) {
+    await assert.rejects(runCollaboration({...a,...patch},f.deps),{code:'REQUEST_CONFLICT'});
+  }
+  assert.equal(calls,1);
+});
+
+test('approve-all cannot reuse a normal request, bypass unknown, or elevate an MCP request',async t=>{
+  let calls=0;
+  const f=await fixture(t,async()=>{calls++;throw Object.assign(Error('PRIVATE'),{code:'SESSION_OUTCOME_UNKNOWN'});});
+  await assert.rejects(runCollaboration(f.a,f.deps),{code:'SESSION_OUTCOME_UNKNOWN'});
+  const a={...f.a,permissions:'approve-all'};
+  await assert.rejects(runCollaboration(a,f.deps),{code:'REQUEST_CONFLICT'});
+  await assert.rejects(runCollaboration({...a,requestId:'new'},f.deps),{code:'CHANNEL_BUSY'});
+  await assert.rejects(runCollaboration({...a,session:'another'},{...f.deps,sourceBackend:'antigravity'}),{code:'INVALID_INPUT'});
+  assert.equal(calls,1);
+});
+
+test('unknown approve-all preserves original error only in memory and blocks subsequent sends',async t=>{
+  let calls=0;
+  const f=await fixture(t,async()=>{calls++;throw Object.assign(Error('PRIVATE failure'),{code:'TIMEOUT',details:{raw:'PRIVATE details',eventWarning:'PRIVATE warning'}});});
+  const a={...f.a,permissions:'approve-all',prompt:'PRIVATE prompt'};
+  await assert.rejects(runCollaboration(a,f.deps),e=>e.code==='TIMEOUT'&&e.details.raw==='PRIVATE details'&&e.details.metadataOnly===true);
+  const [job]=(await f.reader.list()).jobs;
+  assert.equal(job.state,'unknown');
+  assert.doesNotMatch(await readFile(join(f.root,'jobs',job.jobId+'.jsonl'),'utf8'),/PRIVATE/);
+  await assert.rejects(runCollaboration(a,f.deps),e=>e.details.replayed&&!JSON.stringify(e).includes('PRIVATE'));
+  for(const permissions of ['approve-all','deny-all'])await assert.rejects(runCollaboration({...a,permissions,requestId:'next'},f.deps),{code:'CHANNEL_BUSY'});
+  assert.equal(calls,1);
+});
+
+for(const permissions of ['approve-all','approve-reads'])test(`aborting a ${permissions} replay detaches without cancelling the original job`,async t=>{
+  const live=deferred(), gate=deferred(), observed=deferred(), c=new AbortController();let calls=0,originalSignal;
+  const f=await fixture(t,async input=>{calls++;originalSignal=input.signal;live.resolve();await gate.promise;return {ok:true,text:'PRIVATE answer'};});
+  const a={...f.a,permissions};
+  const first=runCollaboration(a,f.deps);await live.promise;
+  try {
+    await assert.rejects(runCollaboration({...f.a,requestId:'other'},f.deps),{code:'CHANNEL_BUSY'});
+    const replay=runCollaboration({...a,signal:c.signal},{...f.deps,createService:options=>{
+      const service=createCollaborationService(options);
+      return {...service,wait:async(...args)=>{observed.resolve();return service.wait(...args);},cancel:()=>assert.fail('observer cannot cancel')};
+    }});
+    await observed.promise;c.abort();await assert.rejects(replay,{code:'ABORTED'});
+    assert.equal(originalSignal.aborted,false);assert.equal((await f.reader.list()).jobs[0].state,'running');
+    assert.equal(calls,1);
+  } finally {gate.resolve();assert.equal((await first).jobState,'completed');}
 });
 test('worker wire remains one JSON and preserves failure code and raw details',async()=>{
   const frames=[];
@@ -129,6 +188,20 @@ test('DSH provider selects worker once with stable activation requestId; control
   const task=g.tools.find(t=>t.name==='external_session').execute({backend:'codex',action:'status'},{agent:'test',signal:new AbortController().signal});
   await new Promise(resolve=>setImmediate(resolve));assert.ok(g.spawns[0].argv[1].endsWith('runner.mjs'));g.done.resolve({exitCode:0});await task;
 });
+test('DSH control entry rejects sends, root/approval injection and forwards only configure fields',async()=>{
+  const f=await pluginFixture({ok:true,action:'configured'});
+  const command=f.tools.find(t=>t.name==='external_session');
+  const exec={agent:'test',signal:new AbortController().signal};
+  const args={action:'configure',backend:'codex',session:'original',model:'native'};
+  for(const patch of [{action:'send',prompt:'injected'},{permissions:'approve-all'},{root:resolve('.')},{metadataOnly:true},{trustedContext:{metadataOnly:true}}]) {
+    await assert.rejects(command.execute({...args,...patch},exec),/Invalid persistent session control/);
+  }
+  assert.equal(f.spawns.length,0);
+  const pending=command.execute(args,exec);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.spawns.length,1);assert.ok(f.spawns[0].argv[1].endsWith('runner.mjs'));
+  assert.deepEqual(JSON.parse(f.inputs[0]),{...args,cwd:resolve('.'),timeout:60});
+  f.done.resolve({exitCode:0});assert.equal((await pending).action,'configured');
+});
 test('DSH provider preabort spawns nothing and restores error.code across control exit',async()=>{
   const f=await pluginFixture();const c=new AbortController();c.abort();
   await assert.rejects(f.provider.start({signal:c.signal}),{name:'AbortError'});assert.equal(f.spawns.length,0);
@@ -147,7 +220,7 @@ test('monitor close failure cannot replace the original runner error code/detail
   });
 });
 test('worker serialized protocol refuses stream and injected callback objects before execute',async()=>{
-  for(const patch of [{stream:true},{stream:'true'},{onEvent:{}},{onEvents:{}},{onEvents:null},{signal:{}}]) {
+  for(const patch of [{stream:true},{stream:'true'},{onEvent:{}},{onEvents:{}},{onEvents:null},{signal:{}},{metadataOnly:true},{trustedContext:{metadataOnly:true}},{sourceBackend:'dsh'},{root:resolve('.')}]) {
     const frames=[];
     assert.equal(await handleCollaborationRequest(JSON.stringify({action:'send',backend:'codex',cwd:resolve('.'),prompt:'hi',requestId:'req',...patch}),{
       write:v=>frames.push(v),runCollaboration:()=>assert.fail('execution forbidden'),

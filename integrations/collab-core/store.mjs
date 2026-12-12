@@ -1,7 +1,8 @@
-import { mkdir, open, readFile, readdir, rename, unlink, truncate } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rename, unlink, truncate, lstat } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
+import { validConfigurationFailureDetails } from './projection.mjs';
 
 export function fault(code, message) { return Object.assign(new Error(message), { code }); }
 export function alive(owner) {
@@ -15,7 +16,8 @@ function validRecord(record) {
   if (!keysOnly(record, ['schemaVersion', 'job', 'events', 'result']) || record.schemaVersion !== 1 || !Array.isArray(record.events)) return false;
   if (record.job) {
     const j = record.job;
-    if (!keysOnly(j, ['schemaVersion', 'jobId', 'channelId', 'requestId', 'backend', 'cwd', 'session', 'state', 'version', 'createdAt', 'updatedAt', 'observationGap', 'owner', 'payloadHash', 'sourceBackend', 'transport']) || j.schemaVersion !== 1 || !states.has(j.state) || !['codex', 'antigravity', 'dsh'].includes(j.backend) || (j.sourceBackend !== undefined && !['codex', 'antigravity', 'dsh'].includes(j.sourceBackend)) || (j.transport !== undefined && !['acp', 'desktop-bridge'].includes(j.transport)) || !Number.isSafeInteger(j.version) || j.version < 1 || !keysOnly(j.owner, ['pid', 'host', 'token']) || !/^[a-f0-9]{64}$/.test(j.payloadHash)) return false;
+    if (!keysOnly(j, ['schemaVersion', 'jobId', 'channelId', 'requestId', 'backend', 'cwd', 'session', 'state', 'version', 'createdAt', 'updatedAt', 'observationGap', 'owner', 'payloadHash', 'sourceBackend', 'transport', 'metadataOnly']) || j.schemaVersion !== 1 || !states.has(j.state) || !['codex', 'antigravity', 'dsh'].includes(j.backend) || (j.sourceBackend !== undefined && !['codex', 'antigravity', 'dsh'].includes(j.sourceBackend)) || (j.transport !== undefined && !['acp', 'desktop-bridge'].includes(j.transport)) || !Number.isSafeInteger(j.version) || j.version < 1 || !keysOnly(j.owner, ['pid', 'host', 'token']) || !/^[a-f0-9]{64}$/.test(j.payloadHash)) return false;
+    if (j.metadataOnly !== undefined && (j.metadataOnly !== true || j.sourceBackend !== 'dsh' || j.transport !== 'acp' || !['codex', 'antigravity'].includes(j.backend))) return false;
     if (!['jobId', 'channelId', 'requestId', 'cwd', 'session', 'createdAt', 'updatedAt'].every(key => typeof j[key] === 'string')) return false;
   }
   for (const e of record.events) {
@@ -39,7 +41,7 @@ function validRecord(record) {
     if (!keysOnly(r, ['answer', 'limitations', 'warnings', 'error', 'eventGap', 'truncated']) || typeof r.answer !== 'string' || !Array.isArray(r.limitations) || !r.limitations.every(v => typeof v === 'string')) return false;
     if (r.truncated !== undefined && typeof r.truncated !== 'boolean') return false;
     if (r.warnings && (!Array.isArray(r.warnings) || !r.warnings.every(v => typeof v === 'string'))) return false;
-    if (r.error && (!keysOnly(r.error, ['code', 'message']) || typeof r.error.code !== 'string' || typeof r.error.message !== 'string')) return false;
+    if (r.error && (!keysOnly(r.error, ['code', 'message', 'details']) || typeof r.error.code !== 'string' || typeof r.error.message !== 'string' || (r.error.details !== undefined && !validConfigurationFailureDetails(r.error.details)))) return false;
     if (r.eventGap && (!keysOnly(r.eventGap, ['code', 'droppedEvents', 'deliveryUncertain']) || typeof r.eventGap.code !== 'string' || r.eventGap.deliveryUncertain !== true || (r.eventGap.droppedEvents !== null && !Number.isSafeInteger(r.eventGap.droppedEvents)))) return false;
   }
   return true;
@@ -77,6 +79,45 @@ export function createStore(root, { readOnly = false } = {}) {
     }
     try { await handle.writeFile(JSON.stringify(lockOwner)); return await fn(); }
     finally { await handle.close(); await unlink(lockPath); }
+  }
+  // Called inside the admission transaction (except read-only observations).
+  // Canonical DSH identities and exact ACP identities already have stable hashes.
+  // A reservation is not a lease: even a torn file or dead owner blocks this
+  // channel. Never remove it by age, PID or service shutdown.
+  function controlPath(channelId) {
+    if (!/^ch-[0-9a-f]{64}$/.test(channelId)) throw fault('INVALID_INPUT', 'Invalid control channel.');
+    return join(root, `${channelId}.control`);
+  }
+  async function assertNoControl(channelId) {
+    try { await lstat(controlPath(channelId)); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    throw fault('CHANNEL_BUSY', 'Channel has an active or unresolved control operation.');
+  }
+  async function reserveControl(channelId) {
+    if (readOnly) throw fault('READ_ONLY', 'Reader cannot reserve a channel.');
+    const token = randomUUID();
+    let handle;
+    try { handle = await open(controlPath(channelId), 'wx', 0o600); }
+    catch (error) {
+      if (error.code === 'EEXIST') throw fault('CHANNEL_BUSY', 'Channel has an active or unresolved control operation.');
+      throw error;
+    }
+    try {
+      await handle.writeFile(JSON.stringify({ schemaVersion: 1, channelId, token, pid: process.pid, host: hostname() }));
+      await handle.sync();
+    } finally { await handle.close(); }
+    return token;
+  }
+  async function releaseControl(channelId, token) {
+    if (readOnly) throw fault('READ_ONLY', 'Reader cannot release a channel.');
+    const path = controlPath(channelId);
+    let record;
+    try { record = JSON.parse(await readFile(path, 'utf8')); }
+    catch { throw fault('CHANNEL_BUSY', 'Control reservation could not be verified.'); }
+    if (record?.schemaVersion !== 1 || record.channelId !== channelId || typeof token !== 'string' || record.token !== token) {
+      throw fault('CHANNEL_BUSY', 'Control reservation owner changed; no release attempted.');
+    }
+    await unlink(path);
   }
   async function ids() {
     let names;
@@ -118,5 +159,5 @@ export function createStore(root, { readOnly = false } = {}) {
     }
   }
   async function repairTail(id, validBytes) { await truncate(jobPath(id), validBytes); }
-  return { transaction, ids, read, append, repairTail };
+  return { transaction, ids, read, append, repairTail, assertNoControl, reserveControl, releaseControl };
 }

@@ -19,7 +19,7 @@ import { collaborationTools, createCollaborationTools, createRunnerExecutor, col
 import { createDesktopClient } from './desktop-client.mjs';
 import { desktopTools, desktopAction } from './desktop-tools.mjs';
 import { nativeDshTools, createNativeDshTools, loadNativeDshService } from './native-dsh.mjs';
-import { submitCodex, configureCodex, codexConfigureTool } from './codex-async.mjs';
+import { submitCodex, configureCodex, codexConfigureTool, codexSelection } from './codex-async.mjs';
 import { run, withSessionLock } from '../../plugins/persistent-agents/runner.mjs';
 import { resolveAcpxPaths } from '../acpx/runtime-paths.mjs';
 
@@ -72,7 +72,7 @@ const tools = [
       requestId: { type: 'string', description: 'Stable request identity managed internally. Reuse only for identical input; never retry uncertain submissions under a new ID.' },
       cwd: { type: 'string', description: 'Required absolute project directory. Do not use the MCP server startup directory implicitly.' },
       session: { type: 'string', description: 'Persistent session label. Defaults to default.' },
-      model: { type: 'string', description: 'Optional native Codex model, applied only while the original session is confirmed idle; existing history is preserved.' },
+      model: { type: 'string', description: 'Exact native model for this session only. For a new session pass it on the first send, not via a separate ensure/configure. Existing sessions must be confirmed idle. Omit to keep their saved selection; never change desktop defaults.' },
       reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional Codex reasoning effort, applied while confirmed idle even with existing history.' },
       permissions: { type: 'string', enum: ['approve-reads', 'deny-all'], description: 'ACP approval policy, not an OS sandbox. Defaults to approve-reads; this entry does not grant unrestricted approvals.' },
       timeout: { type: 'integer', minimum: 10, maximum: 1800, description: 'Observation hint in seconds, not an execution timeout. This tool returns a durable job immediately.' },
@@ -89,7 +89,7 @@ const tools = [
       requestId: { type: 'string', description: 'Stable request identity managed internally. Reuse only for identical input; never retry uncertain submissions under a new ID.' },
       cwd: { type: 'string', description: 'Required absolute project directory. Do not use the MCP server startup directory implicitly.' },
       session: { type: 'string', description: 'Persistent session label. Defaults to default.' },
-      model: { type: 'string', description: 'Optional native Codex model, applied only while the original session is confirmed idle; existing history is preserved.' },
+      model: { type: 'string', description: 'Exact native model for this session only. For a new session pass it on the first send, not via a separate ensure/configure. Existing sessions must be confirmed idle. Omit to keep their saved selection; never change desktop defaults.' },
       reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional Codex reasoning effort, applied while confirmed idle even with existing history.' },
       permissions: { type: 'string', enum: ['approve-reads', 'deny-all'], description: 'ACP approval policy, not an OS sandbox. Defaults to approve-reads; this entry does not grant unrestricted approvals.' },
       timeout: { type: 'integer', minimum: 10, maximum: 1800, description: 'Observation hint in seconds, not an execution timeout. This tool returns a durable job immediately.' },
@@ -150,15 +150,12 @@ export async function persistent(args, deps = {}) {
   return serialized(cwd, session, async () => {
     args.signal?.throwIfAborted();
     const base = { backend: 'codex', session, cwd, permissions: args.permissions ?? 'approve-reads', timeout: args.timeout ?? 180, signal: args.signal };
-    const ensured = await lock({ ...base, action: 'ensure' }, () => execute({ ...base, action: 'ensure' }));
-    // Configuration is deliberately attempted only when requested. The runner
-    // rejects rebinding once history exists, preserving conversation identity.
-    if (args.model !== undefined || args.reasoning_effort !== undefined) {
-      args.signal?.throwIfAborted();
-      await lock({ ...base, action: 'configure', model: args.model, reasoning_effort: args.reasoning_effort }, () => execute({ ...base, action: 'configure', model: args.model, reasoning_effort: args.reasoning_effort }));
-    }
+    // A separate ensure would close a new, unprompted Codex thread. The worker
+    // must own the entire configured send under one session lock.
+    const selection = codexSelection(args);
+    const ensured = selection.executionConfig ? false : await lock({ ...base, action: 'ensure' }, () => execute({ ...base, action: 'ensure' }));
     args.signal?.throwIfAborted();
-    const result = await collaborate({ ...base, action: 'send', prompt: args.prompt, requestId: randomUUID() }, { root: deps.root ?? collaborationRoot(), sourceBackend: 'antigravity' });
+    const result = await collaborate({ ...base, ...selection, action: 'send', prompt: args.prompt, requestId: randomUUID() }, { root: deps.root ?? collaborationRoot(), sourceBackend: 'antigravity' });
     const includeSummary = args.include_summary !== false;
     const includeTrace = args.include_trace === true;
     const limit = Math.min(100, Math.max(1, Number.isInteger(args.trace_limit) ? args.trace_limit : 20));
@@ -193,13 +190,16 @@ async function traceOf(args) {
     trace: Array.isArray(result.trace) ? result.trace.slice(-limit) : (result.trace?.events ?? null),
     summary: result.summary ?? null };
 }
-async function inspect(action, args) {
+export async function inspect(action, args, {lock=withSessionLock, execute=run} = {}) {
   const cwd = cwdOf(args);
   const requested = userSession(args);
   const session = internalSession(requested);
   const base = { backend: 'codex', session, cwd, permissions: args?.permissions ?? 'approve-reads', timeout: 60, action };
-  const result = await withSessionLock({ ...base, action }, () => run({ ...base, limit: args?.limit }));
-  return { ...result, session: requested, cwd, persistent: true };
+  const result = await lock(base, () => execute({ ...base, limit: args?.limit }));
+  // Keep the public label stable; the runner's status summary is a separate
+  // structured object including current model, native identity and effort.
+  const sessionDetails = action==='status' ? result.session : undefined;
+  return { ...result, ...(sessionDetails ? {sessionDetails} : {}), session: requested, cwd, persistent: true };
 }
 
 function execOnce(args) {
@@ -386,7 +386,7 @@ rl.on('line', line => {
           const value = ['delegate_to_codex', 'codex_send'].includes(name)
             ? await submitCodex(message.params?.arguments ?? {}, { service })
             : name === 'codex_configure'
-            ? await configureCodex(message.params?.arguments ?? {}, { run, withSessionLock, reader })
+            ? await configureCodex(message.params?.arguments ?? {}, { run, withSessionLock, service })
             : collaborationTools.some(t => t.name === name)
             ? await createCollaborationTools({ service: await (['collab_app_snapshot', 'collab_app_events', 'collab_open_monitor'].includes(name) ? appReader() : service()) })(name, message.params?.arguments ?? {})
             : nativeDshTools.some(t => t.name === name)

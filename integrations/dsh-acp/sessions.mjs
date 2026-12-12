@@ -39,5 +39,5 @@ export function createSessionStore(root) {
     if (current.token !== token) throw fault('DSH_ACP_LOCK_MISMATCH', 'Lock identity changed.');
     await unlink(lock); held.delete(key);
   }
-  return { read, save, acquire, release, async dispose() { for (const key of [...held.keys()]) await release(key); } };
+  return { read, save, acquire, release, async dispose(retain = new Set()) { for (const key of [...held.keys()]) if (!retain.has(key)) await release(key); } };
 }

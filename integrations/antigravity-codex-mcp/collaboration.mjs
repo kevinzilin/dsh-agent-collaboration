@@ -1,4 +1,5 @@
 import { homedir } from 'node:os';
+import { codexSelection } from './codex-async.mjs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { monitorToolMeta } from '../collab-monitor-ui/resources.mjs';
 
@@ -10,6 +11,8 @@ export const collaborationTools = [
   { name: 'collab_open_monitor', description: 'Open the read-only live collaboration sidebar. Shows public messages and activity, never private reasoning. Does not start a task.', inputSchema: object({}), annotations: { readOnlyHint: true }, _meta: monitorToolMeta },
   { name: 'collab_send', description: 'Start a persistent Codex task and return a durable job handle without waiting for execution. Reuse requestId only for an identical request. Existing synchronous codex tools are unchanged. This entry does not grant unrestricted approvals.', inputSchema: object({
     requestId: str, prompt: str, cwd: str, session: { type: 'string', default: 'default' },
+    model: { ...str, description: 'Exact native model for this session only; supply on first send for an independent selection.' },
+    reasoning_effort: { ...str, description: 'Optional native effort for the selected session and model.' },
     permissions: { type: 'string', enum: ['deny-all', 'approve-reads'], default: 'approve-reads' },
     timeout: { type: 'integer', minimum: 10, maximum: 1800, default: 180 },
   }, ['requestId', 'prompt', 'cwd']) },
@@ -45,7 +48,7 @@ export function createCollaborationTools({ service }) {
         const session = args.session ?? 'default';
         if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(session)) throw invalid('Invalid session');
         return service.send({ backend: 'codex', cwd: resolve(args.cwd), session: `agy-${session}`, requestId: args.requestId,
-          prompt: args.prompt, permissions: args.permissions ?? 'approve-reads', timeout: args.timeout ?? 180 });
+          prompt: args.prompt, permissions: args.permissions ?? 'approve-reads', timeout: args.timeout ?? 180, ...codexSelection(args) });
       }
       case 'collab_status': return service.status(args.jobId);
       case 'collab_events': case 'collab_app_events': return service.events(args);
@@ -60,16 +63,16 @@ export function createRunnerExecutor({ run, withSessionLock }) {
   return async (input, { signal, onEvent, onEvents }) => {
     signal.throwIfAborted();
     const a = { backend: input.backend, cwd: input.cwd, session: input.session, action: 'send',
-      prompt: input.prompt, permissions: input.permissions, timeout: input.timeout, signal, onEvent, onEvents };
+      prompt: input.prompt, permissions: input.permissions, timeout: input.timeout, requestId: input.requestId,
+      ...(input.executionConfig?{executionConfig:input.executionConfig}:{}),signal, onEvent, onEvents };
     // Admission, optional configuration and send belong to the durable executor,
     // never to a short-lived MCP wait request. One native-session lock spans all.
     return withSessionLock(a, async () => {
       signal.throwIfAborted();
+      // Configured first turns need creation, controls and prompt on one client.
+      // Never pre-ensure them: Codex has no resumable rollout until first prompt.
+      if(input.executionConfig)return run(a);
       await run({ ...a, action: 'ensure' });
-      if (input.executionConfig) {
-        signal.throwIfAborted();
-        await run({ ...a, action: 'configure', model: input.executionConfig.model, reasoning_effort: input.executionConfig.reasoningEffort });
-      }
       signal.throwIfAborted();
       return run({ ...a, autoEnsure: false });
     });

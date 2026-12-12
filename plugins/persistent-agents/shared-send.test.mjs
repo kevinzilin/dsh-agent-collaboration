@@ -64,6 +64,7 @@ function configFixture(options={}) {
   const calls=[];
   const api={
     acquire:async()=>{calls.push('lock');return async()=>calls.push('release');},
+    guardAbsentOwner:async()=>async()=>{},
     readRecord:async()=>structuredClone(stored),writeRecord:async r=>{stored=structuredClone(r);calls.push('save');},
     readTail:async()=>options.tail??{requestId:null,activePartial:false,activeAnchored:true},
     readConfigState:async()=>state,
@@ -78,8 +79,8 @@ function configFixture(options={}) {
       if(options.resumeFailure)throw Object.assign(Error('cannot resume'),{code:'SESSION_RESUME_REQUIRED'});
       const r=await o.loadRecord();if(options.identityChange)r.acpSessionId='new-native';
       const client={
-        setSessionModel:async()=>{calls.push('model');return {};},
-        setSessionConfigOption:async()=>{calls.push('effort');if(options.effortFailure)throw Object.assign(Error('bad effort'),{code:-32602});if(options.hang)return new Promise(()=>{});return {};},
+        setSessionModel:async(_id,value)=>{calls.push('model');if(options.modelError)throw options.modelError;return options.modelAck??{configOptions:[{id:'model',currentValue:value}]};},
+        setSessionConfigOption:async(_id,key,value)=>{calls.push('effort');if(options.effortFailure)throw Object.assign(Error('bad effort'),{code:-32602});if(options.hang)return new Promise(()=>{});return {configOptions:[{id:'model',currentValue:r.acpx.current_model_id},{id:key,currentValue:value}]};},
       };
       await o.run({client,sessionId:r.acpSessionId,record:r});await o.saveRecord(r);return {record:r};
     },
@@ -87,11 +88,54 @@ function configFixture(options={}) {
   const args={...input,model:'new-model',reasoning_effort:'high',checkIdle:async()=>calls.push('idle')};
   return {api,args,calls,get state(){return state;},get stored(){return stored;},deps:{loadConfigureRuntime:async()=>api,controlTimeoutMs:10}};
 }
+test('retired SIGTERM owner requires a matching final journal event under both locks',async()=>{
+  for(const scenario of ['ok','live-pid','changed-request','changed-exit','missing-tail','in-flight','wrong-final','busy-lease','broken-journal']){
+    const f=configFixture();
+    Object.assign(f.stored,{lastAgentExitSignal:'SIGTERM',lastAgentDisconnectReason:'process_exit',lastSeq:8,lastPromptAt:'2026-01-01T00:00:01Z',lastAgentExitAt:'2026-01-01T00:00:10Z'});
+    f.args.record=structuredClone(f.stored);f.args.checkIdle=async()=> 'retired';
+    if(scenario==='live-pid')f.stored.pid=555;
+    if(scenario==='changed-request')f.stored.lastRequestId='another';
+    if(scenario==='changed-exit')f.stored.lastAgentExitSignal='SIGKILL';
+    f.api.guardAbsentOwner=async()=>{if(scenario==='busy-lease')throw Error('busy');f.calls.push('lease');return async()=>f.calls.push('unlock-lease');};
+    f.api.readTail=async()=>({requestId:scenario==='in-flight'?'busy':null,activeAnchored:scenario!=='missing-tail',activePartial:false,sequence:10,messageSequence:8});
+    f.api.verifyRetiredTurn=async()=>{f.calls.push('proof');if(scenario==='broken-journal')throw Error('unreadable');return scenario!=='wrong-final';};
+    if(scenario==='ok'){
+      await strictConfigure(f.args,f.deps);
+      assert.deepEqual(f.calls.slice(0,4),['lock','lease','proof','connect']);assert.equal(f.state.state,'confirmed');
+    }else{
+      await assert.rejects(strictConfigure(f.args,f.deps));assert.equal(f.state,null);assert.ok(!f.calls.includes('connect'));
+    }
+    assert.equal(f.calls.at(-1),'release');if(f.calls.includes('lease'))assert.equal(f.calls.at(-2),'unlock-lease');
+  }
+});
 test('strict configure preserves history/native IDs and confirms model before effort',async()=>{
   const f=configFixture();const r=await strictConfigure(f.args,f.deps);
   assert.equal(r.acpSessionId,record.acpSessionId);assert.equal(r.agentSessionId,record.agentSessionId);assert.deepEqual(r.messages,[{Agent:{}}]);
   assert.equal(r.acpx.current_model_id,'new-model');assert.equal(r.acpx.config_options[0].currentValue,'high');
   assert.ok(f.calls.indexOf('model')<f.calls.indexOf('effort'));assert.equal(f.calls.at(-1),'release');assert.equal(f.state.state,'confirmed');
+});
+test('configure diagnostics retain safe phase and native category without backend text',async()=>{
+  const f=configFixture({resumeFailure:true});
+  await assert.rejects(strictConfigure(f.args,f.deps),e=>{assert.deepEqual(e.details,{causeCode:'SESSION_RESUME_REQUIRED',phase:'resume',acknowledged:[]});return true;});
+  assert.equal(f.state.phase,'resume');
+  const g=configFixture({effortFailure:true});
+  await assert.rejects(strictConfigure(g.args,g.deps),e=>{assert.deepEqual(e.details,{causeCode:-32602,phase:'configure_effort',acknowledged:['model']});return true;});
+});
+test('Codex never treats a missing or contradictory native model acknowledgement as a selection',async()=>{
+  for(const modelAck of [{},{configOptions:[{id:'model',currentValue:'desktop-default'}]}]){
+    const f=configFixture({modelAck});
+    await assert.rejects(strictConfigure(f.args,f.deps),{code:'CONFIGURATION_OUTCOME_UNKNOWN'});
+    assert.equal(f.state.causeCode,'CONFIGURATION_MISMATCH');assert.ok(!f.calls.includes('effort'));
+  }
+});
+test('definite Codex option refusals allow only explicit correction, not implicit send',async()=>{
+  for(const modelError of [{code:'ACP_MODEL_UNSUPPORTED'},{acp:{code:-32602,message:'PRIVATE'}}]){
+    const options={modelError},f=configFixture(options);
+    await assert.rejects(strictConfigure(f.args,f.deps),{code:'CONFIGURATION_FAILED'});
+    assert.equal(f.state.state,'failed');assert.ok(!JSON.stringify(f.state).includes('PRIVATE'));
+    await assert.rejects(assertConfigurationReady(record,f.deps),{code:'CONFIGURATION_FAILED'});
+    delete options.modelError;await strictConfigure(f.args,f.deps);assert.equal(f.state.state,'confirmed');
+  }
 });
 test('strict configure refuses unsettled/partial/missing history journal',async()=>{
   for(const tail of [{requestId:'active',activeAnchored:true},{requestId:null,activePartial:true,activeAnchored:true},{requestId:null,activeAnchored:false}]) {
@@ -111,8 +155,9 @@ test('partial config is durable, blocks later send, and timeout stays unknown',a
   for(const options of [{effortFailure:true},{hang:true}]) {
     const f=configFixture(options);await assert.rejects(strictConfigure(f.args,f.deps),{code:options.hang?'CONFIGURATION_OUTCOME_UNKNOWN':'CONFIGURATION_FAILED'});
     assert.equal(f.stored.acpx.current_model_id,'new-model');assert.deepEqual(f.state.acknowledged,['model']);
-    await assert.rejects(assertConfigurationReady(record,f.deps),{code:'CONFIGURATION_OUTCOME_UNKNOWN'});
-    const send=fixture();await assert.rejects(sharedSend(input,{...send.dependencies,assertConfigurationReady:r=>assertConfigurationReady(r,f.deps)}),{code:'CONFIGURATION_OUTCOME_UNKNOWN'});
+    const code=options.hang?'CONFIGURATION_OUTCOME_UNKNOWN':'CONFIGURATION_FAILED';
+    await assert.rejects(assertConfigurationReady(record,f.deps),{code});
+    const send=fixture();await assert.rejects(sharedSend(input,{...send.dependencies,assertConfigurationReady:r=>assertConfigurationReady(r,f.deps)}),{code});
     assert.equal(send.calls.length,0);
   }
 });
@@ -168,6 +213,51 @@ test('injected runtime uses exact registry, assistant-only output and shutdown',
   assert.equal(f.calls.filter(x => Array.isArray(x) && x[0] === 'start').length, 1);
   assert.equal(f.calls.at(-1), 'shutdown');
   assert.ok(!f.calls.includes('cancel'));
+});
+test('ambiguous queue delivery wins over generic RUNTIME and error text in every delivery mode',async()=>{
+  for(const detailCode of ['QUEUE_DISCONNECTED_BEFORE_ACK','QUEUE_DISCONNECTED_BEFORE_COMPLETION','QUEUE_SUBMISSION_OUTCOME_UNKNOWN',
+    'QUEUE_ACK_MISSING','QUEUE_PROTOCOL_UNEXPECTED_RESPONSE','QUEUE_PROTOCOL_INVALID_JSON','QUEUE_PROTOCOL_MALFORMED_MESSAGE']){
+    const error={code:'RUNTIME',detailCode,message:'PRIVATE 401 unauthorized'};
+    for(const delivery of [{terminal:{status:'failed',error}},{events:[{type:'error',...error}]},{terminal:Promise.reject(Object.assign(Error(error.message),error))}]){
+      const f=fixture(delivery);
+      await assert.rejects(sharedSend(input,f.dependencies),e=>e.code==='SESSION_OUTCOME_UNKNOWN' && e.details.detailCode===detailCode && !e.message.includes('PRIVATE'));
+      assert.equal(f.calls.filter(c=>c[0]==='start').length,1);
+    }
+  }
+});
+test('selection is bound to the configured IDs, model and effort even if a replacement is internally consistent',async()=>{
+  const expected={recordId:'record-1',nativeSessionId:'native-1',agentSessionId:'agent-1',model:'chosen-model',reasoningEffort:'low'};
+  for(const change of [{recordId:'other'},{nativeSessionId:'other'},{agentSessionId:'other'},{model:'other'},{reasoningEffort:'high'}]){
+    const f=fixture();
+    await assert.rejects(sharedSend(input,{...f.dependencies,expectedSelection:{...expected,...change}}),e=>['SESSION_MISMATCH','CONFIGURATION_MISMATCH'].includes(e.code));
+    assert.equal(f.calls.length,0);
+  }
+  const f=fixture();assert.equal((await sharedSend(input,{...f.dependencies,expectedSelection:expected})).model,expected.model);
+});
+test('only standalone Codex rejection envelopes override end_turn; quotations remain ordinary output',async()=>{
+  const rejection="The 'chosen-model' model is not supported when using Codex with a ChatGPT account.";
+  const warning='Warning: Model metadata for `chosen-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.';
+  const capacity='Selected model is at capacity. Please try a different model.';
+  const part=text=>({type:'text_delta',stream:'output',tag:'agent_message_chunk',text});
+  for(const body of [rejection,warning+'\r\n\r\n'+rejection+'\n',capacity]){
+    const f=fixture({events:[part(body.slice(0,8)),part(body.slice(8))]});
+    await assert.rejects(sharedSend(input,f.dependencies),e=>e.code===(body===capacity?'MODEL_AT_CAPACITY':'MODEL_UNSUPPORTED') && e.details.confirmedBackendRejection===true && e.details.trace.at(-1).status==='failed');
+    assert.ok(!f.calls.includes('cancel'));
+  }
+  for(const body of ['Example: '+rejection,rejection+'\nHere is why.',rejection.replace('chosen-model','other'),warning]){
+    const f=fixture({events:[part(body)]});assert.equal((await sharedSend(input,f.dependencies)).text,body);
+  }
+});
+test('stream filtering precedes trace, callbacks, partial error text and final output across tools',async()=>{
+  const part=text=>({type:'text_delta',stream:'output',tag:'agent_message_chunk',text});
+  const events=[part('pass'),part('word='),{type:'tool_call',toolCallId:'t',status:'completed'},part('SYNTHETIC_SENTINEL'),part(' safe')];
+  for(const terminal of [undefined,{status:'failed',error:{code:'TURN_FAILED'}}]){
+    const f=fixture({events,terminal}),seen=[];
+    const result=await sharedSend({...input,onEvents:batch=>seen.push(...batch)},f.dependencies).catch(e=>e.details);
+    assert.ok(!JSON.stringify([result,seen]).includes('SYNTHETIC_SENTINEL'));
+    assert.equal(result.text??result.partialText,'password=[REDACTED] safe');
+    assert.ok(seen.some(e=>e.type==='tool_call'));
+  }
 });
 test('missing existing session never ensures, prompts or retries', async () => {
   const f = fixture({ find: null });

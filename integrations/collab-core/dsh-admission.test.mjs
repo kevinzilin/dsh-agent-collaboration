@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, realpath, symlink, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir, hostname } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createCollaborationService, createCollaborationReader } from './index.mjs';
 
@@ -46,6 +46,49 @@ test('DSH canonical directory identity and permissionMode hashing; non-DSH keeps
     await assert.rejects(service.send({ ...raw, executionConfig: { permissionMode: 'read-only' } }), { code: 'INVALID_INPUT' });
   }
 });
+
+for (const backend of ['codex', 'antigravity']) {
+  test(`${backend} shares runner path.resolve identity without case-folding or following directory links`, async t => {
+    const seen = [];
+    const { root, service, input, cwd, base } = await fixture(t, async value => { seen.push(value); return { text: 'done' }; });
+    const reader = createCollaborationReader({ root });
+    const link = join(base, 'link'); await symlink(cwd, link, process.platform === 'win32' ? 'junction' : 'dir');
+    const identity = { backend, cwd, session: input.session };
+    const alias = { ...identity, cwd: `${cwd}${sep}missing${sep}..${sep}.` };
+    const request = { ...input, ...alias };
+    const receipt = await service.send(request);
+    assert.equal((await service.wait(receipt.jobId, 3000)).job.state, 'completed');
+    assert.equal(receipt.cwd, resolve(cwd)); assert.equal(seen[0].cwd, resolve(cwd));
+    assert.equal(receipt.channelId, channel(identity));
+    const other = createCollaborationService({ root, execute: () => assert.fail('must not execute') });
+    t.after(() => other.close());
+    await service.withIdleChannel(alias, async () => {
+      assert.equal((await other.send({ ...request, cwd })).jobId, receipt.jobId);
+      await assert.rejects(other.send({ ...request, cwd, requestId: 'new' }), { code: 'CHANNEL_BUSY' });
+      await assert.rejects(other.withIdleChannel(identity, () => assert.fail('same path')), { code: 'CHANNEL_BUSY' });
+      await assert.rejects(reader.assertChannelIdle({ ...identity, cwd: cwd + sep }), { code: 'CHANNEL_BUSY' });
+      for (const distinct of [link, cwd.toUpperCase(), ...(process.platform === 'win32' ? [cwd[0] === cwd[0].toUpperCase() ? cwd[0].toLowerCase() + cwd.slice(1) : cwd[0].toUpperCase() + cwd.slice(1)] : [])]) {
+        assert.equal((await reader.assertChannelIdle({ ...identity, cwd: distinct })).idle, true);
+      }
+    });
+    assert.equal(seen.length, 1);
+  });
+
+  test(`${backend} legacy spelling replays with its own hash and blocks normalized sends, readers and controls`, async t => {
+    const { root, service, input, cwd } = await fixture(t, () => assert.fail('must not execute'));
+    const old = { ...input, backend, cwd: `${cwd}${sep}.` };
+    const { job } = await legacy(root, old, 'unknown');
+    const identity = { backend, cwd, session: old.session };
+    assert.notEqual(channel(identity), job.channelId);
+    assert.equal((await service.send({ ...old, cwd })).jobId, job.jobId);
+    await assert.rejects(service.send({ ...old, cwd, prompt: 'changed' }), { code: 'REQUEST_CONFLICT' });
+    await assert.rejects(service.send({ ...old, cwd, requestId: 'new' }), { code: 'CHANNEL_BUSY' });
+    await assert.rejects(service.withIdleChannel(identity, () => assert.fail('must not configure')), { code: 'CHANNEL_BUSY' });
+    await assert.rejects(createCollaborationReader({ root }).assertChannelIdle(identity), { code: 'CHANNEL_BUSY' });
+    await legacy(root, { ...old, cwd }, 'completed');
+    await assert.rejects(service.send(old), { code: 'REQUEST_CONFLICT' });
+  });
+}
 
 test('DSH legacy raw/junction/case aliases block accepted and unknown, but identical replay never resends', async t => {
   let calls = 0; const { root, cwd, base, service, input } = await fixture(t, async () => { calls++; return { text: 'done' }; });
@@ -104,17 +147,17 @@ test('withIdleChannel serializes configuration before send across service instan
   const identity = { backend: input.backend, cwd: input.cwd, session: input.session };
   const config = second.withIdleChannel(identity, async () => { entered.resolve(); await releaseConfig.promise; return { configured: true }; });
   await entered.promise;
-  let admitted = false;
-  const sending = service.send(input).then(value => { admitted = true; return value; });
-  await new Promise(resolve => setImmediate(resolve)); assert.equal(admitted, false);
+  await assert.rejects(service.send(input), { code: 'CHANNEL_BUSY' });
+  await assert.rejects(service.withIdleChannel(identity, () => assert.fail('must not configure')), { code: 'CHANNEL_BUSY' });
+  await assert.rejects(createCollaborationReader({ root }).assertChannelIdle(identity), { code: 'CHANNEL_BUSY' });
   releaseConfig.resolve(); assert.deepEqual(await config, { configured: true });
-  const job = await sending; await enteredPrompt.promise;
+  const job = await service.send(input); await enteredPrompt.promise;
   assert.equal((await second.status(job.jobId)).state, 'running');
   await assert.rejects(second.withIdleChannel(identity, () => assert.fail('must not configure')), { code: 'CHANNEL_BUSY' });
   assert.equal(await second.withIdleChannel({ ...identity, session: 'independent' }, () => 'other-idle'), 'other-idle');
   releasePrompt.resolve({ text: 'done' }); await service.wait(job.jobId, 3000);
   assert.equal(await second.withIdleChannel(identity, () => 42), 42);
-  await assert.rejects(second.withIdleChannel(identity, async () => { throw Object.assign(new Error('fixture'), { code: 'FIXTURE' }); }), { code: 'FIXTURE' });
+  await assert.rejects(second.withIdleChannel(identity, async () => { throw Object.assign(new Error('fixture'), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' }); }), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
   assert.equal(await second.withIdleChannel(identity, () => 'lock-released'), 'lock-released');
 });
 
@@ -126,13 +169,22 @@ test('accepted receipt already blocks configuration before the native executor s
   gate.resolve({ text: 'done' }); await service.wait(job.jobId, 3000);
 });
 
-test('configuration holds root-wide lock past 5s: other operations report STORE_LOCKED without retry or submission', async t => {
-  let calls = 0; const { root, service, input } = await fixture(t, async () => { calls++; return { text: 'done' }; });
+test('DSH control reserves the real directory across aliases without holding the store lock', async t => {
+  let calls = 0; const { base, root, service, input } = await fixture(t, async () => { calls++; return { text: 'done' }; });
   const second = createCollaborationService({ root, execute: () => assert.fail('must not execute') }); t.after(() => second.close());
-  const entered = deferred(), release = deferred();
-  const config = second.withIdleChannel({ backend: input.backend, cwd: input.cwd, session: input.session }, async () => { entered.resolve(); await release.promise; });
+  const entered = deferred(), release = deferred(), reader = createCollaborationReader({ root });
+  const alias = join(base, 'alias'); await symlink(input.cwd, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const identity = { backend: input.backend, cwd: input.cwd, session: input.session };
+  const config = second.withIdleChannel({ ...identity, cwd: alias }, async () => { entered.resolve(); await release.promise; });
   await entered.promise;
-  try { await assert.rejects(service.send(input), { code: 'STORE_LOCKED' }); assert.equal(calls, 0); }
-  finally { release.resolve(); await config; }
-  assert.equal((await service.list()).jobs.length, 0);
+  try {
+    await assert.rejects(readFile(join(root, 'transaction.lock')), { code: 'ENOENT' });
+    await assert.rejects(service.send(input), { code: 'CHANNEL_BUSY' });
+    await assert.rejects(reader.assertChannelIdle(identity), { code: 'CHANNEL_BUSY' });
+    await assert.rejects(service.withIdleChannel(identity, () => assert.fail('alias must block')), { code: 'CHANNEL_BUSY' });
+    const other = await service.send({ ...input, cwd: base });
+    assert.equal((await second.wait(other.jobId, 3000)).job.state, 'completed');
+    assert.equal(calls, 1);
+  } finally { release.resolve(); await config; }
+  assert.equal((await reader.assertChannelIdle(identity)).idle, true);
 });

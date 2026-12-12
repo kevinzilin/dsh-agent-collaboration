@@ -5,8 +5,10 @@ import { createInterface } from 'node:readline';
 import { createCollaborationService } from '../../integrations/collab-core/index.mjs';
 import { run, validate, assertNotAborted, withSessionLock, serializeError } from './runner.mjs';
 
-const unavailable = 'Collaboration monitoring is unavailable for approve-all; the legacy runner preserves the requested approval policy.';
+const unavailable = 'approve-all: only admission and job state are recorded; no monitored prompt, events, answer or new compatibility trace. A prior trace may be older.';
 const terminal = new Set(['completed', 'failed', 'cancelled', 'unknown']);
+const wireFields = new Set(['action', 'backend', 'cwd', 'session', 'requestId', 'prompt', 'permissions',
+  'autoEnsure', 'timeout', 'executionTimeout', 'executionConfig', 'stream']);
 const errorWith = (code, message) => Object.assign(new Error(message), { code });
 
 /** One activation per process. Raw runner results/errors remain in memory only;
@@ -20,25 +22,26 @@ export async function runCollaboration(a, deps = {}) {
   if (typeof a.requestId !== 'string' || !/^[\w.:-]{1,128}$/.test(a.requestId)) throw errorWith('INVALID_INPUT', 'Stable requestId required');
   const execute = deps.run ?? run;
   const lock = deps.withSessionLock ?? withSessionLock;
-  if (a.permissions === 'approve-all') {
-    try {
-      const result = await lock(a, () => execute(a));
-      return { ...result, monitorUnavailable: unavailable };
-    } catch (error) {
-      error.details = { ...error.details, monitorUnavailable: unavailable };
-      throw error;
-    }
-  }
+  // A requested approval policy is not a bypass for admission, ownership or
+  // replay protection. Only this DSH activation constructs the private mode;
+  // it is not a wire option or a capability available to another MCP caller.
+  const sourceBackend = deps.sourceBackend ?? 'dsh';
+  const metadataOnly = a.permissions === 'approve-all';
+  if (metadataOnly && sourceBackend !== 'dsh') throw errorWith('INVALID_INPUT', 'Unrestricted approvals require the DSH activation route');
+  const { executionConfig, ...activation } = a;
   let rawResult, rawError, operationError, response, invoked = false, job, cancellationWarning;
   let cancelWork = Promise.resolve();
   const local = new AbortController();
   const signal = local.signal;
   const service = (deps.createService ?? createCollaborationService)({
     root: deps.root ?? process.env.DSH_COLLAB_ROOT ?? join(homedir(), '.acpx', 'collaboration-v1'),
-    trustedContext: { sourceBackend: deps.sourceBackend ?? 'dsh', transport: 'acp' },
-    execute: async (_input, context) => {
+    trustedContext: { sourceBackend, transport: 'acp', ...(metadataOnly ? { metadataOnly: true } : {}) },
+    execute: async (input, context) => {
       invoked = true;
-      const args = { ...a, signal: AbortSignal.any([signal, context.signal]), onEvent: context.onEvent, onEvents: context.onEvents };
+      // Execute the exact model choice admitted and hashed by the core.
+      const args = { ...activation, ...input, signal: AbortSignal.any([signal, context.signal]),
+        onEvent: metadataOnly ? undefined : context.onEvent, onEvents: metadataOnly ? undefined : context.onEvents };
+      if (metadataOnly !== (args.permissions === 'approve-all')) throw errorWith('INVALID_INPUT', 'Admission changed the approval policy');
       try {
         // A cancellation arriving during durable admission must not reach CLI,
         // even before the job receipt is available for its CAS cancel.
@@ -50,7 +53,9 @@ export async function runCollaboration(a, deps = {}) {
     },
   });
   async function requestCancel() {
-    if (!job) return;
+    // A second activation with the same requestId is only an observer; abort
+    // detaches it, never cancels a separately owned, already-running request.
+    if (!job || !service.ownsJob(job.jobId)) return;
     // Retrying a CAS conflict re-reads this same job only; never scope-cancels.
     for (let attempt = 0; attempt < 3; attempt++) {
       const current = await service.status(job.jobId);
@@ -70,6 +75,7 @@ export async function runCollaboration(a, deps = {}) {
     job = await service.send({
       backend: a.backend, cwd: a.cwd, session: a.session, requestId: a.requestId,
       prompt: a.prompt, permissions: a.permissions ?? 'approve-reads', timeout: a.timeout ?? 180,
+      ...(executionConfig === undefined ? {} : { executionConfig }),
     });
     if (a.signal?.aborted) onAbort();
     // This worker owns execution, not an MCP response deadline. A caller's
@@ -77,11 +83,14 @@ export async function runCollaboration(a, deps = {}) {
     // Explicit cancellation still uses the signal; executionTimeout is enforced
     // only by the runner when the caller deliberately supplies that separate budget.
     let current = job;
+    const observing = !terminal.has(job.state) && !service.ownsJob(job.jobId);
     while (!terminal.has(current.state)) {
-      current = (await service.wait(job.jobId, 60000)).job;
+      if (observing && a.signal?.aborted) throw errorWith('ABORTED', 'Detached from existing job; original execution was not cancelled');
+      current = (await service.wait(job.jobId, observing ? 250 : 60000)).job;
     }
     await cancelWork;
     const refs = { jobId: job.jobId, channelId: job.channelId, requestId: a.requestId, jobState: current.state,
+      ...(metadataOnly ? { monitorUnavailable: unavailable, metadataOnly: true } : {}),
       ...(cancellationWarning ? { cancellationWarning } : {}) };
     if (rawError) {
       rawError.details = { ...rawError.details, ...refs };
@@ -97,7 +106,7 @@ export async function runCollaboration(a, deps = {}) {
     // ever persisted. Explicitly report this rather than rerun or invent metadata.
     const stored = await service.result(job.jobId);
     if (current.state === 'completed') {
-      response = { ok: true, text: stored.result?.answer ?? '', ...refs,
+      response = { ok: true, text: metadataOnly ? '' : stored.result?.answer ?? '', ...refs,
         replayed: true, publicResultOnly: true, warnings: stored.result?.warnings ?? [],
         limitations: stored.result?.limitations ?? [], ...(stored.result?.eventGap ? { eventGap: stored.result.eventGap } : {}) };
       return response;
@@ -108,7 +117,8 @@ export async function runCollaboration(a, deps = {}) {
     throw error;
   } catch (error) {
     operationError = error;
-    if (job) error.details = { ...error.details, jobId: job.jobId, channelId: job.channelId, requestId: a.requestId };
+    if (job) error.details = { ...error.details, jobId: job.jobId, channelId: job.channelId, requestId: a.requestId,
+      ...(metadataOnly ? { monitorUnavailable: unavailable, metadataOnly: true } : {}) };
     throw error;
   } finally {
     a.signal?.removeEventListener('abort', onAbort);
@@ -131,7 +141,9 @@ export async function handleCollaborationRequest(line, options = {}) {
   try {
     const a = JSON.parse(line);
     validate(a);
-    if (a.signal !== undefined || a.onEvent !== undefined || a.onEvents !== undefined || a.stream === true) throw errorWith('INVALID_INPUT', 'Worker accepts single-result JSON input only');
+    if (a.action !== 'send' || typeof a.requestId !== 'string' || a.stream === true || Object.keys(a).some(key => !wireFields.has(key))) {
+      throw errorWith('INVALID_INPUT', 'Worker accepts single-result send requests with a requestId only');
+    }
     const result = await (options.runCollaboration ?? runCollaboration)({ ...a, signal: options.signal });
     await write(result);
     return true;

@@ -7,6 +7,12 @@ const isolated = { sharedSend: async () => { throw Object.assign(Error('mock ide
 const base={backend:'codex',session:'t1',cwd:'C:\\work'};
 test('reject invalid backend and session',()=>{assert.throws(()=>validate({...base,action:'ensure',backend:'other'}));assert.throws(()=>validate({...base,action:'ensure',session:'../oops'}));});
 test('configuration never combined with send',()=>assert.throws(()=>validate({...base,action:'send',prompt:'hi',model:'x'})));
+test('configured send has a narrow data-only contract and never pre-ensures',async()=>{
+  for(const executionConfig of [{},[],{model:1},{model:'x',callback:()=>{}},{reasoningEffort:'\u0000'}])assert.throws(()=>validate({...base,action:'send',prompt:'hi',executionConfig}));
+  const calls=[];
+  const result=await run({...base,action:'send',prompt:'hi',requestId:'durable-1',executionConfig:{model:'m',reasoningEffort:'high'}},async argv=>{calls.push(argv);return {rows:[{agents:{codex:{argv:['fake']}}}]};},{configuredFirstTurn:async a=>{assert.equal(a.requestId,'durable-1');assert.equal(a.executionConfig.reasoningEffort,'high');return {ok:true};}});
+  assert.equal(result.ok,true);assert.equal(calls.length,1);assert.ok(calls[0].includes('config'));assert.ok(calls.every(a=>!a.includes('ensure')));
+});
 test('ensure uses named session and argv',async()=>{const calls=[];await run({...base,action:'ensure'},async a=>(calls.push(a),{ok:true,rows:[]}));assert.deepEqual(calls[0].slice(-4),['sessions','ensure','--name','t1']);assert.deepEqual(calls[1].slice(-3),['sessions','show','t1']);});
 test('send defaults to autoEnsure for persistent sessions',async()=>{const calls=[];const record={schema:'acpx.session.v1',acpxRecordId:'r',acpSessionId:'s',name:'t1',cwd:'C:\\work',messages:[],acpx:{session_origin:'new'}};const fake=async argv=>{calls.push(argv);if(argv.includes('config')&&argv.includes('show'))return {rows:[{agents:{codex:{argv:['node','codex']}}}]};if(argv.includes('sessions')&&argv.includes('show'))return {rows:[record]};if(argv.includes('status'))return {rows:[]};return {rows:[]};};await assert.rejects(run({...base,action:'send',prompt:'hi'},fake,isolated),/identity changed/);assert.deepEqual(calls.slice(0,2).map(a=>a.slice(-3)),[['ensure','--name','t1'],['sessions','show','t1']]);});
 test('send autoEnsure creates only when persistent default is absent',async()=>{const calls=[];const record={schema:'acpx.session.v1',acpxRecordId:'r',acpSessionId:'s',name:'t1',cwd:'C:\\work',messages:[],acpx:{session_origin:'new'}};const fake=async a=>{calls.push(a);if(a.includes('config')&&a.includes('show'))return {rows:[{agents:{codex:{argv:['node','codex']}}}]};if(a.includes('sessions')&&a.includes('show'))return {rows:[record]};if(a.includes('status'))return {rows:[]};return {rows:[]};};await assert.rejects(run({...base,action:'send',autoEnsure:true,prompt:'hi'},fake,isolated),/identity changed/);assert.deepEqual(calls.slice(0,2).map(a=>a.slice(-3)),[['ensure','--name','t1'],['sessions','show','t1']]);});
@@ -27,9 +33,12 @@ test('history-bearing idle configure uses strict control without CLI setters, en
 test('configure rejects busy/cooldown, dead, unknown and wrong native status before mutation',async()=>{
   for(const patch of [{status:'alive'},{status:'dead'},{status:'unknown'},{status:'no-session'},{status:undefined},{acpxRecordId:'other'},{acpxSessionId:'other'},{agentSessionId:'other'},{action:'unrecognized'}]) {
     const f=configureFixture(patch);
-    await assert.rejects(run({...base,action:'configure',model:'m'},f.execute,{strictConfigure:()=>assert.fail('must not mutate')}));
-    assert.equal(f.calls.length,2);
+    await assert.rejects(run({...base,action:'configure',model:'m'},f.execute,{strictConfigure:async a=>{await a.checkIdle();assert.fail('must not mutate');}}),e=>['SESSION_OWNER_ACTIVE','SESSION_STATUS_UNKNOWN'].includes(e.code));
+    assert.equal(f.calls.length,3);assert.ok(f.calls[2].includes('status'));
   }
+});
+test('failed configure lookup is a definite preflight rejection with no leaked records',async()=>{
+  await assert.rejects(run({...base,action:'configure',model:'m'},async()=>{throw Object.assign(Error('PRIVATE'),{details:{message:'PRIVATE'}});},{strictConfigure:()=>assert.fail('must not configure')}),e=>e.code==='CONFIGURATION_MISMATCH' && !JSON.stringify(serializeError(e)).includes('PRIVATE'));
 });
 test('configure error is not retried or followed by prompt',async()=>{
   const f=configureFixture();let count=0;
@@ -119,6 +128,55 @@ test('wire error codes survive legacy and stream exits; invalid flags never exec
   assert.equal(serializeError(Object.assign(Error('native'),{code:123})).code,123);
 });
 
+test('history only reads exact structured records and never returns raw CLI details',async()=>{
+  const record={...configRecord,messages:[{User:{content:[{Text:'hello'}]}},{Agent:{content:[{Thinking:{text:'PRIVATE'}},{Text:'answer'}]}}]};
+  const read=execute=>run({...base,action:'history'},execute);
+  const value=await read(async argv=>{assert.deepEqual(argv.slice(-3),['sessions','show','t1']);return {rows:[record]};});
+  assert.deepEqual(value.rows[0].entries.map(x=>x.textPreview),['hello','answer']);
+  assert.ok(!JSON.stringify(value).includes('PRIVATE'));
+  for(const fn of [async()=>({rows:[{...record,name:'other'}]}),async()=>({rows:[record,record]}),async()=>{throw Object.assign(Error('PRIVATE'),{details:record});}]){
+    await assert.rejects(read(fn),e=>e.code==='HISTORY_UNAVAILABLE' && !e.details && !JSON.stringify(serializeError(e)).includes('PRIVATE'));
+  }
+});
+test('wire configure checks admission outside the native session lock and cannot spoof bindings',async()=>{
+  const sequence=[];
+  const options={withActivationAdmission:async(a,fn)=>{sequence.push('admission');return fn();},withSessionLock:async(a,fn)=>{sequence.push('lock');return fn();},run:async()=>{sequence.push('configure');return {ok:true};},write:()=>{}};
+  assert.equal(await handleRequest(JSON.stringify({...base,action:'configure',model:'m'}),options),true);
+  for(const key of ['expectedIdentity','expectedSelection'])assert.equal(await handleRequest(JSON.stringify({...base,action:'send',prompt:'hello',[key]:{}}),options),false);
+  assert.deepEqual(sequence,['admission','lock','configure']);
+});
+test('approve-all does not persist a compatibility trace on success or failure',async()=>{
+  for(const failure of [true,false])for(const configured of [true,false]){
+    const outcome=()=>{const value={traceAvailable:true,trace:['PRIVATE']};if(failure)throw Object.assign(Error('test'),{details:value});return value;};
+    let writes=0;
+    const result=await run({...base,action:'send',prompt:'hello',permissions:'approve-all',...(configured?{executionConfig:{model:'m'}}:{})},configureFixture().execute,
+      {saveTrace:async()=>{writes++},sharedSend:outcome,configuredFirstTurn:outcome}).catch(e=>e.details);
+    assert.equal(writes,0);assert.match(result.traceWarning,/not persisted/);assert.ok(!result.traceWarning.includes('PRIVATE'));
+  }
+});
+test('existing configured send pins lookup, configure result and final selection before dispatch',async()=>{
+  for(const scenario of ['ok','first-show','configured-id','configured-model','second-show','second-agent','second-model','second-effort','second-desired','second-conflict','effort-only-model']){
+    const found={...configRecord,acpx:{current_model_id:'default'}};
+    const selected={...configRecord,acpx:{current_model_id:'wanted',session_options:{model:'wanted'},config_options:[{id:'model',category:'model',currentValue:'wanted'},{id:'reasoning_effort',category:'thought_level',currentValue:'high'}]}};
+    const second=structuredClone(selected);
+    if(scenario==='second-show')second.acpxRecordId='b';
+    if(scenario==='second-agent')second.agentSessionId='other';
+    if(scenario==='second-model')second.acpx.current_model_id='wrong';
+    if(scenario==='second-effort')second.acpx.config_options[1].currentValue='medium';
+    if(scenario==='second-desired')second.acpx.session_options.model='wrong';
+    if(scenario==='second-conflict')second.acpx.config_options[0].currentValue='wrong';
+    let shows=0,configs=0,sends=0;
+    const execute=async argv=>{if(argv.includes('config'))return {rows:[{agents:{codex:{argv:['fake']}}}]};assert.ok(argv.includes('show'));return {rows:[shows++===0?(scenario==='first-show'?{...found,acpSessionId:'wrong'}:found):second]};};
+    const request=run({...base,action:'send',prompt:'synthetic',executionConfig:{...(scenario==='effort-only-model'?{}:{model:'wanted'}),reasoningEffort:'high'}},execute,{
+      configuredFirstTurn:async(a,existing)=>existing(found),strictConfigure:async()=>{configs++;if(scenario==='configured-id')return {...selected,acpSessionId:'wrong'};if(scenario==='configured-model')return found;return selected;},
+      sharedSend:async(a,opts)=>{sends++;assert.deepEqual(opts.expectedSelection,{recordId:'r',nativeSessionId:'s',agentSessionId:'a',model:'wanted',reasoningEffort:'high'});assert.ok(Object.isFrozen(opts.expectedSelection));assert.equal(opts.strictInitialIdentity,true);return {ok:true};},
+    });
+    if(scenario==='ok')assert.equal((await request).ok,true);
+    else await assert.rejects(request,e=>['SESSION_MISMATCH','CONFIGURATION_MISMATCH'].includes(e.code));
+    assert.equal(configs,scenario==='first-show'?0:1);assert.equal(sends,scenario==='ok'?1:0,scenario);
+  }
+});
+
 test('CLI parser preserves native error codes through injected process and wire',async()=>{
   for(const code of ['NATIVE_FAILURE',-32603]) {
     const spawn=()=>{
@@ -128,7 +186,7 @@ test('CLI parser preserves native error codes through injected process and wire'
       return child;
     };
     let error;
-    try{await run({...base,action:'history'},undefined,{spawn,resolveAcpxPaths:()=>({cli:'fixture-cli.js'})});}catch(e){error=e;}
+    try{await run({...base,action:'status'},undefined,{spawn,resolveAcpxPaths:()=>({cli:'fixture-cli.js'})});}catch(e){error=e;}
     assert.equal(error.code,code);
     assert.equal(serializeError(error).code,code);
   }
