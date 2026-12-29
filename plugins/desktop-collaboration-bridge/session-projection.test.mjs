@@ -142,18 +142,27 @@ test('unknown injected source is attribution gap, never silently exempt or compl
   assert.equal(JSON.stringify(r).includes('PRIVATE_UNKNOWN'), false);
 });
 
+const other = seq => ev(seq, 'user/message', msg('other', { source: { kind: 'user' }, content: [{ type: 'text', text: 'PRIVATE_OTHER' }] }));
 test('interleaved human before or after own consumed input marks mixed and cannot succeed', () => {
-  const other = seq => ev(seq, 'user/message', msg('other', { source: { kind: 'user' }, content: [{ type: 'text', text: 'PRIVATE_OTHER' }] }));
   for (const inputs of [[other(1), user(2)], [user(1), other(2)]]) {
     const r = consume([start(0), ...inputs, assistant(3), end(4)]);
     assert.equal(r.attribution.mixed, true); assert.equal(r.state, 'unknown'); assert.equal(JSON.stringify(r).includes('PRIVATE_OTHER'), false);
   }
 });
 
+test('replacing only the other consumed input cannot unmix a turn or reveal its answer', () => {
+  const replace = ev(3, 'system/message', {}, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 } });
+  const frames = [start(0), user(1), other(2), replace, assistant(4), end(5)];
+  for (const r of [consume(frames), consume([snapshot(frames)])]) {
+    assert.equal(r.attribution.mixed, true); assert.equal(r.state, 'unknown');
+    assert.equal(r.events.some(e => e.actor.role === 'assistant'), false);
+  }
+});
+
 test('late unrelated input retracts prior assistant output via reset, no inferred answer sharing', () => {
   const p = createSessionProjection(key); p.ingest(start(0)); p.ingest(user(1));
   assert.equal(p.ingest(assistant(2)).events.length, 1);
-  const r = p.ingest(ev(3, 'user/message', msg('other', { source: { kind: 'user' } })));
+  const r = p.ingest(other(3));
   assert.equal(r.reset, true); assert.equal(r.attribution.mixed, true); assert.equal(r.events.some(e => e.actor.role === 'assistant'), false);
 });
 

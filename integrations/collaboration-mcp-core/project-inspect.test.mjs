@@ -56,6 +56,28 @@ test('list is bounded and refuses traversal, aliases, linked directories and unr
   await assert.rejects(inspect('head'), unavailable);
 });
 
+test('head needs no Git, config, object store or usable temp directory and never follows linked refs', async t => {
+  const { cwd, base, inspect } = await fixture(t, false);
+  const gitDir = join(cwd, '.git'), ref = 'refs/heads/feature/test', hash = 'a'.repeat(40);
+  await mkdir(gitDir);
+  await writeFile(join(gitDir, 'HEAD'), `ref: ${ref}\n`);
+  await writeFile(join(gitDir, 'packed-refs'), `${hash} ${ref}\n`);
+  const key = win ? 'TEMP' : 'TMPDIR', before = process.env[key];
+  t.after(() => { if (before === undefined) delete process.env[key]; else process.env[key] = before; });
+  process.env[key] = cwd;
+  assert.deepEqual(await inspect('head'), { operation: 'head', branch: 'feature/test', hash });
+  await writeFile(join(gitDir, 'commondir'), '../outside\n');
+  await assert.rejects(inspect('head'), denied);
+  await rm(join(gitDir, 'commondir'));
+  for (const name of ['../outside', 'CON.txt', 'GIT~1', 'dir:stream', 'a\\b']) {
+    await writeFile(join(gitDir, 'HEAD'), `ref: refs/heads/${name}\n`);
+    await assert.rejects(inspect('head'), denied);
+  }
+  await writeFile(join(gitDir, 'HEAD'), `ref: ${ref}\n`);
+  await symlink(base, join(gitDir, 'refs'), win ? 'junction' : 'dir');
+  await assert.rejects(inspect('head'), denied);
+});
+
 gitTest('isolated Git reports only metadata; staged and unstaged counts and limit are independent', async t => {
   const { cwd, run, inspect } = await fixture(t);
   assert.deepEqual(await inspect('head'), { operation: 'head', branch: 'feature/test', hash: null });
@@ -102,11 +124,50 @@ gitTest('does not inherit Git config, tracing, external commands, object store o
   assert.equal(existsSync(marker), false);
 });
 
+gitTest('isolated commands ignore routine repository preferences instead of applying them', async t => {
+  const { cwd, run, inspect } = await fixture(t);
+  const hash = await commit(cwd, run);
+  await appendFile(join(cwd, '.git', 'config'), `
+[pull]
+  rebase = true
+[branch "feature/test"]
+  description = private
+[merge]
+  conflictStyle = diff3
+[push]
+  default = simple
+[fetch]
+  prune = true
+[gc]
+  auto = 0
+[init]
+  defaultBranch = main
+[user]
+  signingKey = private
+[color]
+  ui = always
+[credential]
+  helper = manager
+[remote "origin"]
+  url = https://example.invalid/private
+  prune = true
+[status]
+  showUntrackedFiles = all
+`);
+  await writeFile(join(cwd, 'untracked'), 'private');
+  assert.deepEqual((await inspect('status')).files, []);
+  assert.equal((await inspect('diff')).summary.files, 0);
+  assert.equal((await inspect('log')).commits[0].hash, hash);
+});
+
 gitTest('rejects unsafe config, object alternates and linked Git directories; errors withhold paths', async t => {
   const { cwd, base, run, inspect } = await fixture(t);
   await commit(cwd, run);
   const config = join(cwd, '.git', 'config'), original = await readFile(config);
-  for (const key of ['core.fsmonitor', 'core.hooksPath', 'core.worktree', 'core.pager', 'filter.test.clean', 'diff.external', 'include.path', 'includeIf.gitdir:*.path']) {
+  for (const key of ['core.fsmonitor', 'core.hooksPath', 'core.worktree', 'core.pager', 'core.editor', 'core.gitProxy', 'core.sshCommand',
+    'core.alternateRefsCommand', 'pager.log', 'filter.test.clean', 'filter.test.process', 'diff.external', 'diff.test.textconv',
+    'diff.test.command', 'merge.test.driver', 'protocol.file.allow', 'submodule.test.url', 'uploadpack.packObjectsHook',
+    'remote.origin.uploadpack', 'include.path', 'includeIf.gitdir:*.path']) {
     run('config', '--local', key, 'private-value');
     await assert.rejects(inspect('status'), e => e.code === denied.code && e.message === e.code);
     await writeFile(config, original);
@@ -114,6 +175,7 @@ gitTest('rejects unsafe config, object alternates and linked Git directories; er
   const alt = join(cwd, '.git', 'objects', 'info', 'alternates');
   await mkdir(join(cwd, '.git', 'objects', 'info'), { recursive: true });
   await writeFile(alt, base);
+  assert.equal((await inspect('head')).branch, 'feature/test');
   await assert.rejects(inspect('log'), denied);
   await rm(alt);
   await symlink(base, join(cwd, '.git', 'objects', 'aa-linked'), win ? 'junction' : 'dir');

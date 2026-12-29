@@ -54,19 +54,19 @@ test('unknown status preserves a supplied failure code without inventing one for
   }
 });
 
-test('first-turn correction remains informational without hiding unrelated observations', async t => {
+test('first-turn correction and deliberate trace omission do not hide unrelated observations', async t => {
   const root = await mkdtemp(join(tmpdir(), 'collab-correction-'));
-  const service = createCollaborationService({ root, execute: async input => ({
-    text: 'done', initializationReason: 'explicit-first-turn-correction', ...(input.requestId === 'gap' ? { eventWarning: 'lost event' } : {}),
+  const service = createCollaborationService({ root, trustedContext: { sourceBackend: 'antigravity', transport: 'acp', allowFullApproval: true }, execute: async input => ({
+    text: 'done', initializationReason: 'explicit-first-turn-correction', traceWarning: '按审批策略不保存跟踪记录', ...(input.requestId === 'gap' ? { eventWarning: 'lost event' } : {}),
   }) });
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }); });
   for (const requestId of ['ok', 'gap']) {
-    const job = await service.send({ backend: 'codex', cwd: root, session: 'fixture', requestId, prompt: 'fixture' });
+    const job = await service.send({ backend: 'codex', cwd: root, session: 'fixture', requestId, prompt: 'fixture', permissions: 'approve-all' });
     await service.wait(job.jobId, 3000);
     const page = await service.events({ jobId: job.jobId });
     assert.equal(page.gap, requestId === 'gap');
     assert.deepEqual(page.events.filter(e => e.kind === 'observation.gap').map(e => e.payload.reason), requestId === 'gap' ? ['lost event'] : []);
-    assert.ok((await service.result(job.jobId)).result.warnings.includes(FIRST_TURN_CORRECTION_WARNING));
+    assert.deepEqual((await service.result(job.jobId)).result.warnings, [FIRST_TURN_CORRECTION_WARNING, '按审批策略不保存跟踪记录', ...(requestId === 'gap' ? ['lost event'] : [])]);
   }
 });
 for (const code of ['EXECUTION_TIMEOUT', 'SESSION_OUTCOME_UNKNOWN', 'CONFIGURATION_OUTCOME_UNKNOWN', 'CLEANUP_TIMEOUT', 'CLEANUP_FAILED', 'TURN_INCOMPLETE', 'DSH_ACP_TURN_INCOMPLETE']) {

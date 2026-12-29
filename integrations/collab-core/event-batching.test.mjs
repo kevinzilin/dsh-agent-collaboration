@@ -157,7 +157,7 @@ test('event count and byte limits trim inside batches and preserve final result'
     assert.equal((await service.wait(job.jobId, 30000)).job.state, 'completed');
     const bytes = await readFile(join(root, 'jobs', `${job.jobId}.jsonl`));
     const events = bytes.toString().trimEnd().split('\n').flatMap(line => JSON.parse(line).events);
-    assert.equal(events.filter(e => e.kind === 'observation.gap' && /Event limit/.test(e.payload.reason)).length, 1);
+    assert.deepEqual(events.filter(e => e.kind === 'observation.gap').map(e => e.payload.code), ['EVENT_LIMIT']);
     if (!byteLimit) assert.equal(events.filter(e => e.kind === 'tool.started').length,19997);
     else assert.ok(events.filter(e => e.kind === 'message.delta').length <= 19997);
     assert.ok(bytes.length < 32 * 1024 * 1024 + 70000);

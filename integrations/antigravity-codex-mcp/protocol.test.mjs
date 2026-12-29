@@ -284,7 +284,9 @@ test('AG monitor lists and opens only its own ACP jobs, independently of shared 
 test('MCP advertises legacy and async tools and serves real monitor resources without starting executor', async t => {
   let started = 0;
   const h = harness(t, { serviceFactory: () => { started++; throw new Error('Unexpected execution'); } });
-  const init = await h.request('initialize', { protocolVersion: '2024-11-05' });
+  assert.equal((await h.request('initialize')).result.protocolVersion, '2024-11-05');
+  const init = await h.request('initialize', { protocolVersion: '2026-01-01' });
+  assert.equal(init.result.protocolVersion, '2026-01-01');
   assert.ok(init.result.capabilities.resources);
   assert.equal(init.result.serverInfo.name, 'collaboration-mcp');
   assert.equal(init.result.serverInfo.title, 'Agent Collaboration');
@@ -307,12 +309,16 @@ test('MCP advertises legacy and async tools and serves real monitor resources wi
   assert.match(opener.description, /never scans pairing credentials/);
   const resources = await h.request('resources/list');
   assert.ok(resources.result.resources.length > 0);
+  assert.deepEqual((await h.request('resources/templates/list')).result, { resourceTemplates: [] });
   const uri = resources.result.resources[0].uri;
   const page = await h.request('resources/read', { uri });
   assert.equal(page.result.contents[0].mimeType, 'text/html;profile=mcp-app');
   assert.match(page.result.contents[0].text, /collab_app_snapshot/);
   const missing = await h.request('resources/read', { uri: 'file:///private' });
-  assert.ok(missing.error);
+  assert.equal(missing.error.code, -32000);
+  assert.deepEqual(missing.error.data, { code: -32602, details: null });
+  assert.doesNotMatch(JSON.stringify(missing), /private/);
+  assert.equal((await h.request('unknown')).error.data.code, 'METHOD_NOT_FOUND');
   assert.equal(started, 0);
 });
 
@@ -580,22 +586,19 @@ test('explicit status cannot rebind a recovered job to another pair child or sco
   }
 });
 
-test('MCP async wait returns handle; cancellation notification does not become a task cancel', async t => {
+test('MCP send returns a handle and a notification cannot submit another job', async t => {
   const calls = [];
   const fake = {
     send: async args => { calls.push(['send', args]); return { jobId: 'j1', state: 'running' }; },
     status: async jobId => ({ jobId, state: 'running' }),
-    cancel: async (...args) => { calls.push(['cancel', ...args]); return { state: 'cancelling' }; },
     close: async () => {},
   };
   const h = harness(t, { serviceFactory: async () => fake });
   const accepted = await h.request('tools/call', { name: 'collab_send', arguments: { requestId: 'r1', cwd: resolve('fixture'), prompt: 'read only' } });
   assert.equal(accepted.result.structuredContent.jobId, 'j1');
-  h.notify('notifications/cancelled', { requestId: 1 });
   h.notify('tools/call', { name: 'collab_send', arguments: { requestId: 'notification-must-not-execute', cwd: resolve('fixture'), prompt: 'no execution without id' } });
   const status = await h.request('tools/call', { name: 'collab_status', arguments: { jobId: 'j1' } });
   assert.equal(status.result.structuredContent.state, 'running');
-  assert.equal(calls.filter(c => c[0] === 'cancel').length, 0);
   assert.equal(calls.filter(c => c[0] === 'send').length, 1);
   const invalid = await h.request('tools/call', { name: 'collab_send', arguments: { requestId: 'r2', cwd: resolve('fixture'), prompt: 'x', permissions: 'approve-all' } });
   assert.equal(invalid.result.isError, true);

@@ -100,7 +100,11 @@ node scripts/project-access.mjs revoke --cwd 'D:\code\example' --from codex --to
 
 写操作必须看清目录、方向和时长后输入确认短语；不支持管道自动同意。三类相互独立，`review` 最长 7 天，`develop` 最长 24 小时，`full` 最长 60 分钟。重复授予只替换同项目、同方向、同类别记录。撤销、过期或目录被替换时后续检查拒绝，不会终止已在执行的工作。需要停止时另行取消并确认。三端模式继续使用 OS 账户主目录下的 `.dsh/collaboration/project-access` 和已批准的 v2 全局开发默认值。独立模式只使用 `.acpx/project-access`，不读取三端策略或授权，使用 `list --standalone`、`grant --standalone` 和 `revoke --standalone` 管理。具体项目有开发授权记录时优先按该记录判定，撤销、过期或目录替换后不再回退到全局默认值。即使只有全局默认值，也可用 `revoke` 显式禁用该项目方向。损坏时停止依赖授权的操作，不删记录绕过。对同一 OS 账户可执行任意代码的攻击者、恶意并发替换目录或系统挂载点，不提供额外隔离。
 
-Git 查询使用固定系统 Git（Windows 标准安装或 `/usr/bin/git`，须支持 `--no-lazy-fetch`）、隔离元数据和受限环境，不加载用户 Git 配置。只支持受限的独立 SHA-1 仓；gitfile、浅克隆、对象替代、危险配置、冲突、链接、子模块和超限输入等可能被拒绝，隔离状态可能与终端结果不同。`PROJECT_INSPECT_DENIED` / `PROJECT_INSPECT_UNAVAILABLE` 不代表干净仓库；降为内建文件审查并说明缺口。
+`head` 校验项目与 `.git` 目录后，只限量读取 `HEAD`、对应的本地分支引用或 `packed-refs`。不运行 Git、不创建临时仓库，也不读取配置或遍历对象库。拒绝 gitfile、`commondir`、链接和越界引用。返回的哈希不证明提交对象存在；未创建提交的分支返回 `hash: null`。
+
+`status` / `diff` / `log` 使用固定系统 Git（Windows 标准安装或 `/usr/bin/git`，须支持 `--no-lazy-fetch`）、隔离元数据和受限环境。禁用系统和用户配置，只从仓库配置副本导入校验过的文件模式、大小写、符号链接和换行选项。常规拉取、分支、合并、推送、远端、凭据、用户和颜色偏好会被忽略，不会触发联网或凭据助手。拒绝配置引用、钩子、过滤器、外部差异工具、textconv、文件监视器、分页器、编辑器、代理和子模块等危险设置。
+
+隔离查询只支持受限的独立 SHA-1 仓，拒绝浅克隆和对象替代。对象目录最多检查 5 万项，工作树检查最多涉及 2 万条索引记录、5 千个目录。冲突、链接、子模块和超限输入等可能被拒绝，结果可能与终端不同。`PROJECT_INSPECT_DENIED` / `PROJECT_INSPECT_UNAVAILABLE` 不代表干净仓库；降为内建文件审查并说明缺口。
 
 ## 失败判断和升级顺序
 

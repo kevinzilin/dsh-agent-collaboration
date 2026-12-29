@@ -33,6 +33,7 @@ test('Codex never adds a missing read-only authorization or accepts a custom/v1 
   assert.deepEqual(restrictForCodex(readOnly).launch.control.permissionModes, ['read-only']);
   for (const value of [undefined, policy, { ...readOnly, schemaVersion: 1 }, { ...readOnly, approved: false },
     { ...readOnly, runtime: { mode: 'custom' } }, { ...readOnly, permissionModes: ['read-only', 'read-only'] },
+    { ...readOnly, launch: { ...readOnly.launch, overlay: 'other' } },
     { ...readOnly, launch: { ...readOnly.launch, control: { permissionModes: ['workspace-write'] } } },
     await resolvePolicy({ permissionModes: ['workspace-write', 'danger-full-access'], defaultPermissionMode: 'workspace-write' })]) {
     assert.throws(() => restrictForCodex(value), { code: 'DSH_ACP_POLICY_DENIED' });
@@ -47,7 +48,8 @@ test('installed mode derives only trusted runtime and standard config locations,
   assert.equal(config.launch.env.DSH_AGENTS_HOME, undefined);
   assert.equal(config.launch.env.DSH_PERMISSION_MODE, 'read-only');
   assert.equal(config.launch.env.DSH_TELEMETRY_DISABLED, '1');
-  assert.equal(config.launch.args[2], 'acp');
+  assert.deepEqual(config.launch.entry, { cliPath: found.cliPath, profile: 'acp' });
+  assert.deepEqual(config.launch.args, [found.cliPath, '--profile', 'acp', '--patch', config.launch.overlay]);
   assert.equal(config.launch.runtimeVersion, '0.3.0-rc.1');
   assert.equal(config.launch.versionNote, undefined);
   assert.deepEqual(config.launch.control.permissionModes, ['read-only', 'workspace-write']);
@@ -59,7 +61,8 @@ test('verified provider metadata is passed before private control overlay and ch
   await writeFile(path, text); const sha256 = createHash('sha256').update(text).digest('hex');
   const p = { ...policy, runtime: { mode: 'installed', expectedVersion: '0.3.0-rc.1', providerPatch: { path, sha256 } } };
   const result = await resolveInstalledPolicy(p, { home, env: { SUB_API_KEY: 'FAKE_FIXTURE', STRATA_LOCAL_API_KEY: 'UNDECLARED', DSH_PERMISSION_MODE: 'danger-full-access' }, discover: async () => found });
-  assert.deepEqual(result.launch.args.slice(3, 6), ['--patch', path, '--patch']);
+  assert.equal(result.launch.providerPatch, path);
+  assert.deepEqual(result.launch.args, [found.cliPath, '--profile', 'acp', '--patch', path, '--patch', result.launch.overlay]);
   assert.equal(result.launch.env.SUB_API_KEY, 'FAKE_FIXTURE');
   assert.equal(result.launch.env.STRATA_LOCAL_API_KEY, undefined);
   assert.equal(result.launch.env.DSH_PERMISSION_MODE, 'read-only');

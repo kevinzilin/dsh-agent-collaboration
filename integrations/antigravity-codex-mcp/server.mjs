@@ -9,13 +9,13 @@
  */
 import { publicOperationError } from '../collab-core/projection.mjs';
 import { RUNTIME_ERROR_CODES } from '../collab-core/error-codes.mjs';
-import { createInterface } from 'node:readline';
+import { serveTools } from '../collaboration-mcp-core/protocol.mjs';
 import { createCollaborationService, createCollaborationReader } from '../collab-core/index.mjs';
 import * as monitorModule from '../collab-monitor-ui/resources.mjs';
 import { resolve, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createDesktopRouteRegistry, createDesktopExternalReader, createCompositeReader } from '../collab-monitor-reader/index.mjs';
-import { monitorNames, monitorErrorResult, monitorWorkspace } from '../collaboration-mcp-core/monitor.mjs';
+import { monitorNames } from '../collaboration-mcp-core/monitor.mjs';
 import { conversationProject } from './conversation-project.mjs';
 import { pathToFileURL } from 'node:url';
 import { collaborationTools, createCollaborationTools, createRunnerExecutor, collaborationRoot } from './collaboration.mjs';
@@ -34,7 +34,6 @@ import { accessField, accessTools, queryAccess, validateExternalApproval, codexR
 
 const taskClient = await bindRuntimeModule(import('../../plugins/external-agent-routing/acp-client.js'), ['AcpClient', 'prepareTaskSession']);
 const SERVER_VERSION = '1.1.0';
-const PROTOCOL_VERSION = '2024-11-05';
 
 function error(message, code = 'INVALID_INPUT', details) {
   const e = new Error(message);
@@ -211,27 +210,11 @@ export async function execOnce(args, resolveLauncher = codexCatalogArgv) {
   return { ok: true, text, persistent: false, cwd };
 }
 
-async function callTool(name, args, service) {
-  switch (name) {
-    case 'codex_exec': return execOnce(args);
-    case 'codex_status': return inspect('status', args);
-    case 'codex_history': return inspect('history', args);
-    case 'codex_trace': return traceOf(args);
-    case 'codex_cancel': return inspect('cancel', args);
-    case 'codex_close': return inspect('close', args, { service });
-    default: throw error(`Unknown tool: ${name}`, 'METHOD_NOT_FOUND');
-  }
-}
-function response(id, result) { return JSON.stringify({ jsonrpc: '2.0', id, result }); }
-function failureResponse(id, e) { return JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: e.message, data: { code: e.code, details: e.details ?? null } } }); }
-
 export function startMcpServer({ input = process.stdin, output = process.stdout, serviceFactory, standalone = false, projectAccess, nativeServiceFactory = loadNativeDshService, monitorResources, desktopClient = createDesktopClient(), desktopRegistryRoot = serviceFactory ? null : process.env.DSH_DESKTOP_ROUTES_ROOT ?? join(homedir(), '.acpx', 'collaboration-desktop-routes') } = {}) {
 if (process.env.DSH_COLLAB_CODEX_TO_AGY === '1') {
   throw error('Antigravity collaboration MCP is disabled for Codex-delegated sessions.', 'COLLAB_REENTRY_DENIED');
 }
 if (standalone) projectAccess ??= standaloneAccess;
-const directTools = standalone ? standaloneTools([...tools, ...collaborationTools], 'antigravity') : null;
-const activeRequests = new Map();
 // Non-secret routing only for desktop jobs explicitly submitted or recovered
 // with an authorized status tool call in this MCP connection. Pairing bearer
 // never enters these records or App tool results; no credential/job scanning.
@@ -260,28 +243,30 @@ const callDesktop = async (action, args, { explicitStatus = false } = {}) => {
   }
   return value;
 };
-let servicePromise;
-let nativePromise;
-const native = () => nativePromise ??= Promise.resolve().then(() => nativeServiceFactory()).then(async adapter => {
-  if (closed) { await adapter.dispose(); throw error('MCP server closed', 'SERVER_CLOSED'); }
-  return adapter;
-}).catch(e => { nativePromise = undefined; throw e; });
+let servicePromise, nativePromise, readerPromise, closed = false;
+function requireOpen(value) {
+  if (closed) throw error('MCP server closed', 'SERVER_CLOSED');
+  return value;
+}
+async function native() {
+  requireOpen();
+  nativePromise ??= Promise.resolve().then(() => nativeServiceFactory()).catch(e => { nativePromise = undefined; throw e; });
+  return requireOpen(await nativePromise);
+}
 const runnerExecutor = createRunnerExecutor({ run, withSessionLock, projectAccess });
 const execute = async (input, context) => input.backend === 'dsh'
   ? (await native()).execute(input, context) : runnerExecutor(withAccessGuidance(input), context);
-let readerPromise;
 const monitor = monitorResources ?? monitorModule;
-let closed = false;
 // Existing job controls can address shared DSH work. Monitor reads are
 // restricted to this caller before pagination, including exact-ID reads.
 const canAccess = job => standalone
   ? job.sourceBackend === 'antigravity' && job.backend === 'codex' && job.transport === 'acp'
   : !(job.sourceBackend === 'codex' && ['dsh', 'antigravity'].includes(job.backend));
-const service = () => servicePromise ??= (async () => {
-  const created = serviceFactory ? await serviceFactory() : createCollaborationService({ root: collaborationRoot(), execute, canAccess, trustedContext: { sourceBackend: 'antigravity', transport: 'acp', allowFullApproval: true } });
-  if (closed) { await created.close(); throw error('MCP server closed', 'SERVER_CLOSED'); }
-  return created;
-})();
+async function service() {
+  requireOpen();
+  servicePromise ??= Promise.resolve().then(() => serviceFactory ? serviceFactory() : createCollaborationService({ root: collaborationRoot(), execute, canAccess, trustedContext: { sourceBackend: 'antigravity', transport: 'acp', allowFullApproval: true } }));
+  return requireOpen(await servicePromise);
+}
 const reader = () => readerPromise ??= (serviceFactory ? service() : createCollaborationReader({
   root: collaborationRoot(), sourceBackend: 'antigravity',
   canAccess: job => job.sourceBackend === 'antigravity' && job.transport === 'acp' &&
@@ -302,68 +287,46 @@ const appReader = async () => {
   };
   return createCompositeReader({ local, desktop: createDesktopExternalReader({ registry, client: desktopClient }) });
 };
-const rl = createInterface({ input, crlfDelay: Infinity });
-const workspace = monitorWorkspace(message => output.write(JSON.stringify(message)+'\n'));
-rl.on('close', () => { closed = true; for (const controller of activeRequests.values()) controller.abort(); activeRequests.clear(); if (servicePromise) servicePromise.then(s => s.close()).catch(() => {}); if (nativePromise) nativePromise.then(s => s.dispose()).catch(() => {}); });
-rl.on('line', line => {
-  if (!line.trim()) return;
-  let message;
-  try { message = JSON.parse(line); } catch { return; }
-  if (workspace.receive(message)) return;
-  if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return;
-  if (message.id !== undefined && typeof message.id !== 'string' && !Number.isSafeInteger(message.id)) return;
-  if (message.method === 'notifications/cancelled') {
-    const requestId = message.params?.requestId;
-    if (requestId !== undefined) activeRequests.get(`${typeof requestId}:${requestId}`)?.abort();
-    return;
+const dispatchNative = createNativeDshTools({ native, service, projectAccess });
+async function invoke(name, args, signal, meta) {
+  const hostSessionId = meta?.['antigravity.google/conversation_id'];
+  if (projectTools.some(t => t.name === name)) return queryAccess('antigravity', name, args, { native, service, projectAccess, standalone, signal });
+  if (name === 'codex_models') return codexModels(args, signal);
+  if (name === 'delegate_to_codex' || name === 'codex_send') return submitCodex(args, { service, projectAccess, hostSessionId });
+  if (name === 'codex_configure') return configureCodex(args, { run, withSessionLock, service });
+  if (collaborationTools.some(t => t.name === name)) {
+    const jobs = await (monitorNames.has(name) ? appReader() : service());
+    return createCollaborationTools({ projectAccess, hostSessionId, service: jobs })(name, args);
   }
-  if (message.method.startsWith('notifications/') || message.id === undefined) return;
-  const wireKey = `${typeof message.id}:${message.id}`;
-  if (activeRequests.has(wireKey)) { output.write(`${failureResponse(message.id, error('Request id already active', 'DUPLICATE_REQUEST'))}\n`); return; }
-  (async () => {
-    const controller = new AbortController();
-    activeRequests.set(wireKey, controller);
-    try {
-      let result;
-      if (message.method === 'initialize') result = { protocolVersion: message.params?.protocolVersion ?? PROTOCOL_VERSION, capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'collaboration-mcp', title: 'Agent Collaboration', version: SERVER_VERSION }, instructions: standalone ? standaloneInstructions('codex') : senderInstructions + ' Users can simply ask to use Codex to review a project or use DSH to change a feature. Persistent conversation is the default; never require tool names or internal session/request/job handles in normal user prompts. Infer reuse versus a new persistent conversation from project and task context: reuse related follow-ups, isolate genuinely independent work. Manage identifiers internally. Never create a replacement session to bypass busy, timeout or unknown results; inspect the original first. For ordinary DSH delegation prefer delegate_to_dsh using native ACP under an explicit operator policy. Supply the actual current Antigravity project absolute cwd on every call, not the MCP process cwd. V2 can follow per-task workspaces under the operator-approved rule and accepts an optional permissionMode from its approved native presets. Use dsh_session ensure/config to discover real model options and configure model/effort/permissions while idle; existing history is allowed and defaults apply only to new sessions. Native permission changes use the local same-Host control extension, not standard ACP set_config. Existing DSH installation/configuration can be reused without copying credentials; a separate home and a fixed project list are not mandatory. If ACP operator policy is missing, request that setup rather than silently falling back. Only when the user explicitly requests an existing desktop conversation use the known authorized desktop pairing or ready child; create only under a valid owner creation grant and wait for ready. No self-authorization, renewal or takeover; never read bearer credentials into model context. Shared monitors cover authorized native ACP and desktop tasks using stable identities and public events. Recorded routes survive reconnect but every external desktop read revalidates its original grant; visibility is not execution authority. agy- is only a namespace, never proof of caller identity.' };
-      else if (message.method === 'ping') result = {};
-      else if (message.method === 'tools/list') result = { tools: directTools ?? [...tools, ...collaborationTools.map(tool => tool.name === 'collab_open_monitor'
-        ? { ...tool, description: 'Open the read-only monitor for jobs sent by Antigravity. Omit arguments to follow this conversation’s latest dispatch. Set cwd or jobId only for explicit navigation. Select a job to view public messages and activity. Includes ACP and durably registered, currently authorized DSH desktop jobs. Reconnection revalidates each original grant and never scans pairing credentials. An explicit dsh_desktop_status query with the original pairing/child and job can register a desktop route. Does not start tasks.' }
-        : tool), ...nativeDshTools, ...desktopTools] };
-      else if (message.method === 'resources/list') result = { resources: monitor.resources };
-      else if (message.method === 'resources/templates/list') result = { resourceTemplates: [] };
-      else if (message.method === 'resources/read') result = await monitor.readResource(message.params?.uri);
-      else if (message.method === 'tools/call') {
-        try {
-          const name = message.params?.name;
-          const hostSessionId = message.params?._meta?.['antigravity.google/conversation_id'];
-          if (standalone && !directTools.some(t => t.name === name)) throw error('Unsupported tool', 'METHOD_NOT_FOUND');
-          controller.signal.throwIfAborted();
-          const data = projectTools.some(t => t.name === name) ? await queryAccess('antigravity', name, message.params?.arguments ?? {}, { native, service, projectAccess, standalone, signal:controller.signal })
-            : name === 'codex_models' ? await codexModels(message.params?.arguments ?? {}, controller.signal)
-            : ['delegate_to_codex', 'codex_send'].includes(name)
-            ? await submitCodex(message.params?.arguments ?? {}, { service, projectAccess, hostSessionId })
-            : name === 'codex_configure'
-            ? await configureCodex(message.params?.arguments ?? {}, { run, withSessionLock, service })
-            : collaborationTools.some(t => t.name === name)
-            ? await createCollaborationTools({ projectAccess, hostSessionId, service: await (monitorNames.has(name) ? appReader() : service()) })(name, message.params?.arguments ?? {})
-            : nativeDshTools.some(t => t.name === name)
-              ? await createNativeDshTools({ native, service, projectAccess })(name, message.params?.arguments ?? {}, undefined, hostSessionId)
-              : desktopAction(name)
-              ? await callDesktop(desktopAction(name), message.params?.arguments ?? {}, { explicitStatus: name === 'dsh_desktop_status' })
-              : await callTool(name, { ...(message.params?.arguments ?? {}), signal: controller.signal }, service);
-          const value = workspace.snapshot(message.params, data, conversationProject);
-          result = { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value, isError: false };
-        } catch (e) {
-          result = monitorNames.has(message.params?.name) ? monitorErrorResult(e)
-            : { content: [{ type: 'text', text: JSON.stringify({ error: e.message, code: e.code, details: e.details ?? null }) }], isError: true };
-        }
-      } else throw error(`Unsupported method: ${message.method}`, 'METHOD_NOT_FOUND');
-      output.write(`${response(message.id, result)}\n`);
-    } catch (e) { output.write(`${failureResponse(message.id, e)}\n`); }
-    finally { activeRequests.delete(wireKey); }
-  })();
+  if (nativeDshTools.some(t => t.name === name)) return dispatchNative(name, args, undefined, hostSessionId);
+  const action = desktopAction(name);
+  if (action) return callDesktop(action, args, { explicitStatus: name === 'dsh_desktop_status' });
+  if (name === 'codex_exec') return execOnce({ ...args, signal });
+  if (name === 'codex_trace') return traceOf(args);
+  return inspect(name.slice('codex_'.length), { ...args, signal }, { service });
+}
+return serveTools({
+  input, output, invoke, conversationProject, resources: monitor.resources, readResource: uri => monitor.readResource(uri),
+  serverInfo: { name: 'collaboration-mcp', title: 'Agent Collaboration', version: SERVER_VERSION },
+  protocolVersion: version => version ?? '2024-11-05', notificationsWithId: true,
+  instructions: standalone ? standaloneInstructions('codex') : senderInstructions + ' Users can simply ask to use Codex to review a project or use DSH to change a feature. Persistent conversation is the default; never require tool names or internal session/request/job handles in normal user prompts. Infer reuse versus a new persistent conversation from project and task context: reuse related follow-ups, isolate genuinely independent work. Manage identifiers internally. Never create a replacement session to bypass busy, timeout or unknown results; inspect the original first. For ordinary DSH delegation prefer delegate_to_dsh using native ACP under an explicit operator policy. Supply the actual current Antigravity project absolute cwd on every call, not the MCP process cwd. V2 can follow per-task workspaces under the operator-approved rule and accepts an optional permissionMode from its approved native presets. Use dsh_session ensure/config to discover real model options and configure model/effort/permissions while idle; existing history is allowed and defaults apply only to new sessions. Native permission changes use the local same-Host control extension, not standard ACP set_config. Existing DSH installation/configuration can be reused without copying credentials; a separate home and a fixed project list are not mandatory. If ACP operator policy is missing, request that setup rather than silently falling back. Only when the user explicitly requests an existing desktop conversation use the known authorized desktop pairing or ready child; create only under a valid owner creation grant and wait for ready. No self-authorization, renewal or takeover; never read bearer credentials into model context. ' +
+    'Shared monitors cover authorized native ACP and desktop tasks using stable identities and public events. Recorded routes survive reconnect but every external desktop read revalidates its original grant; visibility is not execution authority. agy- is only a namespace, never proof of caller identity.',
+  tools: standalone ? standaloneTools([...tools, ...collaborationTools], 'antigravity') : [...tools, ...collaborationTools.map(tool => tool.name === 'collab_open_monitor'
+    ? { ...tool, description: 'Open the read-only monitor for jobs sent by Antigravity. Omit arguments to follow this conversation’s latest dispatch. Set cwd or jobId only for explicit navigation. Select a job to view public messages and activity. Includes ACP and durably registered, currently authorized DSH desktop jobs. Reconnection revalidates each original grant and never scans pairing credentials. An explicit dsh_desktop_status query with the original pairing/child and job can register a desktop route. Does not start tasks.' }
+    : tool), ...nativeDshTools, ...desktopTools],
+  unsupportedTool: name => error(standalone || typeof name !== 'string' ? 'Unsupported tool' : `Unknown tool: ${name}`, 'METHOD_NOT_FOUND'),
+  publicError: e => ({ error: e.message, code: e.code, details: e.details ?? null }),
+  rpcError(code, message, method, id) {
+    if (id === null) return;
+    if (code === -32600) return { code: -32000, message: 'Request id already active', data: { code: 'DUPLICATE_REQUEST', details: null } };
+    if (code === -32601) return { code: -32000, message: `Unsupported method: ${method}`, data: { code: 'METHOD_NOT_FOUND', details: null } };
+    return { code: -32000, message, data: { code, details: null } };
+  },
+  async dispose() {
+    closed = true;
+    try { await servicePromise?.then(s => s.close(), () => {}); }
+    finally { await nativePromise?.then(s => s.dispose(), () => {}); }
+  },
 });
-return { close: async () => { rl.close(); if (servicePromise) await (await servicePromise).close(); if (nativePromise) await (await nativePromise).dispose(); } };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) startMcpServer({ standalone: process.argv.includes('--standalone') });

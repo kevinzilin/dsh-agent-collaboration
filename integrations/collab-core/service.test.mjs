@@ -198,9 +198,11 @@ test('cross-process active lease survives observer creation; process death becom
   assert.equal(observed.state, 'unknown');
   assert.equal(observed.storedState, 'running');
   assert.equal(observed.observationGap, true);
+  assert.equal(observed.observationCode, 'OWNER_UNAVAILABLE');
   assert.equal((await reader.list()).jobs[0].state, 'unknown');
   assert.equal(await readFile(journalPath, 'utf8'), beforeRead);
   const recovered = await service.status(firstReport.job.jobId);
+  assert.deepEqual(recovered.observationDetails.reasons.map(r => r.code), ['OWNER_UNAVAILABLE']);
   assert.equal(recovered.state, 'unknown');
   assert.equal((await service.events({ jobId: recovered.jobId })).gap, true);
   await assert.rejects(service.send({ ...input, requestId: 'next' }), { code: 'CHANNEL_BUSY' });
@@ -258,6 +260,7 @@ test('incomplete tail recovery is explicit; malformed complete records fail clos
   await appendFile(path, '{"incomplete":');
   const page = await service.events({ jobId: job.jobId });
   assert.equal(page.gap, true); assert.equal(page.events.at(-1).kind, 'observation.gap');
+  assert.equal(page.events.at(-1).payload.code, 'INCOMPLETE_JOURNAL');
   assert.equal((await service.result(job.jobId)).result.answer, 'ok');
   await appendFile(path, 'not json\n');
   await assert.rejects(service.status(job.jobId), { code: 'STORE_CORRUPT' });

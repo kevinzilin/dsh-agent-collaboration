@@ -98,7 +98,10 @@ test('empty history, intentional omission and a saved reply remain distinct with
 });
 
 test('known storage limits and read-only uncertainty are separate bounded reasons', () => {
-  const result = summarizeSnapshot({ job: { observationGap: true }, tail: true, events: [{ visibility: 'public', kind: 'observation.gap', payload: { reason: 'Event limit reached; detailed events stopped. Final result remains separate.' } }] });
+  const result = summarizeSnapshot({ job: { observationGap: true }, tail: true, events: [
+    { visibility: 'public', kind: 'observation.gap', payload: { code: 'EVENT_LIMIT', reason: '已停止记录详细事件' } },
+    { visibility: 'public', kind: 'observation.gap', payload: { reason: 'Execution owner is gone; no automatic retry or lease release.' } },
+  ] });
   assert.deepEqual(result.reasons.map(r => r.code), ['EVENT_LIMIT', 'INCOMPLETE_JOURNAL']);
   assert.equal(result.snapshotRetention, false);
 });

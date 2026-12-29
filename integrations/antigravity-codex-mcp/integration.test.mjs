@@ -3,10 +3,41 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
 import { createCollaborationService, createCollaborationReader } from '../collab-core/index.mjs';
 import { createCollaborationTools, createRunnerExecutor } from './collaboration.mjs';
+import { startMcpServer } from './server.mjs';
 
 function gate() { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; }
+test('cancelling an active stdio wait suppresses its reply without aborting the durable executor', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'collab-wait-'));
+  const input = new PassThrough(), output = new PassThrough(), replies = [];
+  const running = Promise.withResolvers(), waiting = Promise.withResolvers(), finish = gate();
+  const jobs = createCollaborationService({ root, async execute(_, { signal }) {
+    running.resolve(signal); await finish.promise; return { text: 'done' };
+  } });
+  const server = startMcpServer({ input, output, serviceFactory: () => ({
+    wait(...args) { const result = jobs.wait(...args); waiting.resolve({ result }); return result; },
+    close: () => jobs.close(),
+  }) });
+  t.after(async () => { finish.release(); await server.close(); await rm(root, { recursive: true, force: true }); });
+  output.on('data', chunk => replies.push(JSON.parse(chunk)));
+  const { jobId } = await jobs.send({ backend: 'codex', cwd: root, session: 'agy-default', requestId: 'r1', prompt: 'fixture' });
+  const signal = await running.promise;
+  const send = (id, method, params) => input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  send(1, 'tools/call', { name: 'collab_wait', arguments: { jobId } });
+  const { result } = await waiting.promise;
+  send(1, 'ping');
+  send(undefined, 'notifications/cancelled', { requestId: 1 });
+  send('1', 'ping');
+  assert.equal(signal.aborted, false);
+  finish.release();
+  assert.equal((await result).job.state, 'completed');
+  await setImmediate();
+  assert.deepEqual(replies.map(r => [r.id, r.error?.data.code]), [[1, 'DUPLICATE_REQUEST'], ['1', undefined]]);
+});
+
 test('three public rounds share a channel, emit before completion, replay without duplicate execution', async t => {
   const root = await mkdtemp(join(tmpdir(), 'collab-integrated-'));
   const ends = [gate(), gate(), gate()];

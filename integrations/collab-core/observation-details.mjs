@@ -2,7 +2,8 @@ import { WORKSPACE_HEALTH_CODES, failureFields } from './error-codes.mjs';
 
 // Read-only, bounded explanation of an already validated snapshot. Never persist
 // this derived view or expose warning text, result text, error messages or traces.
-const codes = new Set(['SINK_TIMEOUT', 'SINK_ERROR', 'SINK_OVERFLOW', 'EVENT_SINK_TIMEOUT', 'EVENT_SINK_FAILED', 'EVENT_SINK_OVERFLOW', 'EVENT_SINK_DRAIN_LIMIT', 'EVENT_DELIVERY_GAP', 'EVENT_LIMIT', 'INCOMPLETE_JOURNAL', 'OWNER_UNAVAILABLE', 'SOURCE_TRUNCATED']);
+export const EVENT_LIMIT = 'EVENT_LIMIT', INCOMPLETE_JOURNAL = 'INCOMPLETE_JOURNAL', OWNER_UNAVAILABLE = 'OWNER_UNAVAILABLE';
+const codes = new Set(['SINK_TIMEOUT', 'SINK_ERROR', 'SINK_OVERFLOW', 'EVENT_SINK_TIMEOUT', 'EVENT_SINK_FAILED', 'EVENT_SINK_OVERFLOW', 'EVENT_SINK_DRAIN_LIMIT', 'EVENT_DELIVERY_GAP', EVENT_LIMIT, INCOMPLETE_JOURNAL, OWNER_UNAVAILABLE, 'SOURCE_TRUNCATED']);
 // Task failures are not delivery gaps. Never infer them from warnings or activity.
 export const WINDOWS_GRANT_WARNING = 'WINDOWS_WORKSPACE_GRANT_DENIED: Windows blocked sandbox setup (Win32 5). At least one command did not start. Check workspace permissions before verifying again.';
 const healthStatuses = new Set(['healthy', 'permission-blocked', 'runtime-error', 'unknown', 'not-applicable', 'unchecked', 'stale']);
@@ -71,15 +72,9 @@ export function snapshotEvidence(snapshot) {
   const addGap = gap => { if (gap) add(gap.code, gap.droppedEvents, gap.deliveryUncertain); };
   addGap(result?.eventGap);
   for (const event of snapshot?.events ?? []) {
-    if (event?.kind !== 'observation.gap' || event.visibility !== 'public') continue;
-    addGap(event.payload);
-    // Exact producer-owned literals only. Arbitrary prose is never parsed or
-    // reflected into the public contract, even if it resembles a known code.
-    if (event.payload?.reason === 'Event limit reached; detailed events stopped. Final result remains separate.') add('EVENT_LIMIT');
-    if (event.payload?.reason === 'Incomplete journal tail discarded; backend outcome cannot be inferred.') add('INCOMPLETE_JOURNAL');
-    if (event.payload?.reason === 'Execution owner is gone; no automatic retry or lease release.') add('OWNER_UNAVAILABLE');
+    if (event?.kind === 'observation.gap' && event.visibility === 'public') addGap(event.payload);
   }
-  if (snapshot?.tail) add('INCOMPLETE_JOURNAL');
+  if (snapshot?.tail) add(INCOMPLETE_JOURNAL);
   // Core projectResult stores an explicit answer and only stores truncated when
   // true. Absence means "not marked truncated" ONLY on this actual result.
   // A metadata-only record intentionally omits the reply, not evidence of an empty answer.
@@ -96,7 +91,7 @@ export function snapshotEvidence(snapshot) {
 
 export function summarizeEvidence(evidence, observedJob) {
   const reasons = [...evidence.reasons];
-  if (observedJob?.observationNote === 'Owner PID is gone; read-only observation did not reconcile the journal.') reasons.push({ code: 'OWNER_UNAVAILABLE' });
+  if (observedJob?.observationCode === OWNER_UNAVAILABLE) reasons.push({ code: OWNER_UNAVAILABLE });
   if (evidence.truncated) reasons.push({ code: 'SOURCE_TRUNCATED' });
   const sourceGap = observedJob?.observationGap === true || evidence.sourceGap || reasons.length > 0;
   return publicObservationDetails({ schemaVersion: 1, sourceGap, reasons, final: evidence.final,

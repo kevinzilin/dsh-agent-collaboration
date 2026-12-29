@@ -299,12 +299,12 @@ test('absent close, detached duplicates and retired preflight do not pin another
   assert.equal(x.launched(), 1);
 });
 
-test('failed detached read releases the guard and missing security metadata cannot impersonate a legacy record', async t => {
+test('failed detached read releases the guard and a whole-policy digest cannot replace security metadata', async t => {
   const x = await setup(t); await x.service.ensure(x.identity); await x.service.dispose();
   const { path, value } = await ledgerEntry(x);
   await writeFile(path, '{');
   await assert.rejects(x.create().ensure(x.identity), SyntaxError);
-  delete value.securityHash; delete value.providerRoutes;
+  delete value.securityHash; delete value.providerRoutes; value.policyHash = 'a'.repeat(64);
   await writeFile(path, JSON.stringify(value));
   await assert.rejects(x.create().close(x.identity), { code: 'DSH_ACP_POLICY_CHANGED' });
   assert.equal(x.launched(), 1);
@@ -333,7 +333,7 @@ test('unconfirmed process exit fences every owned native session against reclama
   for (const name of locks) assert.equal(JSON.parse(await readFile(join(directory, name), 'utf8')).fenced, true);
 });
 
-test('same revision cannot cross schemas in either direction, including old records and detached retirement', async t => {
+test('same revision cannot cross schemas in either direction, including detached retirement', async t => {
   for (const fromV1 of [true, false]) {
     const x = await setup(t);
     const v1 = { ...x.config, schemaVersion: 1, allowedWorkspaces: [x.cwd], launch: { env: { DSH_HOME: join(x.root, 'home'), DSH_AGENTS_HOME: join(x.root, 'agents') } } };
@@ -341,9 +341,7 @@ test('same revision cannot cross schemas in either direction, including old reco
     const original = fromV1 ? x.create(v1) : x.service;
     const wrong = fromV1 ? x.service : x.create(v1);
     const first = await original.ensure(x.identity); await original.dispose();
-    const { path, value } = await ledgerEntry(x);
-    delete value.securityHash; delete value.providerRoutes; value.policyHash = 'a'.repeat(64);
-    await writeFile(path, JSON.stringify(value));
+    const { value } = await ledgerEntry(x);
     const count = x.calls.length;
     for (const method of ['ensure', 'getConfig', 'configure', 'close', 'execute']) {
       const input = method === 'execute' ? { ...x.identity, backend: 'dsh', requestId: 'blocked', prompt: 'blocked' } : x.identity;
@@ -381,7 +379,7 @@ test('catalog additions, credential rotation and runtime diagnostics preserve id
     const path = join(x.root, `patch-${version}.json`);
     return { ...x.config,
       runtime: { mode: 'installed', expectedVersion: version, ...(routes.length ? { providerPatch: { path, sha256: version.repeat(64) } } : {}) },
-      launch: { ...x.config.launch, args: ['cli', '--profile', 'acp', ...(routes.length ? ['--patch', path] : []), '--patch', 'control'],
+      launch: { executable: process.execPath, entry: { cliPath: 'cli', profile: 'acp' }, overlay: 'control', providerPatch: routes.length ? path : undefined,
         runtimeVersion: version, versionNote: `diagnostic-${version}`, providerRouteHashes: routes,
         env: { SUB_API_KEY: `FAKE_SECRET_${version}`, APPDATA: `ambient-${version}` } },
     };
@@ -398,6 +396,10 @@ test('catalog additions, credential rotation and runtime diagnostics preserve id
   assert.equal(x.launched(), 3);
   const desktop = installed([a, b], '5');
   desktop.runtime.providerPatch = 'desktop';
+  for (const patch of [{ executable: 'other' }, { entry: { ...desktop.launch.entry, cliPath: 'other' } }, { overlay: 'other' }]) {
+    const service = x.create({ ...desktop, launch: { ...desktop.launch, ...patch } });
+    await assert.rejects(service.ensure(x.identity), { code: 'DSH_ACP_POLICY_CHANGED' });
+  }
   const changed = structuredClone(desktop);
   changed.launch.providerRouteHashes = [a, 'c'.repeat(64)];
   const before = await ledgerEntry(x);

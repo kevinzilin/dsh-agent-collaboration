@@ -110,8 +110,11 @@ async function checkObjects(root) {
   await walk(root, 0);
 }
 
-// Never let Git discover the source repository or load its config. Parse a
-// bounded config copy with includes disabled; import only these scalar options.
+// Reject execution and redirection settings. Ignore other preferences: only
+// the validated core scalars below ever reach the isolated repository.
+const unsafeConfig = key => /^(?:includeif|include|extensions|filter|submodule|protocol|uploadpack|pager|fsmonitor|hook|alternates)\./i.test(key) ||
+  /^core\.(?:worktree|hookspath|fsmonitor|sshcommand|gitproxy|pager|editor|askpass|attributesfile|excludesfile|alternaterefscommand|alternates)$/i.test(key) ||
+  /^(?:diff\.(?:.*\.)?(?:external|command|textconv)|interactive\.difffilter|merge\..*\.driver|remote\..*\.(?:uploadpack|receivepack|vcs|promisor)|sequence\.editor)$/i.test(key);
 async function settings(git, temp, run) {
   const copy = join(temp, 'source-config');
   await writeFile(copy, await read(join(git, 'config'), 128 * 1024));
@@ -124,7 +127,7 @@ async function settings(git, temp, run) {
       args.push('-c', `${key}=${value}`);
     } else if (key === 'core.repositoryformatversion') check(value === '0');
     else if (key === 'core.bare') check(value === 'false');
-    else check(/^(?:core\.logallrefupdates|user\.(?:email|name)|(?:branch|remote)\..+\.(?:url|fetch|remote|merge|pushurl|rebase))$/.test(key));
+    else check(!unsafeConfig(key));
   }
   return args;
 }
@@ -169,10 +172,9 @@ async function checkTracked(cwd, index) {
   }
 }
 
-async function inspectGit(cwd, operation, limit, temp) {
-  const git = join(cwd, '.git'), objects = join(git, 'objects');
-  await directory(git);
-  for (const file of ['commondir', 'config.worktree', 'shallow']) check(!await maybe(join(git, file)));
+async function inspectGit(cwd, operation, limit, temp, git, revision) {
+  const objects = join(git, 'objects');
+  for (const file of ['config.worktree', 'shallow']) check(!await maybe(join(git, file)));
   let exe;
   for (const path of executables) if ((await maybe(path))?.isFile()) { exe = path; break; }
   if (!exe) throw fail(unavailable);
@@ -192,8 +194,6 @@ async function inspectGit(cwd, operation, limit, temp) {
     return decode(stdout);
   };
   options.push(...await settings(git, temp, run));
-  const revision = await head(git);
-  if (operation === 'head') return { operation, ...revision };
   await checkObjects(objects);
   env.GIT_OBJECT_DIRECTORY = objects;
   if (revision.hash) await writeFile(join(isolated, 'HEAD'), revision.hash + '\n');
@@ -236,11 +236,16 @@ export async function inspectProject(input) {
     check(resolve(cwd) === cwd && !(win && cwd.startsWith('\\\\')));
     await directory(cwd);
     if (operation === 'list') return await list(cwd, path ?? '.', limit);
+    const git = join(cwd, '.git');
+    await directory(git);
+    check(!await maybe(join(git, 'commondir')));
+    const revision = await head(git);
+    if (operation === 'head') return { operation, ...revision };
     const base = await realpath(tmpdir());
     const rel = relative(cwd, base);
     check(isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep));
     const temp = await mkdtemp(join(base, 'project-inspect-'));
-    try { return await inspectGit(cwd, operation, limit, temp); }
+    try { return await inspectGit(cwd, operation, limit, temp, git, revision); }
     finally { await rm(temp, { recursive: true, force: true }); }
   } catch (e) {
     throw fail([denied, 'INVALID_INPUT'].includes(e?.code) ? e.code : unavailable);

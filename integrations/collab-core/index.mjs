@@ -5,8 +5,8 @@ import { realpath, stat } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { diagnose, diagnosticJob } from './diagnostic.mjs';
 import { createStore, fault, alive, terminal } from './store.mjs';
-import { projectEvent, projectResult, publicText, publicError, publicTurnModels, publicExecutionSelection, taskFailureCode, uncertainQueueCode, FIRST_TURN_CORRECTION_WARNING } from './projection.mjs';
-import { snapshotEvidence, summarizeEvidence, WINDOWS_GRANT_WARNING } from './observation-details.mjs';
+import { projectEvent, projectResult, publicText, publicError, publicTurnModels, publicExecutionSelection, taskFailureCode, uncertainQueueCode, DEFAULT_LIMITATIONS } from './projection.mjs';
+import { snapshotEvidence, summarizeEvidence, WINDOWS_GRANT_WARNING, EVENT_LIMIT, INCOMPLETE_JOURNAL, OWNER_UNAVAILABLE } from './observation-details.mjs';
 import { inMonitorProject, monitorPath, projectHintKey } from './monitor-project.mjs';
 import { dispatchReference, rememberDispatch } from './dispatch-project.mjs';
 
@@ -187,10 +187,10 @@ export function createCollaborationService({ root, execute, trustedContext = {},
     if (snapshot.tail || lost || localOrphan) {
       if (snapshot.tail) await store.repairTail(id, snapshot.validBytes);
       const job = { ...snapshot.job, state: !terminal(snapshot.job.state) || (snapshot.tail && snapshot.job.backend === 'dsh') ? 'unknown' : snapshot.job.state, version: snapshot.job.version + 1, updatedAt: now(), observationGap: true };
-      const reason = snapshot.tail ? 'Incomplete journal tail discarded; backend outcome cannot be inferred.'
-        : localOrphan ? 'Local terminal persistence could not be confirmed; no automatic retry or lease release.'
-        : 'Execution owner is gone; no automatic retry or lease release.';
-      const events = [event(job, snapshot.eventCount + 1, 'observation.gap', { reason })];
+      const gap = snapshot.tail ? { code: INCOMPLETE_JOURNAL, reason: 'Incomplete journal tail discarded; backend outcome cannot be inferred.' }
+        : localOrphan ? { reason: 'Local terminal persistence could not be confirmed; no automatic retry or lease release.' }
+        : { code: OWNER_UNAVAILABLE, reason: 'Execution owner is gone; no automatic retry or lease release.' };
+      const events = [event(job, snapshot.eventCount + 1, 'observation.gap', gap)];
       if (job.state === 'unknown') events.push(event(job, snapshot.eventCount + 2, 'job.state', { state: 'unknown' }));
       await store.append(id, { job, events });
       orphans.delete(id);
@@ -213,7 +213,8 @@ export function createCollaborationService({ root, execute, trustedContext = {},
     if (snapshot.job.metadataOnly && result) {
       result = { answer: '', limitations: [], ...(result.error ? { error: publicError({ code: result.error.code }) } : {}) };
     }
-    const notices = [...(result?.warnings ?? []), ...(result?.limitations ?? [])].filter(text => ![FIRST_TURN_CORRECTION_WARNING, WINDOWS_GRANT_WARNING, 'Trace not persisted for approve-all; a stored trace may belong to an earlier turn.', 'Tool activity is a schema-limited observation, not a complete audit or independent verification.', 'Public-text filtering is not comprehensive secret detection.'].includes(text));
+    const notices = [...(result?.gapWarnings ?? []), ...(result?.limitations ?? []).filter(text => !DEFAULT_LIMITATIONS.includes(text))];
+    if (result) delete result.gapWarnings;
     const job = { ...snapshot.job, state, version: snapshot.job.version + 1, updatedAt: now(), ...(result?.eventGap || notices.length || result?.truncated ? { observationGap: true } : {}) };
     const events = [event(job, snapshot.eventCount + 1, `job.${state}`, { state, version: job.version })];
     if (result?.eventGap) events.push(event(job, snapshot.eventCount + events.length + 1, 'observation.gap', result.eventGap));
@@ -284,7 +285,7 @@ export function createCollaborationService({ root, execute, trustedContext = {},
           let job;
           if (collectionLimited) {
             job = { ...snapshot.job, observationGap: true };
-            events.push(event(job, snapshot.eventCount + events.length + 1, 'observation.gap', { reason: 'Event limit reached; detailed events stopped. Final result remains separate.' }));
+            events.push(event(job, snapshot.eventCount + events.length + 1, 'observation.gap', { code: EVENT_LIMIT, reason: 'Event limit reached; detailed events stopped. Final result remains separate.' }));
           }
           if (events.length) await store.append(jobId, { ...(job ? { job } : {}), events });
         });
@@ -361,7 +362,7 @@ export function createCollaborationService({ root, execute, trustedContext = {},
       await mutate(jobId, async snapshot => {
         if (terminal(snapshot.job.state)) return;
         if (persistenceFailed) return transition(snapshot, 'unknown', { answer: '', limitations: ['Public event persistence failed; outcome requires reconciliation.'] });
-        const result = metadataOnly ? { answer: '', limitations: [] } : projectResult(output, snapshot.job.backend);
+        const result = metadataOnly ? { answer: '', limitations: [] } : projectResult(output, snapshot.job.backend, input.permissions);
         recordSelection(snapshot.job, output?.reportedSelection);
         // A queue disconnect may arrive as a thrown error, a direct result or
         // nested in a failure envelope. It outranks nominal success/cancellation.
@@ -558,6 +559,7 @@ export function createCollaborationReader({ root, canAccess = () => true, source
     if (snapshot.tail || dead) {
       job.observationGap = true;
       job.storedState = job.state;
+      job.observationCode = snapshot.tail ? INCOMPLETE_JOURNAL : OWNER_UNAVAILABLE;
       job.observationNote = snapshot.tail ? 'Incomplete journal tail; read-only observation did not repair it.' : 'Owner PID is gone; read-only observation did not reconcile the journal.';
       if (!terminal(job.state) || (snapshot.tail && job.backend === 'dsh')) job.state = 'unknown';
     }

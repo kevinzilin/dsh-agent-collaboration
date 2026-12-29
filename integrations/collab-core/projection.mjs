@@ -1,5 +1,5 @@
 import { redactText as publicText } from './stream-redaction.mjs';
-import { publicWorkspaceHealth } from './observation-details.mjs';
+import { publicWorkspaceHealth, WINDOWS_GRANT_WARNING } from './observation-details.mjs';
 import { turnCause, ERROR_CODES, TASK_FAILURE_CODES, CONFIGURATION_FAILURE_CODES, CONFIGURATION_CAUSE_CODES, CONFIGURATION_PHASES } from './error-codes.mjs';
 export { publicText, ERROR_CODES, CONFIGURATION_CAUSE_CODES, CONFIGURATION_PHASES };
 // Public projection is deny-by-default; it is not a general-purpose DLP system.
@@ -78,7 +78,8 @@ export function projectEvent(event) {
   return null;
 }
 export const FIRST_TURN_CORRECTION_WARNING='A new request initialized a different native thread after first-turn configuration failed. The rejected empty thread received no prompt.';
-export function projectResult(value, backend) {
+export const DEFAULT_LIMITATIONS = Object.freeze(['Tool activity is a schema-limited observation, not a complete audit or independent verification.', 'Public-text filtering is not comprehensive secret detection.']);
+export function projectResult(value, backend, permissions) {
   const workspaceHealth = publicWorkspaceHealth(value?.workspaceHealth ?? value?.error?.details?.workspaceHealth, backend);
   // A rejected preflight has no assistant output. Do not treat launcher prose
   // as a public answer or a delivery warning; keep actual structured gaps.
@@ -86,23 +87,25 @@ export function projectResult(value, backend) {
     value = { eventGap: value.eventGap };
   }
   const answer = publicText(value?.text ?? value?.answer);
-  const limitations = ['Tool activity is a schema-limited observation, not a complete audit or independent verification.', 'Public-text filtering is not comprehensive secret detection.'];
+  const limitations = [...DEFAULT_LIMITATIONS];
   const truncated = value?.truncated === true || (answer?.length ?? 0) > 16 * TEXT_LIMIT;
   if (truncated) limitations.push('Final answer was truncated at the producer or storage limit.');
   if (Array.isArray(value?.limitations)) limitations.push(...value.limitations.filter(v => typeof v === 'string').slice(0, 20).map(v => publicText(v).slice(0, 4000)));
   // Warnings are public adapter text; all arbitrary metadata, trace and errors are dropped.
   const warnings = Array.isArray(value?.warnings) ? value.warnings.filter(v => typeof v === 'string').slice(0, 20).map(v => publicText(v).slice(0, 4000)) : [];
-  if(value?.initializationReason==='explicit-first-turn-correction')warnings.push(FIRST_TURN_CORRECTION_WARNING);
-  // Producer-owned successful results may carry bounded public warnings. Error
-  // paths are projected without their raw warning fields before reaching here,
-  // so persistence failures cannot leak filesystem messages or private paths.
-  for (const key of ['traceWarning', 'eventWarning']) if (typeof value?.[key] === 'string') warnings.push(publicText(value[key]).slice(0, 4000));
+  const gapWarnings = warnings.filter(text => text !== WINDOWS_GRANT_WARNING);
+  if (value?.initializationReason === 'explicit-first-turn-correction') warnings.push(FIRST_TURN_CORRECTION_WARNING);
+  for (const key of ['traceWarning', 'eventWarning']) if (typeof value?.[key] === 'string') {
+    const text = publicText(value[key]).slice(0, 4000);
+    warnings.push(text);
+    if (key !== 'traceWarning' || permissions !== 'approve-all') gapWarnings.push(text);
+  }
   const gap = value?.eventGap?.deliveryUncertain === true ? {
     code: ['SINK_TIMEOUT', 'SINK_ERROR', 'SINK_OVERFLOW', 'EVENT_SINK_TIMEOUT', 'EVENT_SINK_FAILED', 'EVENT_SINK_OVERFLOW', 'EVENT_SINK_DRAIN_LIMIT'].includes(value.eventGap.code) ? value.eventGap.code : 'EVENT_DELIVERY_GAP',
     droppedEvents: Number.isSafeInteger(value.eventGap.droppedEvents) && value.eventGap.droppedEvents >= 0 ? value.eventGap.droppedEvents : null,
     deliveryUncertain: true,
   } : undefined;
-  return { answer: answer?.slice(0, 16 * TEXT_LIMIT) ?? '', limitations, ...(workspaceHealth && { workspaceHealth }), ...(truncated ? { truncated: true } : {}), ...(warnings.length ? { warnings } : {}), ...(gap ? { eventGap: gap } : {}) };
+  return { answer: answer?.slice(0, 16 * TEXT_LIMIT) ?? '', limitations, ...(workspaceHealth && { workspaceHealth }), ...(truncated ? { truncated: true } : {}), ...(warnings.length ? { warnings, gapWarnings } : {}), ...(gap ? { eventGap: gap } : {}) };
 }
 // acpx normalizes queue failures to RUNTIME. Only the structured detail
 // distinguishes an ambiguous submission from a definite rejection.

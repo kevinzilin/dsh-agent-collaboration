@@ -3,6 +3,9 @@ import { createStreamRedactor, redactText } from '../collab-core/stream-redactio
 import { WINDOWS_GRANT_WARNING } from '../collab-core/observation-details.mjs';
 import { privateOrigin } from '../acpx/public-update.mjs';
 const ANSWER_LIMIT = 4 * 1024 * 1024;
+const WINDOWS_SHELL = { title: 'pwsh', kind: 'other' };
+const GRANT_DENIED = 'Error: sandbox-local: windows-acl workspace grant failed: Win32Error: SetNamedSecurityInfoW failed (Win32 5): grantWrite(';
+const NOT_LAUNCHED = '). The command did not run;';
 const textEvent = text => ({ type: 'text_delta', stream: 'output', tag: 'agent_message_chunk', text });
 // Filter before both standalone projection and the unbounded answer check.
 const isText = update => update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' &&
@@ -18,22 +21,25 @@ export function projectUpdate(update, hiddenTools = new Set()) {
   if (hiddenTools.has(update.toolCallId)) return null;
   return { type: update.sessionUpdate, toolCallId: update.toolCallId, ...(statuses.has(update.status) ? { status: update.status } : {}), ...(kinds.has(update.kind) ? { kind: update.kind } : {}) };
 }
-// Match only DSH's own failed pwsh result for the bound workspace, never
-// assistant prose, shell output from a successful tool, or a different tool.
-function deniedBeforeLaunch(update, cwd) {
+function deniedBeforeLaunch(event, update, commands, cwd) {
+  if (event?.type === 'tool_call') {
+    if (update.title === WINDOWS_SHELL.title && event.kind === WINDOWS_SHELL.kind && event.status === 'in_progress' && commands.size < 1024) commands.add(event.toolCallId);
+    else commands.delete(event.toolCallId);
+    return false;
+  }
+  if (event?.type !== 'tool_call_update' || !['failed', 'completed', 'cancelled'].includes(event.status)) return false;
+  if (!commands.delete(event.toolCallId) || event.status !== 'failed') return false;
   if (typeof cwd !== 'string' || !/^[A-Za-z]:\\/.test(cwd) || !Array.isArray(update.content) || update.content.length !== 1) return false;
   const entry = update.content[0], block = entry?.content;
   if (entry?.type !== 'content' || block?.type !== 'text' || typeof block.text !== 'string') return false;
-  const prefix = `Error: sandbox-local: windows-acl workspace grant failed: Win32Error: SetNamedSecurityInfoW failed (Win32 5): grantWrite(${cwd}). The command did not run;`;
+  const prefix = GRANT_DENIED + cwd + NOT_LAUNCHED;
   return block.text.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase();
 }
 
 export function createPublicCollector(onEvent, cwd) {
-  const hiddenTools = new Set(), toolEvents = [], redactor = createStreamRedactor();
-  const commands = new Set();
-  let launchDenied = false;
+  const hiddenTools = new Set(), commands = new Set(), toolEvents = [], redactor = createStreamRedactor();
   let text = '', truncated = false, tail = Promise.resolve(), gap = false, count = 0, closed = false;
-  let answered = false, toolFailed = false, permissionFailure;
+  let answered = false, toolFailed = false, launchDenied = false, permissionFailure;
   // The saved answer is independent of the event budget and sink failures.
   // After the first overflow retain a continuous prefix, never a later suffix.
   function append(delta) {
@@ -73,12 +79,7 @@ export function createPublicCollector(onEvent, cwd) {
         append(redactor.push(raw.content.text));
       } else {
         const event = projectUpdate(raw, hiddenTools);
-        if (event?.type === 'tool_call') {
-          if (raw.title === 'pwsh' && raw.kind === 'other' && raw.status === 'in_progress' && commands.size < 1024) commands.add(event.toolCallId);
-          else commands.delete(event.toolCallId);
-        } else if (event?.type === 'tool_call_update' && ['failed','completed','cancelled'].includes(event.status)) {
-          if (commands.delete(event.toolCallId) && event.status === 'failed' && deniedBeforeLaunch(raw, cwd)) launchDenied = true;
-        }
+        if (deniedBeforeLaunch(event, raw, commands, cwd)) launchDenied = true;
         toolFailed ||= event?.status === 'failed';
         emit(event);
       }

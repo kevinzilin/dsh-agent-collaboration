@@ -3,8 +3,34 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
+import { once } from 'node:events';
 import { createCollaborationService } from '../collab-core/index.mjs';
-import { inspect } from './server.mjs';
+import { inspect, startMcpServer } from './server.mjs';
+
+test('stdio EOF and explicit close drain the service and a pending native factory exactly once', async () => {
+  const input = new PassThrough(), output = new PassThrough(), calls = [];
+  const started = Promise.withResolvers(), adapter = Promise.withResolvers();
+  const server = startMcpServer({ input, output,
+    serviceFactory: () => ({ status: jobId => ({ jobId }), close: () => calls.push('close') }),
+    nativeServiceFactory: () => { started.resolve(); return adapter.promise; },
+  });
+  const call = (id, name, args) => input.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+  const reply = once(output, 'data');
+  call(1, 'collab_status', { jobId: 'job' });
+  assert.equal(JSON.parse((await reply)[0]).result.structuredContent.jobId, 'job');
+  call(2, 'dsh_session', { action: 'status', cwd: process.cwd() });
+  await started.promise;
+  const ended = once(input, 'end');
+  input.end();
+  await ended;
+  const closing = server.close();
+  assert.equal(server.close(), closing);
+  adapter.resolve({ status: () => calls.push('late status'), dispose: () => calls.push('dispose') });
+  await closing;
+  assert.equal(server.close(), closing);
+  assert.deepEqual(calls, ['close', 'dispose']);
+});
 
 test('codex_close shares the exact dispatch channel and leaves the MCP service open', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agy-close-'));

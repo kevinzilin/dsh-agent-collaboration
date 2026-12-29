@@ -96,7 +96,7 @@ export async function loadNativeDshService({ configPath = process.env.DSH_ACP_CO
     const current = await readPolicy({ revalidate: true });
     if (current.hash !== initial.hash) throw policyChanged();
     if (snapshot) {
-      const next = await desktopProviders(launch.env.DSH_HOME, { executable: launch.executable, cliPath: launch.args[0] }, snapshot);
+      const next = await desktopProviders(launch.env.DSH_HOME, { executable: launch.executable, cliPath: launch.entry.cliPath }, snapshot);
       if (next.providers !== snapshot.providers) throw policyChanged();
       snapshot = next;
     } else if (current.config.runtime?.providerPatch) {

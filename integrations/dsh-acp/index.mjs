@@ -64,14 +64,10 @@ function validatePolicy(value) {
   return c;
 }
 
-// Do not bind the whole resolved config: it contains ambient paths, version
-// diagnostics and provider credentials. Only the installed loader's verified
-// provider patch is replaceable; other argv (including control patches) are not.
+// Installed provider routes are pinned separately from credentials and patch paths.
 function securityHash(config) {
   const { launch, runtime } = config;
-  const args = [...(launch.args ?? [])];
-  if (runtime?.mode === 'installed' && runtime.providerPatch && args[3] === '--patch' &&
-      (runtime.providerPatch === 'desktop' || args[4] === runtime.providerPatch.path)) args.splice(3, 2);
+  const installed = config.schemaVersion === 2 && runtime?.mode === 'installed';
   const workspace = config.workspacePolicy ?? { mode: 'exact', paths: config.allowedWorkspaces };
   const env = launch.env ?? {};
   return digest({
@@ -79,9 +75,10 @@ function securityHash(config) {
     workspace: { mode: workspace.mode, paths: workspace.paths?.toSorted() },
     permissionPolicy: config.permissionPolicy, permissionModes: config.permissionModes?.toSorted(),
     defaultPermissionMode: config.defaultPermissionMode, mcpServers: config.mcpServers, promptTimeoutMs: config.promptTimeoutMs ?? 0,
-    runtime: runtime?.mode, executable: launch.executable, args, cwd: launch.cwd,
-    controlModes: launch.control?.permissionModes?.toSorted(),
-    toolGuard: launch.control?.toolGuard,
+    runtime: runtime?.mode, executable: launch.executable, cwd: launch.cwd,
+    ...(installed ? { entry: launch.entry, overlay: launch.overlay } : { args: launch.args }),
+    control: launch.control && { ...launch.control, permissionModes: launch.control.permissionModes?.toSorted() },
+    electronRunAsNode: env.ELECTRON_RUN_AS_NODE, telemetryDisabled: env.DSH_TELEMETRY_DISABLED,
     home: env.DSH_HOME, agentsHome: env.DSH_AGENTS_HOME, permissionMode: env.DSH_PERMISSION_MODE,
   });
 }
@@ -128,15 +125,11 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
   }
   function checkPolicy(id, record) {
     if (!record) return;
-    // Legacy records have only a whole-config policyHash, which cannot prove
-    // anything about individual fields after a credential or catalog change.
-    // Require the same schema, identity and revision; pin on the next write.
-    const legacy = !config.launch.control?.toolGuard && isDigest(record.policyHash) && !Object.hasOwn(record, 'securityHash') && !Object.hasOwn(record, 'providerRoutes');
     if (record.schemaVersion !== config.schemaVersion || record.policyRevision !== config.policyRevision ||
         !record.identity || digest(record.identity) !== digest(id) ||
         (config.runtime?.providerPatch === 'desktop' && !record.providerRoutes?.length) ||
-        (!legacy && (record.securityHash !== contractHash || !Array.isArray(record.providerRoutes) ||
-          record.providerRoutes.some(hash => !providerRoutes.includes(hash))))) {
+        record.securityHash !== contractHash || !Array.isArray(record.providerRoutes) ||
+        record.providerRoutes.some(hash => !providerRoutes.includes(hash))) {
       throw fault('DSH_ACP_POLICY_CHANGED', 'Original identity or security policy differs; explicit reconciliation required.');
     }
   }
@@ -173,7 +166,6 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
     if (unsaved.has(key)) throw fault('DSH_ACP_CONTROL_UNKNOWN', 'Session state requires reconciliation.');
     record.securityHash = contractHash;
     record.providerRoutes = providerRoutes;
-    delete record.policyHash;
     try { await store.save(key, record); }
     catch {
       unsaved.add(key); record.state = 'unknown';
@@ -647,13 +639,13 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
           }
           const rejectedBeforeSubmit = !submitted && record.state === 'configuration_failed' && !uncertain(error);
           if (!rejectedBeforeSubmit) record.state = 'unknown';
-          const { warnings } = await collector.result({ complete: false });
+          const { warnings, eventGap } = await collector.result({ complete: false });
           const evidence = await resultHealth(id, record, warnings, submitted);
           await persist(id.key, record);
           // A confirmed pre-dispatch mismatch must not poison the collaboration
           // channel with an unknown result: allow explicit same-ID correction.
           if (rejectedBeforeSubmit) throw error;
-          return { status: 'unknown', error: safeFailure(error, 'DSH_ACP_OUTCOME_UNKNOWN'), text: '', answer: '', toolEvents: [], ...evidence, ...(reportedSelection && { reportedSelection }), ...(warnings && { warnings }), limitations: ['Native prompt outcome is unconfirmed. Session is blocked; no retry, fallback or replacement was attempted.'] };
+          return { status: 'unknown', error: safeFailure(error, 'DSH_ACP_OUTCOME_UNKNOWN'), text: '', answer: '', toolEvents: [], ...evidence, ...(reportedSelection && { reportedSelection }), ...(warnings && { warnings }), ...(eventGap && { eventGap }), limitations: ['Native prompt outcome is unconfirmed. Session is blocked; no retry, fallback or replacement was attempted.'] };
         } finally { active.delete(id.key); unsubscribe(); signal?.removeEventListener('abort', cancel); }
       });
     },
