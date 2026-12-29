@@ -3,6 +3,7 @@ import { launchDsh } from './launcher.mjs';
 import { createControlClient } from './control-client.mjs';
 import { isPrivateUpdate } from '../acpx/public-update.mjs';
 
+const frameLimit = 2 * 1024 * 1024;
 const permissionKinds = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always']);
 function validPermissionOptions(options) {
   if (!Array.isArray(options)) return false;
@@ -29,7 +30,7 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
     const listener = listeners.get(sessionId);
     if (listener && pending.has(listener.promptId)) return listener;
   }
-  let sequence = 0, buffer = '', dead = false;
+  let sequence = 0, buffer = '', dead = false, canList = false;
   function fail(code) {
     if (dead) return;
     dead = true;
@@ -46,9 +47,10 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
   child.stdout.on('data', chunk => {
     if (dead) return;
     buffer += chunk;
-    if (Buffer.byteLength(buffer) > 2 * 1024 * 1024) return fail('DSH_ACP_FRAME_LIMIT');
-    while (buffer.includes('\n')) {
-      const end = buffer.indexOf('\n'), line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+    let end;
+    while ((end = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+      if (Buffer.byteLength(line) > frameLimit) return fail('DSH_ACP_FRAME_LIMIT');
       let frame;
       try { frame = JSON.parse(line); } catch { return fail('DSH_ACP_PROTOCOL_ERROR'); }
       if (frame?.jsonrpc !== '2.0') return fail('DSH_ACP_PROTOCOL_ERROR');
@@ -84,10 +86,12 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
         else entry.reject(fault('DSH_ACP_PROTOCOL_ERROR', 'Invalid ACP response.'));
       } else if (frame.method !== '$/progress') return fail('DSH_ACP_PROTOCOL_ERROR');
     }
+    if (Buffer.byteLength(buffer) > frameLimit) fail('DSH_ACP_FRAME_LIMIT');
   });
   function request(method, params = {}, { deadlineMs = timeoutMs } = {}) {
     if (method === 'session/load') throw fault('DSH_ACP_UNSUPPORTED', 'DSH supports session/resume, not session/load.');
     if (dead) return Promise.reject(fault('DSH_ACP_DISCONNECTED', 'ACP connection is closed.'));
+    if (method === 'session/list' && !canList) return Promise.reject(fault('DSH_ACP_CAPABILITY_MISSING', 'ACP session/list capability is required.'));
     return new Promise((resolve, reject) => {
       const id = ++sequence;
       const timer = deadlineMs === 0 ? undefined : setTimeout(() => { pending.delete(id); reject(fault('TIMEOUT', 'ACP request timed out; outcome is unconfirmed.')); fail('DSH_ACP_DISCONNECTED'); }, deadlineMs);
@@ -103,7 +107,8 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
     async initialize() {
       const response = await request('initialize', { protocolVersion: 1, clientInfo: { name: 'dsh-collaboration-adapter', version: '1.0.0' }, clientCapabilities: {} });
       const caps = response?.agentCapabilities?.sessionCapabilities;
-      if (response?.protocolVersion !== 1 || !caps || !Object.hasOwn(caps, 'resume') || !Object.hasOwn(caps, 'close') || !Object.hasOwn(caps, 'list')) throw fault('DSH_ACP_CAPABILITY_MISSING', 'ACP v1 resume/list/close capability is required.');
+      if (response?.protocolVersion !== 1 || !caps || !Object.hasOwn(caps, 'resume') || !Object.hasOwn(caps, 'close')) throw fault('DSH_ACP_CAPABILITY_MISSING', 'ACP v1 resume/close capabilities are required.');
+      canList = Object.hasOwn(caps, 'list');
       return { protocolVersion: 1 };
     },
     subscribe(sessionId, update, permission) { listeners.set(sessionId, { update, permission }); return () => listeners.delete(sessionId); },

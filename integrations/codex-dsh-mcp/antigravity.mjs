@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 import { senderFields, senderInstructions, senderObservation } from '../collaboration-mcp-core/sender.mjs';
 import { isAbsolute, resolve } from 'node:path';
 import { stat } from 'node:fs/promises';
-import { ERROR_CODES } from '../collab-core/projection.mjs';
+import { operationCode } from '../collab-core/projection.mjs';
 import { accessField, authorizeExternalAccess, readOnlyInstructions } from '../collaboration-mcp-core/access.mjs';
 
 const identity = {
@@ -68,7 +68,7 @@ export function runAntigravity(input, { signal, onEvents, onSelection, standalon
       if (failure) return reject(failure);
       if (code !== 0 || !response) return reject(fail('SESSION_OUTCOME_UNKNOWN'));
       if (response.error) {
-        const code = ERROR_CODES.has(response.error) || ['INVALID_INPUT','SESSION_NOT_FOUND','SESSION_RETIRED'].includes(response.error) ? response.error : 'SESSION_OUTCOME_UNKNOWN';
+        const code = operationCode({ code: response.error }, 'SESSION_OUTCOME_UNKNOWN');
         return reject(Object.assign(fail(code), { details: response.details, ...(response.beforeLaunch===true && {beforeLaunch:true}) }));
       }
       accept(response.result);
@@ -77,11 +77,11 @@ export function runAntigravity(input, { signal, onEvents, onSelection, standalon
 }
 
 export async function dispatchAntigravity(name, args, { jobs, history, run, signal, projectAccess, sender, hostSessionId }) {
-  if (name === 'delegate_to_antigravity' && args && typeof args === 'object' && !Array.isArray(args)) args = await authorizeExternalAccess('codex', 'antigravity', args, projectAccess);
   const tool = antigravityTools.find(t => t.name === name);
+  if (!tool || !args || typeof args !== 'object' || Array.isArray(args)) throw fail('INVALID_INPUT');
+  if (name === 'delegate_to_antigravity') args = await authorizeExternalAccess('codex', 'antigravity', args, projectAccess);
   const has = k => Object.hasOwn(args, k);
-  if (!tool || !args || typeof args !== 'object' || Array.isArray(args) ||
-      tool.inputSchema.required.some(k => !has(k)) || Object.entries(args).some(([k,v]) =>
+  if (tool.inputSchema.required.some(k => !has(k)) || Object.entries(args).some(([k,v]) =>
         !Object.hasOwn(tool.inputSchema.properties, k) || typeof v !== 'string' || !v.trim() || v.includes('\0'))) throw fail('INVALID_INPUT');
   const action = name === 'delegate_to_antigravity' ? 'send' : args.action;
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/.test(args.session ?? 'default') ||

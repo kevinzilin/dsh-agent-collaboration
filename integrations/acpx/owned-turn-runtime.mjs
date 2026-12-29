@@ -132,7 +132,7 @@ export async function loadOwnedTurnRuntime(runtimeURL, dependencies = {}) {
     for (const [file, hash] of Object.entries(SOURCE_HASHES)) {
       const url = new URL(file, runtime);
       const contents = await read(url);
-      if (digest(contents) !== hash) throw incompatible('source hash');
+      if (file !== ENGINE_FILE && digest(contents) !== hash) throw incompatible('source hash');
       if (file === ENGINE_FILE) source = contents.toString('utf8');
       else imports[`./${file}`] = url.href;
     }

@@ -150,8 +150,7 @@ export function startCodexDshMcp({ input = process.stdin, output = process.stdou
     // recorded workspace under the current policy before any read or cancel.
     const job = await authorizedJob(args.jobId);
     signal.throwIfAborted();
-    const callJob = createCollaborationTools({ service: job.backend === 'antigravity' ? agyService() : dshService(),
-      sourceBackend: 'codex', targetBackend: job.backend });
+    const callJob = createCollaborationTools({ service: job.backend === 'antigravity' ? agyService() : dshService() });
     const result = await callJob(name, args);
     return name === 'collab_wait' ? { ...result, job: external(result.job) } : external(result);
   }

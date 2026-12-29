@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createNativeDshTools, loadNativeDshService, nativeDshTools } from './native-dsh.mjs';
+import { createNativeDshTools, loadNativeDshService, nativeDshTools } from '../collaboration-mcp-core/native-dsh.mjs';
 const cwd = process.cwd();
 test('native DSH entry admits persistent job without desktop or model settings in prompt input', async () => {
   const calls = [];

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readFile, realpath, unlink, writeFile, rename } from 'node:fs/promises';
-import { normalizeConfigurationFailure } from './configuration-error.mjs';
+import { classifyExternalError, normalizeConfigurationFailure } from './configuration-error.mjs';
 import { acpxApprovals, validateApprovalMode } from './approval-mode.mjs';
 import { projectEvent, publicSelection } from '../../integrations/collab-core/projection.mjs';
 import { turnCause } from '../../integrations/collab-core/error-codes.mjs';
@@ -23,19 +23,10 @@ const TRACE_MAX_EVENTS = 256;
 const TRACE_MAX_BYTES = 64 * 1024;
 const TRACE_TEXT_LIMIT = 1024;
 
-export function classifyExternalError(value) {
-  const text = typeof value === 'string' ? value : value?.message ?? value?.error?.message ?? value?.data?.details ?? String(value ?? '');
-  if (/selected model is at capacity|model is at capacity/i.test(text)) return { code: 'MODEL_AT_CAPACITY', message: text };
-  if (/401\s+unauthorized|missing bearer|authentication required|not authenticated/i.test(text)) return { code: 'AUTHENTICATION_FAILED', message: text };
-  if (/no rollout found for thread id|no archived rollout found for thread id/i.test(text)) return { code: 'SESSION_ROLLOUT_MISSING', message: text };
-  return null;
-}
+export { classifyExternalError };
 function failure(code, message, details) {
   const classified = classifyExternalError(message);
-  const error = new Error(classified?.message ?? message);
-  error.code = classified?.code ?? code;
-  if (details !== undefined) error.details = details;
-  return error;
+  return Object.assign(new Error(classified?.message ?? message), { code: classified?.code ?? code, ...(details !== undefined && { details }) });
 }
 function nonempty(value) { return typeof value === 'string' && value.trim().length > 0; }
 function sameCwd(left, right) {
@@ -187,8 +178,8 @@ export async function connectBoundSession({api,client,record,expected,authority,
 export async function settleClient({runtime,client,controls,api,record,expected,task}) {
   let stage='close';
   try {
-    await runtime?.settled();
-    if(client)await client.close();
+    if(runtime)await runtime.shutdown();
+    else await client?.close();
     await Promise.allSettled([...controls]);
     if(!client)return;
     const snapshot=client.getAgentLifecycleSnapshot();
@@ -204,11 +195,12 @@ export async function settleClient({runtime,client,controls,api,record,expected,
     stage='checkpoint.write';
     await api.writeRecord(current);
     stage='checkpoint.verify';
-    const saved=runtime?.terminal
-      ? (await readSettledSession(api,current,runtime.terminal)).record
+    const settled = runtime?.terminal;
+    const saved=settled
+      ? (await readSettledSession(api,current,settled)).record
       : await api.readRecord(current.acpxRecordId);
-    assertConfigIdentity(saved,current);
-    if(saved.pid!=null || (runtime?.terminal && saved.lastRequestId!==runtime.terminal.requestId) ||
+    if(!settled)assertConfigIdentity(saved,current);
+    if(saved.pid!=null || (settled && saved.lastRequestId!==settled.requestId) ||
         ['lastAgentExitCode','lastAgentExitSignal','lastAgentExitAt','lastAgentDisconnectReason',
         'lastRequestId','lastSeq','lastPromptAt'].some(key=>(saved[key]??null)!==(current[key]??null)))
       throw failure('CLEANUP_FAILED','Native retirement checkpoint was not persisted');
@@ -470,9 +462,9 @@ export async function strictConfigure(a, dependencies={}) {
 }
 export async function assertConfigurationReady(record, api) {
   const state=await api.readConfigState(record);
-  if(state?.state==='failed' && state.recordId===record.acpxRecordId && state.nativeSessionId===record.acpSessionId)
+  if(state?.state==='failed')
     throw failure('CONFIGURATION_FAILED','Configuration was rejected; explicitly correct it before sending');
-  if(state && (state.state!=='confirmed' || state.recordId!==record.acpxRecordId || state.nativeSessionId!==record.acpSessionId))
+  if(state && state.state!=='confirmed')
     throw failure('CONFIGURATION_OUTCOME_UNKNOWN','Previous configuration is incomplete or unknown; inspect before sending');
   return state;
 }
@@ -486,43 +478,31 @@ function assertIdentity(value, record, cwd) {
 }
 // A public projection, not a raw transport dump. Tool text is intentionally NOT
 // copied: ACPX derives it from rawInput/rawOutput. Unknown event types fail closed.
+const isTool = event => event.type === 'tool_call' || event.type === 'tool_call_update';
 export function sanitizeEvent(event) {
   if (!event || typeof event !== 'object' || privateOrigin(event)) return null;
   if (event.type === 'text_delta') {
     if (event.stream !== 'output' || event.tag !== 'agent_message_chunk' || typeof event.text !== 'string') return null;
-    return { type: 'text_delta', stream: 'output', tag: 'agent_message_chunk', text: redactPublicText(event.text) };
+    return { type: 'text_delta', stream: 'output', tag: 'agent_message_chunk', text: redactText(event.text) };
   }
-  const allowedFields = {
-    tool_call: ['tag', 'status', 'toolCallId', 'kind'],
-    tool_call_update: ['tag', 'status', 'toolCallId', 'kind'],
-    status: ['tag', 'status'],
-    turn_result: ['status', 'stopReason'],
-  };
-  if (!Object.hasOwn(allowedFields, event.type)) return null;
-  const fields = allowedFields[event.type];
+  const fields = isTool(event) ? ['tag', 'status', 'toolCallId', 'kind']
+    : event.type === 'status' ? ['tag', 'status'] : event.type === 'turn_result' ? ['status', 'stopReason'] : null;
+  if (!fields) return null;
   const out = { type: event.type };
   for (const key of fields) if (typeof event[key] === 'string') {
-    const value = redactPublicText(event[key]);
+    const value = redactText(event[key]);
     out[key] = value.slice(0, 160);
     if (value.length > 160) out.truncated = true;
   }
   if (event.type === 'turn_result' && event.backendReported === true) out.backendReported = true;
   return out;
 }
-const redactPublicText = redactText;
-function createTrace() {
-  // Includes array delimiters; each additional entry also needs a comma.
-  return { events: [], bytes: 2, truncated: false };
-}
-function addTrace(trace, event) {
-  const item = sanitizeEvent(event);
-  if (!item) return;
-  if (item.truncated) trace.truncated = true;
-  if (typeof item.text === 'string' && item.text.length > TRACE_TEXT_LIMIT) {
+function addTrace(trace, item) {
+  if (item.text?.length > TRACE_TEXT_LIMIT) {
     item.text = item.text.slice(0, TRACE_TEXT_LIMIT);
     item.truncated = true;
-    trace.truncated = true;
   }
+  if (item.truncated) trace.truncated = true;
   const size = Buffer.byteLength(JSON.stringify(item));
   const important = item.type === 'turn_result' || item.tag === 'agent_message_chunk';
   while (trace.events.length >= TRACE_MAX_EVENTS || trace.bytes + size + (trace.events.length ? 1 : 0) > TRACE_MAX_BYTES) {
@@ -599,10 +579,8 @@ function createEventSink(onEvent, onEvents, timeoutMs = 7500, finishMs = 30000) 
     worker = drain().catch(() => { uncertain = true; disable('EVENT_SINK_FAILED'); }).finally(() => { worker = null; startDrain(); });
   }
   return {
-    push(source) {
+    push(event) {
       if ((!onEvent && !onEvents) || closed) return;
-      const event = sanitizeEvent(source);
-      if (!event) return;
       if (disabled) { markGap(reason); return; }
       const size = Buffer.byteLength(JSON.stringify(event));
       if (admitted >= maxCount || queuedBytes + size > maxBytes) {
@@ -640,15 +618,7 @@ function createEventSink(onEvent, onEvents, timeoutMs = 7500, finishMs = 30000) 
 function finishTrace(trace) {
   const counts = {};
   for (const event of trace.events) counts[event.type] = (counts[event.type] ?? 0) + 1;
-  return {
-    traceAvailable: true,
-    trace: trace.events,
-    summary: {
-      eventCount: trace.events.length,
-      counts,
-      truncated: trace.truncated,
-    },
-  };
+  return { traceAvailable: true, trace: trace.events, summary: { eventCount: trace.events.length, counts, truncated: trace.truncated } };
 }
 // The second sessions/show is an observation, not authority to change the
 // caller's requested selection or the IDs confirmed by configure.
@@ -705,29 +675,8 @@ async function bounded(task, ms, label) {
   } finally { clearTimeout(timer); }
 }
 
-/**
- * Send exactly one turn to an EXISTING CLI-owned record. No helper ensure/new/retry.
- * The scope owner handles proven-empty first-turn corrections before dispatch.
- * A native ID change during a turn is never a successful continuation.
- * Required: backend, absolute cwd, session name, prompt, record (full `sessions show`
- * object), argv (CLI-resolved launch argv including argv[0]). timeout is a legacy
- * caller observation hint; it never cancels execution. executionTimeout optionally
- * sets a distinct execution budget in seconds (no default). signal is explicit
- * cancellation only; permissions defaults to approve-reads.
- * onEvents(publicEvents) is preferred; otherwise onEvent(publicEvent) remains
- * serial. A callback Promise must acknowledge durable delivery, not enqueue.
- * Both receive complete public assistant deltas, sanitized tool/status metadata,
- * and a backendReported notification, NEVER overall job success. Limits include
- * in-flight data: 16384 events/8 MiB burst budget, batches of 256/256 KiB (one
- * larger bounded event allowed). A callback over 1s is slow, not lost; hard
- * stall=7.5s (includes the 5s store lock window). Final drain=30s, shortened to
- * 2s on cancellation. eventWarning/eventGap explicitly mark incomplete delivery;
- * null droppedEvents means in-flight delivery is uncertain, not a known loss.
- * A timed-out callback cannot be stopped and may finish later. This is NOT ACP
- * transport backpressure: ACPX's synchronous producer queue has no bounded API.
- * The lifecycle supplies the already loaded and verified connection, with
- * ownership of both native guards. This helper cannot connect or start a queue.
- */
+// One turn on a verified connection. The lifecycle owns both guards through
+// actual settlement. See collab-core/API.md for sink budgets and gap semantics.
 export async function sharedSend(a, dependencies = {}) {
   validate(a);
   const record = structuredClone(a.record);
@@ -741,8 +690,13 @@ export async function sharedSend(a, dependencies = {}) {
   const timeoutMs = a.executionTimeout === undefined ? undefined : a.executionTimeout * 1000;
   let turn, timer, abortHandler, interrupted, primaryError, result, text = '', bytes = 0, finished = false, confirmedRefusal;
   let selectionRead, liveSelection, finalSelection;
-  const trace = createTrace();
+  const trace = { events: [], bytes: 2, truncated: false }; // Array delimiters.
   const sink = createEventSink(a.onEvent, a.onEvents, dependencies.sinkTimeoutMs, dependencies.sinkFinishMs);
+  function publish(event) {
+    if (!event) return;
+    addTrace(trace, { ...event }); // Trace truncation and callback mutation stay isolated.
+    sink.push(event);
+  }
   let eventDelivery = {};
   const cleanupErrors = [];
   const deadline = new Promise((_, reject) => {
@@ -774,24 +728,21 @@ export async function sharedSend(a, dependencies = {}) {
     let toolFailed = false;
     turn = runtime.startTurn({ text: a.backend==='codex' ? codexTaskText(a.prompt) : a.prompt,
       requestId, timeoutMs, signal: a.signal });
-    const observeSelection = async () => {
-      liveSelection = before;
-      if (liveSelection?.reportedSelection) await a.onSelection({ ...liveSelection.reportedSelection });
-    };
     turn.promptStarted.then(() => {
-      if (a.onSelection && !finished) selectionRead = observeSelection().catch(() => {});
+      if (!a.onSelection || finished) return;
+      liveSelection = before;
+      if (before.reportedSelection) selectionRead = Promise.resolve().then(() => a.onSelection({ ...before.reportedSelection })).catch(() => {});
     }, () => {}); // An unwritten prompt has no selection to observe.
     const collect = async () => {
       const stream = createStreamRedactor();
       const hiddenTools = new Set();
       let collected = 0, rawBytes = 0;
-      const publish = part => {
+      const publishText = part => {
         if (!part) return;
         bytes += Buffer.byteLength(part);
         if (bytes > OUTPUT_LIMIT) throw failure('OUTPUT_LIMIT', 'Assistant output exceeded 16 MiB');
-        const event={type:'text_delta',stream:'output',tag:'agent_message_chunk',text:part};
         text += part;
-        addTrace(trace,event);sink.push(event);
+        publish({type:'text_delta',stream:'output',tag:'agent_message_chunk',text:part});
       };
       for await (const event of turn.events) {
         // Let disk callbacks/cancellation run during an already-buffered ACP burst;
@@ -799,35 +750,33 @@ export async function sharedSend(a, dependencies = {}) {
         if (++collected % 64 === 0) await new Promise(resolve => setImmediate(resolve));
         checkActive();
         if (event.type === 'error') throw failure(event.code ?? 'TURN_FAILED', event.message);
-        if (event.type === 'tool_call' || event.type === 'tool_call_update') {
-          // ACP updates may omit kind. Never let a later update turn a private
-          // think call into public failure evidence. Count before trace eviction.
-          if (hiddenTools.size >= 16384 || hiddenTools.has(event.toolCallId)) continue;
-          if (!sanitizeEvent(event)) {
-            if (typeof event.toolCallId === 'string' && event.toolCallId.length <= 160) hiddenTools.add(event.toolCallId);
-            continue;
-          }
-          if (event.status === 'failed' && projectEvent(event)?.kind === 'tool.failed') toolFailed = true;
+        if (event.type !== 'text_delta') {
+          // A kind-less update must never expose a hidden tool or count as a failure.
+          const tool = isTool(event);
+          const toolId = tool && typeof event.toolCallId === 'string' ? event.toolCallId.slice(0, 160) : null;
+          if (tool && (hiddenTools.size >= 16384 || (toolId !== null && hiddenTools.has(toolId)))) continue;
+          const safe = sanitizeEvent(event);
+          if (tool && !safe && toolId !== null) hiddenTools.add(toolId);
+          if (tool && safe && event.status === 'failed' && projectEvent(event)?.kind === 'tool.failed') toolFailed = true;
+          publish(safe);
+          continue;
         }
-        if (event.type !== 'text_delta') { addTrace(trace,event); sink.push(event); continue; }
         if (event.stream !== 'output' || event.tag !== 'agent_message_chunk') continue;
         if (typeof event.text !== 'string') throw failure('INVALID_EVENT', 'Malformed assistant text event');
         // Check visibility before buffering. Never pre-redact just the first
         // part of a credential: the stream needs the original token boundary.
-        if (!sanitizeEvent({...event,text:''})) continue;
+        if (privateOrigin(event)) continue;
         rawBytes += Buffer.byteLength(event.text);
         if (rawBytes > OUTPUT_LIMIT) throw failure('OUTPUT_LIMIT','Assistant output exceeded 16 MiB');
-        publish(stream.push(event.text));
+        publishText(stream.push(event.text));
       }
       checkActive();
-      publish(stream.finish());
+      publishText(stream.finish());
     };
     const [terminal] = await Promise.all([turn.result, collect()]);
     const refusal = a.backend==='codex' && terminal.status==='completed' && terminal.stopReason==='end_turn'
       ? codexRefusal(text,before.model) : undefined;
-    const terminalEvent = { type: 'turn_result', status: refusal ? 'failed' : terminal.status, stopReason: refusal?.code ?? terminal.stopReason, backendReported: true };
-    addTrace(trace, terminalEvent);
-    sink.push(terminalEvent);
+    publish(sanitizeEvent({ type: 'turn_result', status: refusal ? 'failed' : terminal.status, stopReason: refusal?.code ?? terminal.stopReason, backendReported: true }));
     checkActive();
     // An execution-side stop requires a scoped prompt reply and durable
     // terminal record. Never infer it from a cancelled tool or a caller abort.
@@ -839,8 +788,7 @@ export async function sharedSend(a, dependencies = {}) {
       const error={code:denied?'TURN_CANCELLED_AFTER_DENIAL':'TURN_CANCELLED'};
       const causeCode=turnCause(error.code,terminal.windowsCause);
       if(causeCode)error.details={causeCode};
-      return {ok:false,status:'failed',error,text:'',stopReason:'cancelled',requestId,
-        recordId:record.acpxRecordId,nativeSessionId:record.acpSessionId,...finishTrace(trace)};
+      return {ok:false,status:'failed',error,text:'',stopReason:'cancelled',requestId};
     }
     if (terminal.status !== 'completed' || terminal.stopReason !== 'end_turn') {
       throw failure(terminal.error?.code ?? 'TURN_INCOMPLETE', terminal.error?.message ?? 'Shared turn did not complete normally', {
@@ -854,19 +802,12 @@ export async function sharedSend(a, dependencies = {}) {
       confirmedRefusal = refusal;
       throw refusal;
     }
-    let taskFailure;
-    if (!nonempty(text)) {
-      taskFailure = permissionFailure(terminal.permissionStats);
-      taskFailure ??= toolFailed ? 'TOOL_FAILED_NO_ANSWER' : 'EMPTY_RESPONSE';
-    }
+    const taskFailure = nonempty(text) ? undefined :
+      permissionFailure(terminal.permissionStats) ?? (toolFailed ? 'TOOL_FAILED_NO_ANSWER' : 'EMPTY_RESPONSE');
     return {
-      ok: true, text: text.slice(-64000), truncated: text.length > 64000,
-      ...(taskFailure ? { taskFailure } : {}),
-      stopReason: terminal.stopReason, recordId: record.acpxRecordId,
-      nativeSessionId: after.backendSessionId, agentSessionId: after.agentSessionId,
-      requestId,
+      ok: true, text: text.slice(-64000), truncated: text.length > 64000, ...(taskFailure && { taskFailure }),
+      stopReason: terminal.stopReason, agentSessionId: after.agentSessionId, requestId,
       configurationValidation: 'persisted-model-and-options',
-      ...finishTrace(trace),
     };
   };
   try { result = await Promise.race([work(), deadline]); }
@@ -890,10 +831,10 @@ export async function sharedSend(a, dependencies = {}) {
     eventDelivery = await sink.finish(a.signal);
   }
   const selection = finalSelection ?? liveSelection;
+  const evidence = { recordId: record.acpxRecordId, nativeSessionId: record.acpSessionId, ...finishTrace(trace), ...eventDelivery };
   if (primaryError || cleanupErrors.length) {
     const error = primaryError ?? failure('CLEANUP_FAILED', 'Shared runtime cleanup failed');
-    error.details = { ...error.details, recordId: record.acpxRecordId, nativeSessionId: record.acpSessionId,
-      partialText: text.slice(-16000), ...finishTrace(trace), ...eventDelivery, ...(cleanupErrors.length ? { cleanupErrors } : {}) };
+    error.details = { ...error.details, ...evidence, partialText: text.slice(-16000), ...(cleanupErrors.length && { cleanupErrors }) };
     delete error.details.confirmedBackendRejection;
     if (error===confirmedRefusal && !cleanupErrors.length) {
       error.details.confirmedBackendRejection=true;
@@ -901,5 +842,5 @@ export async function sharedSend(a, dependencies = {}) {
     }
     throw error;
   }
-  return { ...result, ...selection, ...eventDelivery };
+  return { ...result, ...selection, ...evidence };
 }

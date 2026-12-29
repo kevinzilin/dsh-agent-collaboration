@@ -18,7 +18,7 @@ async function fixture(t) {
   const grant = (action='grant',sourceBackend='codex',ttlMinutes=4) => operatorProjectAccess(action,
     {cwd,sourceBackend,backend:'dsh',scope:'develop',...(action==='grant' && {ttlMinutes})}, async()=>true, {root});
   const launch={control:{permissionModes:['workspace-write']},runtimeVersion:'v1'};
-  const health = (extra={}) => createWorkspaceHealth({root:join(base,'health'),caller:'codex',policyHash:'a',launch,
+  const health = (extra={}) => createWorkspaceHealth({providerEpoch:'fixture',caller:'codex',policyHash:'a',launch,
     verifyPolicy:async()=>{},identity:id=>developmentIdentity(id,{root}),...extra});
   const deps={projectAccess:id=>projectAccess(id,{root})};
   return {base,grant,cwd,health,deps};
@@ -35,17 +35,73 @@ test('cached evidence is scoped to grant generation, caller, directory identity,
   assert.equal((await check(h)).cached,true);
   assert.equal(count,1);
   assert.equal((await check(h,true)).cached,false);
-  for(const override of [{caller:'antigravity'},{policyHash:'b'},{launch:{runtimeVersion:'v2'}}]) {
+  assert.equal((await health().read(cwd,'native-a')).status,'healthy');
+  assert.equal((await h.read(cwd,'native-b')).status,'unchecked');
+  for(const override of [{caller:'antigravity'},{policyHash:'b'},{launch:{runtimeVersion:'v2'}},{providerEpoch:'restarted'}]) {
     assert.equal((await health(override).read(cwd,'native-a')).status,'unchecked');
   }
   await grant('revoke');
   await assert.rejects(check(health()),{code:'PROJECT_ACCESS_DENIED'});
   await grant('grant','codex',5);
   assert.equal((await check(health())).cached,false);
+  assert.equal((await h.read(cwd,'native-a')).status,'healthy');
   await health().invalidate({cwd,nativeSessionId:'native-a'});
   assert.equal((await health().read(cwd,'native-a')).status,'unchecked');
   assert.ok(dirname(cwd)===base); await rename(cwd,join(base,'old')); await mkdir(cwd);
   await assert.rejects(check(health()),{code:'PROJECT_ACCESS_DENIED'});
+});
+
+test('only fresh successes are reusable; expiry, failed refresh and eviction remove evidence', async t => {
+  const { cwd, health } = await fixture(t);
+  let time = 1000;
+  const h = health({ now: () => time, identity: () => 'grant' });
+  const id = { cwd, nativeSessionId: 'a' }, read = () => h.read(cwd, 'a');
+  const run = () => ({ status: 'healthy' });
+  const first = await h.check({ ...id, run });
+  first.status = 'unknown';
+  time += 899999;
+  assert.equal((await h.check({ ...id, run: assert.fail })).cached, true);
+  time++;
+  assert.deepEqual(await read(), { status: 'stale', checkedAt: first.checkedAt });
+  const failure = await h.check({ ...id, run: () => ({ status: 'runtime-error', code: 'WORKSPACE_PROBE_FAILED' }) });
+  assert.deepEqual(await read(), { ...failure, cached: true });
+  assert.equal((await h.check({ ...id, run })).cached, false);
+  await assert.rejects(h.check({ ...id, refresh: true, run: async () => {
+    assert.equal((await read()).status, 'unchecked');
+    throw Error('failed refresh');
+  } }), /failed refresh/);
+  assert.equal((await read()).status, 'unchecked');
+  await h.check({ ...id, run });
+  for (let i = 0; i < 256; i++) await h.check({ cwd, nativeSessionId: String(i), run });
+  assert.equal((await read()).status, 'unchecked');
+  assert.equal((await h.read(cwd, '255')).status, 'healthy');
+});
+
+test('waiters share a probe but not cancellation, mutable results or a later generation', async t => {
+  const { cwd, health } = await fixture(t);
+  const h = health({ identity: () => 'grant' }), id = { cwd, nativeSessionId: 'a' };
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const first = h.check({ ...id, run() { started.resolve(); return finish.promise; } });
+  await started.promise;
+  const joined = h.check({ ...id, refresh: true, run: assert.fail });
+  const ctl = new AbortController();
+  const leaving = h.check({ ...id, signal: ctl.signal, run: assert.fail });
+  assert.equal((await h.read(cwd, 'a')).status, 'unchecked');
+  ctl.abort();
+  await assert.rejects(leaving, { name: 'AbortError' });
+  await h.invalidate(id);
+  const newer = await h.check({ ...id, run: () => ({ status: 'permission-blocked', code: 'WINDOWS_WORKSPACE_GRANT_DENIED' }) });
+  finish.resolve({ status: 'healthy' });
+  const [a, b] = await Promise.all([first, joined]);
+  assert.deepEqual(a, b);
+  a.status = 'unknown';
+  assert.equal(b.status, 'healthy');
+  assert.deepEqual(await h.read(cwd, 'a'), { ...newer, cached: true });
+  const producer = new AbortController();
+  await assert.rejects(h.check({ ...id, signal: producer.signal, run() {
+    producer.abort(); return { status: 'healthy' };
+  } }), { name: 'AbortError' });
+  assert.equal((await h.read(cwd, 'a')).status, 'unchecked');
 });
 
 test('revocation while checking, invalid private receipts and uncertain controls cannot produce a cache hit', async t=>{
@@ -98,4 +154,25 @@ test('six routes: access is observational; checks cannot turn prerequisites into
       assert.equal(calls,before+1);
     }
   }
+});
+
+test('eviction skips pending probes so same-key concurrent checks stay deduplicated', async () => {
+  const launch = { executable: 'node', args: ['dsh.mjs'], runtimeVersion: '0.4.0', control: 'pipe', providerRouteHashes: ['r1'] };
+  const h = createWorkspaceHealth({
+    caller: 'codex', policyHash: 'p1', launch, verifyPolicy: async () => {},
+    identity: async () => 'g1', providerEpoch: 'evict-test',
+  });
+  let runs = 0;
+  const gate = Promise.withResolvers();
+  const first = h.check({ cwd: '/p', nativeSessionId: 'target', run: async () => { runs++; await gate.promise; return { status: 'healthy' }; } });
+  await Promise.resolve();
+  for (let i = 0; i < 260; i++) {
+    await h.check({ cwd: '/p', nativeSessionId: `other-${i}`, run: async () => ({ status: 'healthy' }) });
+  }
+  const second = h.check({ cwd: '/p', nativeSessionId: 'target', run: async () => { runs++; return { status: 'healthy' }; } });
+  gate.resolve();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(runs, 1);
+  assert.equal(r1.status, 'healthy');
+  assert.equal(r2.status, 'healthy');
 });

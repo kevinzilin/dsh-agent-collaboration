@@ -1,10 +1,9 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createInterface } from 'node:readline';
 import { createCollaborationService } from '../../integrations/collab-core/index.mjs';
 import { authorizeFullApproval, authorizeWriteApproval, withAccessGuidance } from '../../integrations/collaboration-mcp-core/access.mjs';
-import { run, validate, assertNotAborted, withSessionLock, serializeError } from './runner.mjs';
+import { run, validate, assertNotAborted, withSessionLock, serializeError, serveRequest, writeFrame } from './runner.mjs';
 
 const unavailable = 'approve-all: only admission and job state are recorded; no monitored prompt, events, answer or new compatibility trace. A prior trace may be older.';
 const terminal = new Set(['completed', 'failed', 'cancelled', 'unknown']);
@@ -20,7 +19,7 @@ export async function runCollaboration(a, deps = {}) {
   validate(a);
   assertNotAborted(a);
   if (a.action !== 'send') throw errorWith('INVALID_INPUT', 'Collaboration worker accepts send only');
-  if (typeof a.requestId !== 'string' || !/^[\w.:-]{1,128}$/.test(a.requestId)) throw errorWith('INVALID_INPUT', 'Stable requestId required');
+  if (a.requestId === undefined) throw errorWith('INVALID_INPUT', 'Stable requestId required');
   const execute = deps.run ?? run;
   const lock = deps.withSessionLock ?? withSessionLock;
   // A requested approval policy is not a bypass for admission, ownership or
@@ -31,7 +30,7 @@ export async function runCollaboration(a, deps = {}) {
   const metadataOnly = fullApproval && a.monitorFull !== true;
   if (fullApproval && sourceBackend !== 'dsh') throw errorWith('INVALID_INPUT', 'Unrestricted approvals require the DSH activation route');
   const { executionConfig, sender, hostSessionId, monitorFull: _monitorFull, ...activation } = a;
-  let rawResult, rawError, operationError, response, invoked = false, job, cancellationWarning;
+  let rawResult, rawError, operationError, response, invoked = false, job, refs, cancellationWarning;
   let cancelWork = Promise.resolve();
   const local = new AbortController();
   const signal = local.signal;
@@ -86,6 +85,8 @@ export async function runCollaboration(a, deps = {}) {
       prompt: a.prompt, permissions: a.permissions ?? 'approve-reads', timeout: a.timeout ?? 180,
       ...(executionConfig === undefined ? {} : { executionConfig }),
     }, { sender, hostSessionId });
+    refs = { jobId: job.jobId, channelId: job.channelId, requestId: a.requestId,
+      ...(metadataOnly ? { monitorUnavailable: unavailable, metadataOnly: true } : {}) };
     if (a.signal?.aborted) onAbort();
     // This worker owns execution, not an MCP response deadline. A caller's
     // observation timeout must never fall through finally and cancel the turn.
@@ -98,13 +99,9 @@ export async function runCollaboration(a, deps = {}) {
       current = (await service.wait(job.jobId, observing ? 250 : 60000)).job;
     }
     await cancelWork;
-    const refs = { jobId: job.jobId, channelId: job.channelId, requestId: a.requestId, jobState: current.state,
-      ...(metadataOnly ? { monitorUnavailable: unavailable, metadataOnly: true } : {}),
-      ...(cancellationWarning ? { cancellationWarning } : {}) };
-    if (rawError) {
-      rawError.details = { ...rawError.details, ...refs };
-      throw rawError;
-    }
+    refs.jobState = current.state;
+    if (cancellationWarning) refs.cancellationWarning = cancellationWarning;
+    if (rawError) throw rawError;
     // A successful protocol turn can still be a failed task. Use the same
     // durable error for the first receipt and every observer/replay.
     if (rawResult !== undefined && (current.state === 'completed' || (current.state === 'unknown' && rawResult?.ok === true))) {
@@ -128,14 +125,13 @@ export async function runCollaboration(a, deps = {}) {
     const causeCode = stored.result?.error?.details?.causeCode;
     const error = errorWith(current.state === 'cancelled' ? 'ABORTED' : stored.result?.error?.code ?? 'JOB_OUTCOME_UNCONFIRMED',
       current.state === 'cancelled' ? 'Job was cancelled' : 'Job did not complete; inspect the public job record');
-    error.details = { ...refs, replayed: !invoked, publicResultOnly: true,
+    error.details = { replayed: !invoked, publicResultOnly: true,
       ...(causeCode !== undefined && { causeCode }),
       ...(stored.result?.workspaceHealth ? { workspaceHealth: stored.result.workspaceHealth } : {}) };
     throw error;
   } catch (error) {
     operationError = error;
-    if (job) error.details = { ...error.details, jobId: job.jobId, channelId: job.channelId, requestId: a.requestId,
-      ...(metadataOnly ? { monitorUnavailable: unavailable, metadataOnly: true } : {}) };
+    if (refs) error.details = { ...error.details, ...refs };
     throw error;
   } finally {
     a.signal?.removeEventListener('abort', onAbort);
@@ -152,13 +148,11 @@ export async function runCollaboration(a, deps = {}) {
 }
 
 export async function handleCollaborationRequest(line, options = {}) {
-  const write = options.write ?? (value => new Promise((resolve, reject) => {
-    process.stdout.write(JSON.stringify(value) + '\n', error => error ? reject(error) : resolve());
-  }));
+  const write = options.write ?? writeFrame;
   try {
     const a = JSON.parse(line);
     validate(a);
-    if (a.action !== 'send' || typeof a.requestId !== 'string' || a.stream === true || Object.keys(a).some(key => !wireFields.has(key))) {
+    if (a.action !== 'send' || a.requestId === undefined || a.stream === true || Object.keys(a).some(key => !wireFields.has(key))) {
       throw errorWith('INVALID_INPUT', 'Worker accepts single-result send requests with a requestId only');
     }
     const result = await (options.runCollaboration ?? runCollaboration)({ ...a, signal: options.signal });
@@ -167,16 +161,4 @@ export async function handleCollaborationRequest(line, options = {}) {
   } catch (error) { await write(serializeError(error)); return false; }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const controller = new AbortController();
-  const lines = createInterface({ input: process.stdin });
-  let started = false;
-  lines.on('line', line => {
-    if (started) { try { if (JSON.parse(line).cancel === true) controller.abort(); } catch {} return; }
-    if (!line.trim()) return;
-    started = true;
-    handleCollaborationRequest(line, { signal: controller.signal })
-      .then(ok => { if (!ok) process.exitCode = 1; }).catch(() => { process.exitCode = 1; })
-      .finally(() => { lines.close(); process.stdin.destroy(); });
-  });
-}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) serveRequest(handleCollaborationRequest);

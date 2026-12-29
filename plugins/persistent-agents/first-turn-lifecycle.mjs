@@ -1,4 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { resolve, join } from 'node:path';
 import { readdir, readFile } from 'node:fs/promises';
 import { acpxApprovals } from './approval-mode.mjs';
@@ -20,11 +21,12 @@ import { PINNED_ACPX_VERSION, loadOwnedTurnRuntime } from '../../integrations/ac
 const fail=(code,message,details)=>Object.assign(new Error(message),{code,...(details?{details}:{})});
 function check(signal) { if(signal?.aborted)throw fail('ABORTED','Configured first turn aborted'); }
 
-function publicNativeEvent(message) {
-  const u=message.params.update;
+function publicNativeEvent(message, evidence) {
+  const u=message.params.update, hidden=isPrivateUpdate(message);
+  evidence?.observe(message,hidden);
   // Inspect wire visibility before discarding metadata. Keep just an opaque
   // tool marker so a later kind-less update cannot reveal a hidden call.
-  if (isPrivateUpdate(message)) {
+  if (hidden) {
     if (['tool_call','tool_call_update'].includes(u?.sessionUpdate) && typeof u.toolCallId==='string')
       return {type:'tool_call',kind:'think',toolCallId:u.toolCallId};
     return null;
@@ -88,30 +90,23 @@ async function validateCorrection(api,found,prior,a) {
   const current=await api.readRecord(found.acpxRecordId);
   await proveEmpty(api,current,found,a.argv);
   const marker=await api.readConfigState(current);
-  const mode=prior.phase==='configure_mode';
-  const field=prior.phase==='configure_model'?'model':'reasoningEffort';
-  // Only mode runs after model/effort acknowledgement. Both witnesses must
-  // reflect the exact controls that completed before the rejection.
+  const {phase,causeCode,requested,requestId}=prior;
+  const mode=phase==='configure_mode', field=phase==='configure_model'?'model':'reasoningEffort';
   const acknowledged=[];
-  if(mode && prior.requested?.model!==undefined)acknowledged.push('model');
-  if(mode && prior.requested?.reasoningEffort!==undefined)acknowledged.push('reasoning_effort');
+  if(mode && requested?.model!==undefined)acknowledged.push('model');
+  if(mode && requested?.reasoningEffort!==undefined)acknowledged.push('reasoning_effort');
+  if(!requestId || rejectedOption({code:causeCode},phase)===undefined || (!mode && !requested?.[field]))throw uncertain();
   for(const witness of [prior,marker]) {
     if(witness?.state!=='failed' || witness.firstTurnRejected!==true ||
        witness.rejectedRecordId!==current.acpxRecordId || witness.rejectedNativeSessionId!==current.acpSessionId ||
-       witness.rejectedAgentSessionId!==current.agentSessionId || witness.requestId!==prior.requestId || !witness.requestId ||
-       witness.phase!==prior.phase || witness.causeCode!==prior.causeCode ||
-       rejectedOption({code:witness.causeCode},witness.phase)===undefined ||
-       JSON.stringify(witness.acknowledged)!==JSON.stringify(acknowledged) || (!mode && !witness.requested?.[field]) ||
-       JSON.stringify(witness.requested)!==JSON.stringify(prior.requested))throw uncertain();
+       witness.rejectedAgentSessionId!==current.agentSessionId || witness.requestId!==requestId ||
+       witness.phase!==phase || witness.causeCode!==causeCode || !isDeepStrictEqual(witness.acknowledged,acknowledged) ||
+       !isDeepStrictEqual(witness.requested,requested))throw uncertain();
   }
-  if(mode){
-    if(!a.requestId || a.requestId===prior.requestId)
-      throw fail('CODEX_MODE_UNCONFIRMED','This first request was not sent. Verify permissions and use a new request ID.');
-    return {previousNativeSessionId:current.acpSessionId,initializationReason:'explicit-first-turn-correction'};
-  }
-  const value=a.executionConfig?.[field];
-  if(!a.requestId || a.requestId===prior.requestId || value===undefined || value===prior.requested[field])
-    throw rejected(normalizeConfigurationFailure({code:prior.causeCode},prior.phase,[]));
+  const fresh=a.requestId && a.requestId!==requestId, value=a.executionConfig?.[field];
+  if(mode && !fresh)throw fail('CODEX_MODE_UNCONFIRMED','This first request was not sent. Verify permissions and use a new request ID.');
+  if(!mode && (!fresh || value===undefined || value===requested[field]))
+    throw rejected(normalizeConfigurationFailure({code:causeCode},phase,[]));
   return {previousNativeSessionId:current.acpSessionId,initializationReason:'explicit-first-turn-correction'};
 }
 async function bindCodexMode(a,record,client,authority,control,expected) {
@@ -176,7 +171,7 @@ function unsettledTurn(error) {
 export async function resumeBoundTurn(a,binding,dependencies) {
   const d=dependencies??await prepareTurnRuntime();
   const {api,engine}=d, expected=a.record;
-  let release,releaseLease,client,runtime,record,prior,stopped;
+  let release,releaseLease,client,runtime,record,prior,stopped,turnFailure;
   const controls=new Set();
   const authority={signal:a.signal,assertActive:()=>check(a.signal)};
   const timeoutMs=(a.timeout??180)*1000;
@@ -213,13 +208,14 @@ export async function resumeBoundTurn(a,binding,dependencies) {
     if(!runtime)throw resumeFailure(error);
     if(confirmedRefusal(error,a,expected))throw error;
     await api.writeConfigState(record,{state:'unknown'}).catch(()=>{});
-    throw unsettledTurn(error);
+    turnFailure=unsettledTurn(error);
+    throw turnFailure;
   } finally {
     try {
       await settleClient({task:a,runtime,client,controls,api,record:runtime && record,expected});
       if(stopped)await api.writeConfigState(record,{...prior,state:'confirmed',cancelledRequestId:stopped});
     }
-    catch {throw fail('CLEANUP_FAILED','Native cleanup is unconfirmed; ownership remains blocked');}
+    catch {throw turnFailure ?? fail('CLEANUP_FAILED','Native cleanup is unconfirmed; ownership remains blocked');}
     if(!runtime?.unsettled)try {try {await releaseLease?.();} finally {await release?.();}}
     catch {throw fail('CLEANUP_FAILED','Native ownership release is unconfirmed');}
   }
@@ -261,7 +257,7 @@ export async function configuredFirstTurn(a, existing, dependencies) {
   const scopeRecord={acpxRecordId:scopeId};
   const releaseScope=await api.acquire(scopeRecord,a.signal);
   let releaseNative,releaseLease,client,record,expected,runtime,phase='initialization',acknowledged=[],configured=false,initializing=false,succeeded=false;
-  let rejection,backendRejection,stopped,correction={},closing=false;
+  let rejection,backendRejection,stopped,turnFailure,correction={},closing=false;
   const controls=new Set();
   const control=promise=>{controls.add(promise);promise.finally(()=>controls.delete(promise)).catch(()=>{});return engine.mt(promise,(a.timeout??180)*1000);};
   try {
@@ -309,8 +305,7 @@ export async function configuredFirstTurn(a, existing, dependencies) {
       }
       return await existing(found,d);
     }
-    if(correcting && (!found || found.closed || found.name!==a.session || found.cwd!==a.cwd ||
-       found.acpxRecordId!==prior.rejectedRecordId || found.acpSessionId!==prior.rejectedNativeSessionId))throw uncertain();
+    if(correcting && (found.acpxRecordId!==prior.rejectedRecordId || found.acpSessionId!==prior.rejectedNativeSessionId))throw uncertain();
     const recordId=correcting?found.acpxRecordId:randomUUID();
     releaseNative=await api.acquire({acpxRecordId:recordId},a.signal);
     releaseLease=await api.guardAbsentOwner({acpxRecordId:recordId},a.signal);
@@ -323,8 +318,9 @@ export async function configuredFirstTurn(a, existing, dependencies) {
     const beforeSession=async()=>{
       check(a.signal);
       initializing=true;
-      await api.writeConfigState(scopeRecord,{state:'pending',phase:'initialization',acknowledged:[],...correction});
-      if(correcting)await api.writeConfigState(found,{state:'pending',phase:'initialization',acknowledged:[],...correction});
+      const pending={state:'pending',phase:'initialization',acknowledged:[],...correction};
+      await api.writeConfigState(scopeRecord,pending);
+      if(correcting)await api.writeConfigState(found,pending);
       check(a.signal);
     };
     client=new engine.J({...launch,...processDiagnostics(a),cwd:a.cwd,...acpxApprovals(a),authPolicy:a.cliConfig?.authPolicy});
@@ -343,7 +339,7 @@ export async function configuredFirstTurn(a, existing, dependencies) {
       succeeded=true;
       return controlResult(record,'session_ensured',true);
     }
-    phase='persist';await api.writeConfigState(record,{state:'pending',requested:request,...correction});
+    phase='persist';
     const authority={signal:a.signal,assertActive:()=>check(a.signal)};
     if(!antigravity || a.executionConfig){
       const configure=antigravity?configureAntigravity:configureCodex;
@@ -397,7 +393,8 @@ export async function configuredFirstTurn(a, existing, dependencies) {
         throw refusal;
       }
       await api.writeConfigState(record,{state:'unknown',...correction}).catch(()=>{});
-      throw unsettledTurn(error);
+      turnFailure=unsettledTurn(error);
+      throw turnFailure;
     }
     if(client && !initializing)throw startupFailure(error,a.signal);
     if(initializing)throw fail('CONFIGURATION_OUTCOME_UNKNOWN','Initial native connection is unconfirmed; inspect without retrying',normalizeConfigurationFailure(error,phase,acknowledged));
@@ -427,7 +424,7 @@ export async function configuredFirstTurn(a, existing, dependencies) {
       if(record)await api.writeConfigState(record,{state:'unknown',...details,...correction}).catch(()=>{});
       // A live/unknown client may still write. Deliberately retain both guards;
       // explicit operator inspection is required, never automatic reclamation.
-      if(configured)throw fail('CLEANUP_FAILED','Native cleanup is unconfirmed; ownership remains blocked');
+      if(configured)throw turnFailure ?? fail('CLEANUP_FAILED','Native cleanup is unconfirmed; ownership remains blocked');
       throw fail('CONFIGURATION_OUTCOME_UNKNOWN','Native cleanup is unconfirmed; ownership remains blocked',details);
     }
     try{
@@ -438,7 +435,7 @@ export async function configuredFirstTurn(a, existing, dependencies) {
 function ownedRuntime({a,engine,api,client,record,expected}) {
   diagnose(a,'configured',()=>({nativeId:record.acpSessionId, acpx:PINNED_ACPX_VERSION,
     agentVersion:client.initializeResult?.agentInfo?.version, optionCount:record.acpx?.config_options?.length}));
-  let active,closed=false,confirmedCancellation=false,requestId,terminal;
+  let active,shutdown,retired=false,closeFailure,confirmedCancellation=false,requestId,terminal;
   const handle={acpxRecordId:record.acpxRecordId,backendSessionId:record.acpSessionId,agentSessionId:record.agentSessionId,cwd:record.cwd};
   return {
     get terminal(){return terminal;},
@@ -447,17 +444,19 @@ function ownedRuntime({a,engine,api,client,record,expected}) {
       const current=await api.readRecord(record.acpxRecordId);
       assertConfigIdentity(current,expected);
       if(active){
+        if(shutdown)throw fail('SESSION_OUTCOME_UNKNOWN','Native shutdown already started');
         const tail=await api.readTail(current);
         if(current.lastRequestId!==requestId || !tail?.activeAnchored || tail.requestId!==null || tail.activePartial)
           throw fail('SESSION_OUTCOME_UNKNOWN','Native journal has not settled');
         if(confirmedCancellation && (tail.messageSequence!==current.lastSeq || !await api.verifyRetiredTurn(current,tail,a.signal,'cancelled')))
           throw fail('SESSION_OUTCOME_UNKNOWN','Native terminal request could not be verified');
+        if(shutdown)throw fail('SESSION_OUTCOME_UNKNOWN','Native shutdown started before settlement confirmation');
         terminal={requestId,...(confirmedCancellation && {cancelledRequestId:requestId})};
       }
       return {...handle,models:{currentModelId:current.acpx?.current_model_id},details:{cwd:current.cwd,closed:current.closed,configOptions:current.acpx?.config_options??[]}};
     },
     startTurn(input){
-      if(active||closed)throw fail('SESSION_BUSY','Owned first turn already admitted');
+      if(active||shutdown)throw fail('SESSION_BUSY','Owned first turn already admitted');
       const events=eventQueue(),controller=new AbortController();let startedResolve,startedReject;
       const promptStarted=new Promise((r,j)=>{startedResolve=r;startedReject=j;});promptStarted.catch(()=>{});
       const abort=()=>controller.abort(fail('ABORTED','Owned first turn cancelled'));
@@ -465,16 +464,16 @@ function ownedRuntime({a,engine,api,client,record,expected}) {
       const window=ownedPromptWindow(record.acpSessionId);
       const evidence=a.backend==='codex' ? createWindowsEvidence() : undefined;
       requestId=input.requestId;
-      let closeFailed=false;
-      const result=engine.runOwnedSessionPrompt({onClientCloseFailure:error=>{closeFailed=true;diagnose(a,'client.close',{},error);},sessionRecordId:record.acpxRecordId,requestId:input.requestId,prompt:input.text,client,
+      const result=engine.runOwnedSessionPrompt({sessionRecordId:record.acpxRecordId,requestId,prompt:input.text,client,
+        onClientClosed:()=>{retired=true;},
+        onClientCloseFailure:error=>{closeFailure=fail('CLEANUP_FAILED','Native client cleanup failed');diagnose(a,'client.close',{},error);},
         requiredLoadedSessionId:record.acpSessionId,requiredAgentSessionId:record.agentSessionId,strictResume:true,resumePolicy:'same-session-only',skipConfigurationForLoadedSession:true,
         ...acpxApprovals(a),
         timeoutMs:input.timeoutMs,promptRetries:0,ownedSignal:controller.signal,waitSignal:controller.signal,handleProcessInterrupts:false,
         onPromptRequestWritten:()=>{window.written();startedResolve();diagnose(a,'prompt.written');},
         outputFormatter:{...engine.s,onAcpMessage:(message,direction)=>{
           if(window.observe(message,direction)){
-            evidence?.observe(message);
-            events.push(publicNativeEvent(message));
+            events.push(publicNativeEvent(message,evidence));
           } else if(direction==='inbound' && message?.result &&
             ['end_turn','cancelled'].includes(message.result.stopReason) && window.confirmed(message.result.stopReason))
             diagnose(a,'prompt.'+message.result.stopReason);
@@ -486,14 +485,16 @@ function ownedRuntime({a,engine,api,client,record,expected}) {
           ...(confirmedCancellation&&evidence?{windowsCause:evidence.cause()}:{}),
           confirmedCancellation,permissionStats:window.scopedStats(r.permissionStats,r.stopReason)};
       },error=>{
-        if(!closeFailed)diagnose(a,'turn.rejected',{},error);
-        if(closeFailed)throw fail('CLEANUP_FAILED','Native client cleanup failed');
-        throw error;
+        if(!closeFailure)diagnose(a,'turn.rejected',{},error);
+        throw closeFailure ?? error;
       }).finally(()=>{startedReject(fail('TURN_INCOMPLETE','Turn settled before prompt admission'));input.signal?.removeEventListener('abort',abort);events.close();});
       active=result;result.catch(()=>{});
       return {promptStarted,events:events.iterate(),result,async cancel(){abort();await client.cancelActivePrompt(2500);}};
     },
-    async settled(){if(active)await active.catch(()=>{});},
-    async shutdown(){closed=true;if(active)await active.catch(()=>{});await client.close();},
+    // The caller may time out observing shutdown. Settlement still awaits this original promise.
+    shutdown(){return shutdown ??= Promise.allSettled([active]).then(()=>{
+      if(closeFailure)throw closeFailure;
+      if(!retired)return client.close(); // No ACPX retirement notification on early admission failure.
+    });},
   };
 }

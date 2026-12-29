@@ -60,6 +60,20 @@ test('capability discovery fixes direction, gates only supported modes and canno
   assert.equal((await queryAccess('codex', 'collab_access', { cwd, backend:'dsh' }, { ...deps, native: async () => { throw Error('secret'); } })).read, false);
 });
 
+test('full-only native mode requires both grants and operator opt-in to support develop', async () => {
+  const cwd = process.cwd(), grants = { cwd, full: true, develop: true, unsandboxedDevelop: true };
+  const query = overrides => queryAccess('codex', 'collab_access', { cwd, backend: 'dsh' }, {
+    projectAccess: async () => ({ ...grants, ...overrides }),
+    native: async () => ({ accessModes: async () => ['danger-full-access'] }),
+  });
+  assert.equal((await query()).develop, true);
+  for (const missing of ['full', 'develop', 'unsandboxedDevelop']) {
+    const result = await query({ [missing]: false });
+    assert.equal(result.develop, false);
+    assert.equal(result.full, missing !== 'full');
+  }
+});
+
 test('operator review grant enables bounded metadata, not file bodies, write approval or other directions', async t => {
   const { cwd, deps, set } = await fixture(t);
   const inspect = (source = 'codex', more = {}, extra = {}) => queryAccess(source, 'collab_inspect', { cwd, backend:'antigravity', operation:'list', ...more }, { ...deps, ...extra });

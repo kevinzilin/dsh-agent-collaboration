@@ -41,8 +41,7 @@ function selectedPackage(name, version, envKey, { env = process.env, root = repo
   const directory = env[envKey] === undefined
     ? join(absolute(root, 'release root'), 'node_modules', ...name.split('/'))
     : absolute(env[envKey], envKey);
-  const { directory: resolved, manifestPath } = packageAt(directory, name, version);
-  return { directory: resolved, manifestPath };
+  return packageAt(directory, name, version);
 }
 function dependencyFile(anchor, specifier) {
   try { return file(createRequire(anchor).resolve(specifier), specifier); }
@@ -51,11 +50,11 @@ function dependencyFile(anchor, specifier) {
 
 // Deliberately lazy: importing runners and fixture tests never requires acpx.
 export function resolveAcpxPaths(options) {
-  const pkg = selectedPackage('acpx', ACPX_VERSION, 'DSH_ACPX_PACKAGE_DIR', options);
+  const { directory, manifestPath } = selectedPackage('acpx', ACPX_VERSION, 'DSH_ACPX_PACKAGE_DIR', options);
   return {
-    ...pkg,
-    cli: file(join(pkg.directory, 'dist/cli.js'), 'acpx CLI'),
-    runtimeUrl: pathToFileURL(file(join(pkg.directory, 'dist/runtime.js'), 'acpx runtime')).href,
+    directory, manifestPath,
+    cli: file(join(directory, 'dist/cli.js'), 'acpx CLI'),
+    runtimeUrl: pathToFileURL(file(join(directory, 'dist/runtime.js'), 'acpx runtime')).href,
   };
 }
 export function resolveAcpxConfigurePaths(options) {

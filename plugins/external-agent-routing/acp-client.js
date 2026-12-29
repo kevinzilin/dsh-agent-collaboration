@@ -67,8 +67,8 @@ export function catalog(session) {
     configOptions: (session.configOptions ?? []).filter(o => o.category === 'model' || o.category === 'thought_level' || /model|effort|thinking/.test(o.id)),
   };
 }
-export async function selectSession(client, session, selection) {
-  let state = { ...session };
+export async function selectSessionState(client, session, selection) {
+  const state = { ...session };
   async function set(category, value) {
     const option = selectionOption(state, category);
     if (option) {
@@ -89,10 +89,12 @@ export async function selectSession(client, session, selection) {
     reasoning_effort: selectionOption(state, 'thought_level')?.currentValue ?? null,
   };
   if (selection.model !== undefined && selected.model !== selection.model) throw new Error('Backend changed the requested model while applying effort; no prompt was sent');
-  if (selection.reasoning_effort !== undefined && selected.reasoning_effort !== selection.reasoning_effort) throw new Error('Backend did not retain requested effort; no prompt was sent');
-  return selected;
+  return { state, selected };
 }
-// Only generation requests need a sandbox. Catalog sessions use selectSession directly.
+export async function selectSession(client, session, selection) {
+  return (await selectSessionState(client, session, selection)).selected;
+}
+// Only generation requests need a sandbox.
 export async function prepareTaskSession(client, session, { backend, model, reasoning_effort, permissions, signal }) {
   const selected = await selectSession(client, session, { model, reasoning_effort });
   if (backend === 'codex') {

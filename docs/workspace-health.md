@@ -22,7 +22,11 @@ Their `collab_check_workspace` path only checks protected launcher prerequisites
 
 ## Storage and monitoring boundary
 
-Health records and project grants use bounded private files, canonical directory and generation checks, and fail closed on malformed or damaged state. The filesystem owner/ACL model remains the operator's responsibility on Windows: this release does not claim to be a multi-user authorization boundary for a profile directory writable by another account. If another account or service can modify the configured state root, treat any grant or health record as untrusted and move the state root to an operator-owned ACL-protected location before use.
+The native health cache holds at most 256 entries in process memory, with a 15-minute TTL. It writes no cache files and does not survive a restart. Evidence is scoped to the caller, policy, launch configuration, provider instance, workspace, grant generation and native session. Expired evidence reads as `stale`; missing or evicted evidence reads as `unchecked`.
+
+An explicit recheck clears prior evidence before probing. Concurrent checks for the same key can share a probe; cancelling a waiter does not cancel the probe. Invalidation prevents a late result from repopulating the cache. Confirmed failures are observable but never reused as successes. Cancelled or unconfirmed probes supply no cached evidence.
+
+Project grants and the session ledger still use private files. Keep their directories under operator-controlled ACLs; a profile writable by another account is not an authorization boundary.
 
 The two monitors are read-only. They show only bounded public health fields and preserve task failures, unknown outcomes and event gaps independently. Historical or metadata-only jobs do not acquire health evidence. External jobs are displayed as unchecked even if an old or untrusted journal says `healthy`.
 

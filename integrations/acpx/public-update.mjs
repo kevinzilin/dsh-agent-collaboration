@@ -8,7 +8,6 @@ function marked(value) {
 }
 
 export function privateOrigin(event) {
-  if (!event || typeof event !== 'object') return false;
   const blocks = [event], metadata = [];
   while (blocks.length) {
     const block = blocks.pop();

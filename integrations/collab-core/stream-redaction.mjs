@@ -129,7 +129,7 @@ function fieldFilter() {
         field.lastIndex = fieldStart;
         const match = field.exec(text);
         if (!match) {
-          suffix = copy(text.slice(Math.max(fieldStart, text.length-12)));
+          suffix = text.slice(Math.max(fieldStart, text.length-12));
           return out + text.slice(i);
         }
         out += text.slice(i, field.lastIndex);

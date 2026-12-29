@@ -68,7 +68,7 @@ export function snapshotEvidence(snapshot) {
     // counters (nor the prose warning that repeats it). Keep the largest report.
     reasons.set(code, { code, droppedEvents: nat(droppedEvents) ? Math.max(previous?.droppedEvents ?? 0, droppedEvents) : previous?.droppedEvents ?? null, deliveryUncertain: previous?.deliveryUncertain === true || deliveryUncertain === true });
   };
-  const addGap = gap => { if (gap && codes.has(gap.code)) add(gap.code, gap.droppedEvents, gap.deliveryUncertain); };
+  const addGap = gap => { if (gap) add(gap.code, gap.droppedEvents, gap.deliveryUncertain); };
   addGap(result?.eventGap);
   for (const event of snapshot?.events ?? []) {
     if (event?.kind !== 'observation.gap' || event.visibility !== 'public') continue;

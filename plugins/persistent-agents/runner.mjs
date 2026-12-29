@@ -12,7 +12,8 @@ import { saveTrace, readTrace } from './trace-store.mjs';
 import { publicHistory } from './public-history.mjs';
 import { cancelActiveJob } from './cancel-job.mjs';
 import { withActivationAdmission } from './activation-control.mjs';
-import { noMcp, protectedConfig as validateLauncher, resolveAcpxPaths, withExternalLaunch } from './external-health.mjs';
+import { classifyExternalError } from './configuration-error.mjs';
+import { noMcp, protectedConfig, resolveAcpxPaths, withExternalLaunch } from './external-health.mjs';
 // Bind the execution code to this runner's module graph at startup. Native
 // dependencies, sessions and project grants are still resolved per request.
 const lifecycle = await bindRuntimeModule(import('./first-turn-lifecycle.mjs'),
@@ -34,14 +35,11 @@ function preflightFailure(error, message, code = 'CONFIGURATION_MISMATCH') {
 }
 
 export function classifyCliError(value) {
-  const text = typeof value === 'string' ? value : value?.message ?? value?.error?.message ?? value?.data?.details ?? String(value ?? '');
-  if (/selected model is at capacity|model is at capacity/i.test(text)) return ['MODEL_AT_CAPACITY', text];
-  if (/401\s+unauthorized|missing bearer|authentication required|not authenticated/i.test(text)) return ['AUTHENTICATION_FAILED', text];
-  if (/no rollout found for thread id|no archived rollout found for thread id/i.test(text)) return ['SESSION_ROLLOUT_MISSING', text];
-  return null;
+  const result = classifyExternalError(value);
+  return result && [result.code, result.message];
 }
 
-export { noMcp };
+export { noMcp, protectedConfig };
 function delegatedAntigravity(a) {
   const delegated = process.env.DSH_COLLAB_CODEX_TO_AGY === '1';
   const reserved = a.backend === 'antigravity' && /^cdx-ag-/i.test(a.session);
@@ -52,9 +50,6 @@ function delegatedAntigravity(a) {
   ))) throw Object.assign(new Error('Invalid Codex-to-Antigravity runner scope or permissions'), {code:'INVALID_INPUT'});
   return delegated;
 }
-export async function protectedConfig(a, execute = cliExecutor(a)) {
-  return validateLauncher(a, execute);
-}
 // Model discovery runs in the same dedicated child as delegated turns. Expose
 // just the validated launcher, never the rest of the user's CLI configuration.
 export async function delegatedAgyArgv(cwd) {
@@ -62,7 +57,7 @@ export async function delegatedAgyArgv(cwd) {
     throw Object.assign(new Error('Delegated Antigravity process and absolute cwd required'), {code:'INVALID_INPUT'});
   }
   try {
-    const cfg=await protectedConfig({cwd,backend:'antigravity'});
+    const cfg=await protectedConfig({cwd,backend:'antigravity'},cliExecutor({cwd}));
     return [...cfg.agents.antigravity.argv];
   } catch (error) {
     throw preflightFailure(error, 'Delegated Antigravity launcher preflight failed');
@@ -354,12 +349,13 @@ export async function withSessionLock(a,fn){
  catch(e){if(e.code==='EEXIST')throw Object.assign(new Error('SESSION_LOCKED: another shared runner owns this session; inspect before retrying. Stale lock requires explicit verification.'),{code:'SESSION_LOCKED'});throw e;}
  try{return await fn()}finally{await fd.close();await unlink(path)}
 }
+export function writeFrame(frame) {
+  return new Promise((resolve, reject) => process.stdout.write(JSON.stringify(frame) + '\n', error => error ? reject(error) : resolve()));
+}
 // Injectable wire boundary: tests exercise actual frames without HOME locks,
 // installed runtime imports, CLI subprocesses, or user trace writes.
 export async function handleRequest(line, options = {}) {
-  const write = options.write ?? (frame => new Promise((resolve, reject) => {
-    process.stdout.write(JSON.stringify(frame) + '\n', error => error ? reject(error) : resolve());
-  }));
+  const write = options.write ?? writeFrame;
   let stream = false;
   try {
     const a = JSON.parse(line);
@@ -382,13 +378,14 @@ export async function handleRequest(line, options = {}) {
     return false;
   }
 }
-if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
+export function serveRequest(handle) {
  const controller=new AbortController();const rl=createInterface({input:process.stdin});let started=false;
  rl.on('line',line=>{
   if(started){try{if(JSON.parse(line).cancel===true)controller.abort()}catch{}return;}
   if(!line.trim())return;started=true;
-  handleRequest(line,{signal:controller.signal}).then(ok=>{if(!ok)process.exitCode=1;})
+  handle(line,{signal:controller.signal}).then(ok=>{if(!ok)process.exitCode=1;})
    .catch(()=>{process.exitCode=1;}) // A broken stdout cannot carry another error frame.
    .finally(()=>{rl.close();process.stdin.destroy();});
  });
 }
+if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href)serveRequest(handleRequest);

@@ -21,7 +21,7 @@ import { pathToFileURL } from 'node:url';
 import { collaborationTools, createCollaborationTools, createRunnerExecutor, collaborationRoot } from './collaboration.mjs';
 import { createDesktopClient } from './desktop-client.mjs';
 import { desktopTools, desktopAction } from './desktop-tools.mjs';
-import { nativeDshTools, createNativeDshTools, loadNativeDshService } from './native-dsh.mjs';
+import { nativeDshTools, createNativeDshTools, loadNativeDshService } from '../collaboration-mcp-core/native-dsh.mjs';
 import { submitCodex, configureCodex, codexConfigureTool, codexSelection } from './codex-async.mjs';
 import { senderFields, senderInstructions } from '../collaboration-mcp-core/sender.mjs';
 import { run, withSessionLock, codexCatalogArgv } from '../../plugins/persistent-agents/runner.mjs';
@@ -35,7 +35,6 @@ import { accessField, accessTools, queryAccess, validateExternalApproval, codexR
 const taskClient = await bindRuntimeModule(import('../../plugins/external-agent-routing/acp-client.js'), ['AcpClient', 'prepareTaskSession']);
 const SERVER_VERSION = '1.1.0';
 const PROTOCOL_VERSION = '2024-11-05';
-const DEFAULT_SESSION = 'default';
 
 function error(message, code = 'INVALID_INPUT', details) {
   const e = new Error(message);
@@ -48,15 +47,13 @@ function cwdOf(args) {
   if (typeof cwd !== 'string' || !cwd.trim() || cwd.includes('\0') || !isAbsolute(cwd)) throw error('cwd must be an explicit absolute project path; MCP startup cwd is not the active project');
   return resolve(cwd);
 }
-function userSession(args) {
-  const value = args?.session === undefined ? DEFAULT_SESSION : args.session;
-  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value)) {
+function sessionIdentity(args) {
+  const cwd = cwdOf(args);
+  const { session: requested = 'default' } = args;
+  if (typeof requested !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(requested)) {
     throw error('session must be 1-48 letters/digits/_/-');
   }
-  return value;
-}
-function internalSession(name) {
-  return `agy-${name}`;
+  return { cwd, requested, session: `agy-${requested}` };
 }
 
 function launcherCode(e) {
@@ -140,21 +137,17 @@ const tools = [
 ];
 
 async function traceOf(args) {
-  const cwd = cwdOf(args);
-  const requested = userSession(args);
-  const session = internalSession(requested);
+  const { cwd, requested, session } = sessionIdentity(args);
   const limit = Math.min(100, Math.max(1, Number.isInteger(args?.limit) ? args.limit : 20));
   const base = { backend: 'codex', session, cwd, timeout: 60, action: 'trace' };
   const result = await withSessionLock(base, () => run({ ...base, limit }));
   return { agent: 'codex', persistent: true, session: requested, cwd,
     traceAvailable: Boolean(result.traceAvailable),
-    trace: Array.isArray(result.trace) ? result.trace.slice(-limit) : (result.trace?.events ?? null),
+    trace: result.trace?.events ?? null,
     summary: result.summary ?? null };
 }
 export async function inspect(action, args, {lock=withSessionLock, execute=run, service} = {}) {
-  const cwd = cwdOf(args);
-  const requested = userSession(args);
-  const session = internalSession(requested);
+  const { cwd, requested, session } = sessionIdentity(args);
   const base = { backend: 'codex', session, cwd, permissions: 'approve-reads', timeout: 60, action, signal: args.signal };
   const input = { ...base, ...(action === 'history' && { limit: args.limit }) };
   const dispatch = () => lock(base, () => action === 'cancel'
@@ -258,9 +251,10 @@ const callDesktop = async (action, args, { explicitStatus = false } = {}) => {
     if (previous && (previous.pairingId !== args.pairingId || previous.childHandle !== args.childHandle || !sameDesktopScope(previous.binding, value))) {
       throw error('Desktop job binding changed; original monitor route was retained.', 'GRANT_SCOPE_MISMATCH');
     }
-    desktopJobs.set(value.jobId, { ...desktopRoute(args), binding: Object.fromEntries(desktopScopeKeys.map(key => [key, value[key]])) });
+    const route = desktopRoute(args);
+    desktopJobs.set(value.jobId, { ...route, binding: Object.fromEntries(desktopScopeKeys.map(key => [key, value[key]])) });
     if (desktopRegistry) {
-      try { await desktopRegistry.register({ ...desktopRoute(args), jobId: value.jobId }); }
+      try { await desktopRegistry.register({ ...route, jobId: value.jobId }); }
       catch { return { ...value, monitorWarning: 'The task response is retained, but its durable monitor route could not be registered. Query the original job status; do not resend the task.' }; }
     }
   }
@@ -318,7 +312,6 @@ rl.on('line', line => {
   if (workspace.receive(message)) return;
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return;
   if (message.id !== undefined && typeof message.id !== 'string' && !Number.isSafeInteger(message.id)) return;
-  if (message.method === 'notifications/initialized') return;
   if (message.method === 'notifications/cancelled') {
     const requestId = message.params?.requestId;
     if (requestId !== undefined) activeRequests.get(`${typeof requestId}:${requestId}`)?.abort();
@@ -329,8 +322,7 @@ rl.on('line', line => {
   if (activeRequests.has(wireKey)) { output.write(`${failureResponse(message.id, error('Request id already active', 'DUPLICATE_REQUEST'))}\n`); return; }
   (async () => {
     const controller = new AbortController();
-    const requestKey = wireKey;
-    if (requestKey) activeRequests.set(requestKey, controller);
+    activeRequests.set(wireKey, controller);
     try {
       let result;
       if (message.method === 'initialize') result = { protocolVersion: message.params?.protocolVersion ?? PROTOCOL_VERSION, capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'collaboration-mcp', title: 'Agent Collaboration', version: SERVER_VERSION }, instructions: standalone ? standaloneInstructions('codex') : senderInstructions + ' Users can simply ask to use Codex to review a project or use DSH to change a feature. Persistent conversation is the default; never require tool names or internal session/request/job handles in normal user prompts. Infer reuse versus a new persistent conversation from project and task context: reuse related follow-ups, isolate genuinely independent work. Manage identifiers internally. Never create a replacement session to bypass busy, timeout or unknown results; inspect the original first. For ordinary DSH delegation prefer delegate_to_dsh using native ACP under an explicit operator policy. Supply the actual current Antigravity project absolute cwd on every call, not the MCP process cwd. V2 can follow per-task workspaces under the operator-approved rule and accepts an optional permissionMode from its approved native presets. Use dsh_session ensure/config to discover real model options and configure model/effort/permissions while idle; existing history is allowed and defaults apply only to new sessions. Native permission changes use the local same-Host control extension, not standard ACP set_config. Existing DSH installation/configuration can be reused without copying credentials; a separate home and a fixed project list are not mandatory. If ACP operator policy is missing, request that setup rather than silently falling back. Only when the user explicitly requests an existing desktop conversation use the known authorized desktop pairing or ready child; create only under a valid owner creation grant and wait for ready. No self-authorization, renewal or takeover; never read bearer credentials into model context. Shared monitors cover authorized native ACP and desktop tasks using stable identities and public events. Recorded routes survive reconnect but every external desktop read revalidates its original grant; visibility is not execution authority. agy- is only a namespace, never proof of caller identity.' };
@@ -345,9 +337,7 @@ rl.on('line', line => {
         try {
           const name = message.params?.name;
           const hostSessionId = message.params?._meta?.['antigravity.google/conversation_id'];
-          if (standalone) {
-            if (!directTools.some(t => t.name === name)) throw error('Unsupported tool', 'METHOD_NOT_FOUND');
-          }
+          if (standalone && !directTools.some(t => t.name === name)) throw error('Unsupported tool', 'METHOD_NOT_FOUND');
           controller.signal.throwIfAborted();
           const data = projectTools.some(t => t.name === name) ? await queryAccess('antigravity', name, message.params?.arguments ?? {}, { native, service, projectAccess, standalone, signal:controller.signal })
             : name === 'codex_models' ? await codexModels(message.params?.arguments ?? {}, controller.signal)
@@ -368,11 +358,10 @@ rl.on('line', line => {
           result = monitorNames.has(message.params?.name) ? monitorErrorResult(e)
             : { content: [{ type: 'text', text: JSON.stringify({ error: e.message, code: e.code, details: e.details ?? null }) }], isError: true };
         }
-      } else if (message.id !== undefined) throw error(`Unsupported method: ${message.method}`, 'METHOD_NOT_FOUND');
-      else return;
-      if (message.id !== undefined) output.write(`${response(message.id, result)}\n`);
-    } catch (e) { if (message.id !== undefined) output.write(`${failureResponse(message.id, e)}\n`); }
-    finally { if (requestKey) activeRequests.delete(requestKey); }
+      } else throw error(`Unsupported method: ${message.method}`, 'METHOD_NOT_FOUND');
+      output.write(`${response(message.id, result)}\n`);
+    } catch (e) { output.write(`${failureResponse(message.id, e)}\n`); }
+    finally { activeRequests.delete(wireKey); }
   })();
 });
 return { close: async () => { rl.close(); if (servicePromise) await (await servicePromise).close(); if (nativePromise) await (await nativePromise).dispose(); } };

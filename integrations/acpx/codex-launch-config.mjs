@@ -1,6 +1,6 @@
 // Pure configuration transform: importing this module never starts an adapter
 // and never reads or changes process.env, native login, or user configuration.
-export function configureCodexLaunch(value = {}) {
+export function configureCodexLaunch(value = '') {
   const configured = typeof value === 'string' ? JSON.parse(value || '{}') : value;
   const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   if (!object(configured)) throw new TypeError('CODEX_CONFIG must be a JSON object');

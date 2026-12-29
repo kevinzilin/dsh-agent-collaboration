@@ -24,9 +24,7 @@ import { bridgeError } from './grants.mjs?bridge-cdx1';
  *   requestId only, acceptance is inbox insertion NOT completion.
  * dsh-api-session-controller/README.md:34 raw tool/result fields pass unchanged.
  * dsh-llm/src/assistant-stream.ts:19-44 compact records include private reasoning.
- * Thus consumeInternalFollow is trusted Host-only raw input for a future public
- * projection. Never serialize its frames to HTTP/MCP. status/events/result stay
- * BRIDGE_UNAVAILABLE until a persisted grant/job binding and projection exist.
+ * Never serialize raw consumeInternalFollow frames to HTTP/MCP.
  * TypeScript users must declare PrincipalMap['collab-bridge']; JS needs no SDK.
  */
 export const PRINCIPAL_KIND = 'collab-bridge';
@@ -166,7 +164,7 @@ export function createDesktopAdapter({ ctx, grants, clock = Date.now, setTimer =
      * authority; it does NOT mutate the registry. Caller revokes registry first.
      * No owner liveness needed; never expose as an RPC endpoint or agent tool.
      */
-    async retireGrant(grantId) { await retire(grantId); },
+    retireGrant: retire,
     /** Host-only: revoke registry grant and stop every active call/stream for its Peer. */
     async revoke(ownerPeer, grantId) { requireOwner(ownerPeer); const result = grants.revoke({ owner: true }, grantId); await retire(grantId); return result; },
     async dispose() {

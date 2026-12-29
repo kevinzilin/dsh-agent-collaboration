@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
@@ -29,9 +30,14 @@ function parse(bytes) {
 // Admission publishes the first record atomically. A later corrupt line cannot
 // transfer its lease. Without a readable admission, never infer owner death.
 async function damagedJob(filePath, jobId, isAlive) {
-  const bytes = await readFile(filePath, 'utf8');
-  const end = bytes.indexOf('\n');
-  const first = end > 0 && parse(bytes.slice(0, end))?.job;
+  // Allow JSON escaping of a 1 MiB prompt plus the admission envelope.
+  const maxAdmissionBytes = (6 + 1) * 1024 * 1024;
+  let line = '', first;
+  for await (const chunk of createReadStream(filePath, { encoding: 'utf8', end: maxAdmissionBytes - 1 })) {
+    const end = chunk.indexOf('\n');
+    if (end >= 0) { first = parse(line + chunk.slice(0, end))?.job; break; }
+    line += chunk;
+  }
   const job = first?.jobId === jobId && first.state === 'accepted' ? first : null;
   return { kind: 'collab-job', jobId, filePath, state: 'corrupt', blockingReason: 'corrupt',
     channelId: text(job?.channelId), backend: text(job?.backend), cwd: text(job?.cwd), session: text(job?.session),

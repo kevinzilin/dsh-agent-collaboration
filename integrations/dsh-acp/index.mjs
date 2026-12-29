@@ -24,14 +24,20 @@ const exact = (input, keys) => { if (!input || typeof input !== 'object' || Obje
 const selectionKey = x => JSON.stringify([x.model, x.reasoningEffort ?? null]);
 const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const choices = option => (option?.options ?? []).flatMap(x => Array.isArray(x.options) ? x.options : [x]).map(x => x.value);
-function optionsState(value) {
-  const options = value?.configOptions;
-  if (!Array.isArray(options) || options.length > 32 || options.some(x => !x || typeof x.id !== 'string' || x.type !== 'select' || typeof x.currentValue !== 'string' || !Array.isArray(x.options) || x.options.some(y => !y || (Array.isArray(y.options) ? y.options.some(z => !z || typeof z.value !== 'string') : typeof y.value !== 'string'))) || !options.some(x => x.id === 'model' && x.type === 'select')) throw fault('DSH_ACP_CONFIG_INVALID', 'Complete model configuration state required.');
+function optionsState(raw) {
+  if (!Array.isArray(raw) || raw.length > 32) throw fault('DSH_ACP_CONFIG_INVALID', 'Bounded configuration state required.');
+  const options = raw.filter(x => x?.id === 'model' || x?.id === 'reasoning_effort');
+  if (!options.some(x => x.id === 'model') || options.some(x => x.type !== 'select' || typeof x.currentValue !== 'string' ||
+      !Array.isArray(x.options) || x.options.some(y => Array.isArray(y?.options)
+        ? y.options.some(z => typeof z?.value !== 'string') : typeof y?.value !== 'string'))) {
+    throw fault('DSH_ACP_CONFIG_INVALID', 'Complete model configuration state required.');
+  }
   if (new Set(options.map(x => x.id)).size !== options.length) throw fault('DSH_ACP_CONFIG_INVALID', 'Ambiguous native configuration option IDs.');
   return structuredClone(options);
 }
 function current(options) {
-  return { model: options.find(x => x.id === 'model')?.currentValue, ...(options.find(x => x.id === 'reasoning_effort') ? { reasoningEffort: options.find(x => x.id === 'reasoning_effort').currentValue } : {}) };
+  const effort = options.find(x => x.id === 'reasoning_effort');
+  return { model: options.find(x => x.id === 'model').currentValue, ...(effort && { reasoningEffort: effort.currentValue }) };
 }
 function validatePolicy(value) {
   if (!value) throw fault('DSH_ACP_CONFIG_REQUIRED', 'An operator-owned DSH ACP deployment policy is required; no profile was started.');
@@ -267,15 +273,15 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
   // observations must never promote a different (even allowed) model/effort.
   function matchesSelection(options, selected) {
     return allowedSelection(selected) && selectionKey(current(options)) === selectionKey(selected) &&
-      options.filter(x => ['model', 'reasoning_effort'].includes(x.id)).every(x => choices(x).includes(x.currentValue));
+      options.every(x => choices(x).includes(x.currentValue));
   }
   function noteDrift(record) {
     record.selectionDrift = true;
     record.state = 'configuration_failed';
     record.configError = safeFailure(fault('DSH_ACP_CONFIGURATION_MISMATCH', 'Native selection differs from the confirmed session selection.'));
   }
-  async function saveOptions(id, record, response, observeOnly = false) {
-    record.configOptions = optionsState(response);
+  async function saveOptions(id, record, options, observeOnly = false) {
+    record.configOptions = options;
     if (!observeOnly) record.selection = current(record.configOptions);
     else if (!matchesSelection(record.configOptions, record.selection)) noteDrift(record);
     record.configRevision = (record.configRevision ?? 0) + 1;
@@ -293,32 +299,32 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
         throw fault('DSH_ACP_CONTROL_UNKNOWN', 'Native option acknowledgement is unconfirmed.');
       throw error;
     }
-    const actual = current(optionsState(response));
+    const options = optionsState(response?.configOptions), actual = current(options);
     // The model setter may legitimately reset effort until the next setter.
     // A different model or a wrong final pair is not a confirmed selection.
     if (actual.model !== selected.model || (configId === 'reasoning_effort' && selectionKey(actual) !== selectionKey(selected))) {
       noteDrift(record);
-      await saveOptions(id, record, response, true);
+      await saveOptions(id, record, options, true);
       throw fault('DSH_ACP_CONFIGURATION_MISMATCH', 'The native response does not confirm the requested selection.');
     }
     // A model setter may reset effort. Until the whole requested pair is
     // verified, persist only the observation, never promote that intermediate
     // pair to the confirmed selection or permit a permission-only recovery.
     if (v2) {
-      record.configOptions = optionsState(response);
+      record.configOptions = options;
       record.configRevision = (record.configRevision ?? 0) + 1;
       record.selectionDrift = true;
       await persist(id.key, record);
-    } else await saveOptions(id, record, response);
+    } else await saveOptions(id, record, options);
   }
   function cachedOptions(c, record) {
-    return optionsState({ configOptions: c.configuration(record.nativeSessionId) });
+    return optionsState(c.configuration(record.nativeSessionId));
   }
   async function observeCache(id, record, c) {
     let options;
     try { options = cachedOptions(c, record); }
     catch (error) { noteDrift(record); throw await configurationFailure(id, record, error); }
-    if (digest(options) !== digest(record.configOptions)) await saveOptions(id, record, { configOptions: options }, true);
+    if (digest(options) !== digest(record.configOptions)) await saveOptions(id, record, options, true);
   }
   // Synchronous: no await between reading the latest native cache and writing
   // session/prompt. A control/get RPC can itself deliver config_option_update.
@@ -388,7 +394,7 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
         if (typeof result?.sessionId !== 'string' || !result.sessionId) throw fault('DSH_ACP_PROTOCOL_ERROR', 'Native session identity missing.');
         record.nativeSessionId = result.sessionId;
         if (v2) record.selectionDrift = true; // A native default is not yet an approved pair.
-        await saveOptions(id, record, result);
+        await saveOptions(id, record, optionsState(result.configOptions));
       } catch (error) { throw await unresolvedNativeFailure(id, record, error); }
       sessions.set(id.key, { nativeSessionId: record.nativeSessionId, revision: 0 });
       if (v2) await controlRecord(id, record, 'bind');
@@ -403,12 +409,12 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
     catch (error) { throw await unresolvedNativeFailure(id, record, error); }
     try {
       if (!result || (result.sessionId !== undefined && result.sessionId !== record.nativeSessionId)) throw fault('DSH_ACP_SESSION_MISMATCH', 'Resume returned a different native identity.');
-      await saveOptions(id, record, result, true);
+      await saveOptions(id, record, optionsState(result.configOptions), true);
     } catch (error) { throw await unresolvedNativeFailure(id, record, error); }
     sessions.set(id.key, { nativeSessionId: record.nativeSessionId, revision: 0 });
     if (v2) await confirmPermission(id, record, previousPermission, 'bind');
     await observeCache(id, record, c);
-    record.state = record.selectionDrift || ['configuration_failed', 'configuring'].includes(previousState) ? 'configuration_failed' : 'idle';
+    record.state = record.selectionDrift || previousState === 'configuration_failed' ? 'configuration_failed' : 'idle';
     await persist(id.key, record); return record;
   }
   async function confirmAdmission(id, record) {
@@ -538,7 +544,7 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
       return lock(input, async (id, record) => {
         await checkAdmission(id, record);
         const r = await ensureRecord(id, record);
-        return { ...visible(r), allowedSelections: structuredClone(config.allowedSelections), defaultSelection: structuredClone(config.defaultSelection), configOptions: r.configOptions.filter(x => ['model', 'reasoning_effort'].includes(x.id)).map(x => ({ id: x.id, type: 'select', currentValue: x.currentValue, values: choices(x).filter(v => x.id === 'model' ? config.allowedSelections.some(s => s.model === v) : config.allowedSelections.some(s => s.model === r.selection.model && s.reasoningEffort === v)) })) };
+        return { ...visible(r), allowedSelections: structuredClone(config.allowedSelections), defaultSelection: structuredClone(config.defaultSelection), configOptions: r.configOptions.map(x => ({ id: x.id, type: 'select', currentValue: x.currentValue, values: choices(x).filter(v => x.id === 'model' ? config.allowedSelections.some(s => s.model === v) : config.allowedSelections.some(s => s.model === r.selection.model && s.reasoningEffort === v)) })) };
       });
     },
     async configure(input) {

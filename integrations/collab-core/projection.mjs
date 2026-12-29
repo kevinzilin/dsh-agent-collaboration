@@ -1,18 +1,12 @@
-import { redactText } from './stream-redaction.mjs';
+import { redactText as publicText } from './stream-redaction.mjs';
 import { publicWorkspaceHealth } from './observation-details.mjs';
 import { turnCause, ERROR_CODES, TASK_FAILURE_CODES, CONFIGURATION_FAILURE_CODES, CONFIGURATION_CAUSE_CODES, CONFIGURATION_PHASES } from './error-codes.mjs';
-export { ERROR_CODES, CONFIGURATION_CAUSE_CODES, CONFIGURATION_PHASES };
+export { publicText, ERROR_CODES, CONFIGURATION_CAUSE_CODES, CONFIGURATION_PHASES };
 // Public projection is deny-by-default; it is not a general-purpose DLP system.
 const TEXT_LIMIT = 1024 * 1024;
 const safeId = value => typeof value === 'string' && /^[\w.:-]{1,160}$/.test(value) ? value : undefined;
 const statuses = new Set(['pending', 'in_progress', 'completed', 'failed', 'cancelled']);
-const toolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);
-export function publicText(value) {
-  if (typeof value !== 'string') return undefined;
-  // Defense in depth for common credential formats; arbitrary secrets in public
-  // natural language cannot be identified reliably. Never accept raw/env/auth blobs.
-  return redactText(value);
-}
+const toolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'fetch', 'switch_mode', 'other']);
 // Native identifiers only. Never serialize a provider route, config option or
 // permission object, even when the adapter passes its full live selection.
 export function publicSelection(value) {
@@ -72,12 +66,11 @@ export function projectEvent(event) {
   if (native || canonical) {
     const source = canonical ? event.payload : event;
     const toolCallId = safeId(event.toolCallId);
-    if (!source || !toolCallId) return null;
+    if (!source || source.kind === 'think' || !toolCallId) return null;
     const payload = {};
     if (statuses.has(source.status)) payload.status = source.status;
-    if (toolKinds.has(source.kind) && source.kind !== 'think') payload.toolKind = source.kind;
+    if (toolKinds.has(source.kind)) payload.toolKind = source.kind;
     if (Number.isInteger(source.exitCode) && source.exitCode >= -255 && source.exitCode <= 255) payload.exitCode = source.exitCode;
-    if (source.kind === 'think') return null;
     const update = event.type === 'tool_call_update' || event.tag === 'tool_call_update';
     const nativeKind = source.status === 'completed' ? 'tool.completed' : source.status === 'failed' ? 'tool.failed' : update ? 'tool.updated' : 'tool.started';
     return { kind: canonical ? event.kind : nativeKind, role: 'assistant', toolCallId, payload };
@@ -128,13 +121,13 @@ export function taskFailureCode(output) {
   const answers = [output.text, output.answer].filter(value => value != null);
   if (answers.length && answers.every(value => typeof value === 'string' && !value.trim())) return output.taskFailure;
 }
-const configurationCauses = new Set(CONFIGURATION_CAUSE_CODES);
-const configurationPhases = new Set(CONFIGURATION_PHASES);
+export const isConfigurationCause = code => CONFIGURATION_CAUSE_CODES.includes(code);
+export const isConfigurationPhase = phase => CONFIGURATION_PHASES.includes(phase);
 const configurationAcknowledgements = Object.freeze(['model', 'reasoning_effort']);
 export function publicConfigurationFailureDetails(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || !configurationPhases.has(value.phase)) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !isConfigurationPhase(value.phase)) return undefined;
   return {
-    causeCode: configurationCauses.has(value.causeCode) ? value.causeCode : 'UNKNOWN',
+    causeCode: isConfigurationCause(value.causeCode) ? value.causeCode : 'UNKNOWN',
     phase: value.phase,
     acknowledged: configurationAcknowledgements.filter(key => Array.isArray(value.acknowledged) && value.acknowledged.includes(key)),
   };
@@ -142,7 +135,7 @@ export function publicConfigurationFailureDetails(value) {
 export function validConfigurationFailureDetails(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === 3 && Object.keys(value).every(key => ['causeCode', 'phase', 'acknowledged'].includes(key)) &&
-    configurationCauses.has(value.causeCode) && configurationPhases.has(value.phase) &&
+    isConfigurationCause(value.causeCode) && isConfigurationPhase(value.phase) &&
     Array.isArray(value.acknowledged) && value.acknowledged.length <= configurationAcknowledgements.length &&
     value.acknowledged.every(key => configurationAcknowledgements.includes(key)) && new Set(value.acknowledged).size === value.acknowledged.length;
 }

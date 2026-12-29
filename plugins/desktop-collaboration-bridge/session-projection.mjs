@@ -27,7 +27,6 @@ import { publicText } from '../../integrations/collab-core/projection.mjs?bridge
 const publicBounded = text => { const clean = publicText(text); return { text: clean.slice(0, MAX_TEXT), truncated: clean.length > MAX_TEXT, hasText: !!clean.trim() }; };
 const obj = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-const str = value => typeof value === 'string' ? value : '';
 const MAX_TEXT = 100000, MAX_RECORDS = 10000;
 const safeId = value => typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : null;
 // Explicit log-only producers in the installed 0.3.0-rc.1 sources:
@@ -191,7 +190,6 @@ export function createSessionProjection({ requestId, grantId, clientId }) {
       emit(removal, `job.${state}`, 'system', { state });
     }
     if (attribution.status === 'ambiguous' || gaps.has('window-limit')) state = 'unknown';
-    if (gap && state === 'completed') state = 'unknown';
     // A shared turn cannot establish which output answers this external request.
     // Suppress its assistant/tool content rather than disclose another input's answer.
     const safeEvents = attribution.mixed || attribution.status === 'ambiguous' || gaps.has('unknown-user-source') ? events.filter(event => event.actor.role !== 'assistant') : events;

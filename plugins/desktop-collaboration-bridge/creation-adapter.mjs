@@ -1,3 +1,5 @@
+import { sameModel, validModel } from './protocol.mjs?bridge-cdx1';
+import { validCreationModel } from './creation-grants.mjs?bridge-cdx1';
 import { bridgeError } from './grants.mjs?bridge-cdx1';
 
 // Host-only adapter for installed DSH 0.3.0-rc.1. No import from ASAR in Node tests.
@@ -49,10 +51,9 @@ const fail = (code, message = code) => bridgeError(code, message);
 const identity = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(value);
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const route = value => {
-  if (!plain(value) || Object.keys(value).some(k => !['provider', 'model', 'reasoningEffort'].includes(k)) || ![value.provider, value.model].every(v => typeof v === 'string' && v.length > 0 && v.length < 256) || (value.reasoningEffort !== undefined && (typeof value.reasoningEffort !== 'string' || !value.reasoningEffort || value.reasoningEffort.length > 128))) throw fail('MODEL_UNAVAILABLE');
+  if (!validModel(value)) throw fail('MODEL_UNAVAILABLE');
   return { provider: value.provider, model: value.model, ...(value.reasoningEffort === undefined ? {} : { reasoningEffort: value.reasoningEffort }) };
 };
-const sameModel = (a, b) => a?.provider === b?.provider && a?.model === b?.model && a?.reasoningEffort === b?.reasoningEffort;
 const samePolicy = (a, b) => ['grantId', 'hostInstanceId', 'clientId', 'workspaceId', 'workspacePath', 'agentPreset', 'sandboxMode', 'approvalPolicy', 'expiresAt'].every(k => a?.[k] === b?.[k]) && JSON.stringify(a?.allowedTools) === JSON.stringify(b?.allowedTools) && JSON.stringify(a?.models) === JSON.stringify(b?.models);
 
 /** lookupCreation is a synchronous, Host-owned durable-ledger mirror. It keeps
@@ -64,16 +65,14 @@ export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, set
   if (required.some(fn => typeof fn !== 'function')) throw fail('CREATION_UNAVAILABLE', 'Required safe creation services are unavailable.');
   const initialized = new WeakMap(), operations = new Set(), locks = new Map(), inNativeCreate = new Map(), quarantined = new Set();
   let disposed = false;
-  const recordFor = id => lookupCreation(id);
-  const managed = id => typeof id === 'string' && (quarantined.has(id) || id.startsWith(CREATED_SESSION_PREFIX) || recordFor(id) !== undefined && recordFor(id) !== null);
+  const managed = (id, record) => typeof id === 'string' && (quarantined.has(id) || id.startsWith(CREATED_SESSION_PREFIX) || record != null);
   const checkSignal = signal => { if (disposed) throw fail('CREATION_UNAVAILABLE'); signal?.throwIfAborted(); };
-  function validatePolicy(grant) {
+  function validatePolicy(grant, checkModel = validModel) {
     if (!plain(grant) || !identity(grant.grantId) || !identity(grant.workspaceId) || typeof grant.workspacePath !== 'string' || !grant.workspacePath || grant.workspacePath.includes('\0') || !identity(grant.agentPreset) || !['read-only', 'workspace-write'].includes(grant.sandboxMode) || !['never', 'ask'].includes(grant.approvalPolicy) || !Array.isArray(grant.allowedTools) || grant.allowedTools.some(t => !ceiling.has(t)) || new Set(grant.allowedTools).size !== grant.allowedTools.length || !Array.isArray(grant.models) || !grant.models.length || !Number.isFinite(grant.expiresAt)) throw fail('CREATION_POLICY_INVALID');
-    grant.models.forEach(route);
+    if (!grant.models.every(checkModel)) throw fail('MODEL_UNAVAILABLE');
   }
-  function validRecord(id, grant, { ready = true, active = true } = {}) {
-    const record = recordFor(id);
-    if (!record || !samePolicy(record.grant, grant) || (record.sessionId ?? record.candidateSessionId) !== id || (ready && record.state !== 'ready') || (active && (record.active !== true || grant.expiresAt <= clock()))) throw fail('GRANT_SCOPE_MISMATCH');
+  function validRecord(id, grant, { ready = true, record = lookupCreation(id) } = {}) {
+    if (!record || !samePolicy(record.grant, grant) || (record.sessionId ?? record.candidateSessionId) !== id || (ready && record.state !== 'ready') || record.active !== true || grant.expiresAt <= clock()) throw fail('GRANT_SCOPE_MISMATCH');
     validatePolicy(record.grant);
     return record;
   }
@@ -89,45 +88,43 @@ export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, set
     const pin = initialized.get(agent);
     if (!pin || pin.invalid || !samePolicy(pin.grant, record.grant) || policy.mode !== record.grant.sandboxMode || policy.workspaceRoot !== record.grant.workspacePath || (policy.additionalWritableRoots?.length ?? 0) > 0) throw fail('CREATION_POLICY_CHANGED');
   }
-  function permittedStep(agent, model) {
+  function permittedStep(agent, model, record) {
     if (disposed || quarantined.has(agent.id)) return false;
     try {
-      const record = recordFor(agent.id);
-      validRecord(agent.id, record?.grant);
-      assertPinned(agent, record);
-      if (!record.grant.models.some(choice => sameModel(choice, model ?? agent.model.current()))) return false;
-      return true;
+      const current = validRecord(agent.id, initialized.get(agent)?.grant, { record });
+      assertPinned(agent, current);
+      const selected = model ?? agent.model.current();
+      return validModel(selected) && current.grant.models.some(choice => sameModel(choice, selected));
     } catch { return false; }
   }
-  function install(agent) {
+  function install(agent, record = lookupCreation(agent.id)) {
     // Controller can mint another ID on a naming conflict. Reject publication
     // of an unexpected same-workspace create while provisioning. A concurrent
     // owner create may also be rejected; safe failure beats an unpinned Agent.
-    if (!managed(agent.id) && [...inNativeCreate.values()].some(r => r.grant.workspacePath === agent.session.header.cwd)) {
+    if (!managed(agent.id, record)) {
+      if (![...inNativeCreate.values()].some(r => r.grant.workspacePath === agent.session.header.cwd)) return;
       quarantined.add(agent.id);
       throw fail('CREATION_ID_CHANGED');
     }
-    if (!managed(agent.id)) return;
-    const record = recordFor(agent.id);
     if (!record) throw fail('CREATION_RECORD_MISSING');
-    validatePolicy(record.grant);
+    const inactive = record.active !== true || record.grant.expiresAt <= clock();
+    validatePolicy(record.grant, inactive ? validCreationModel : validModel);
     placement(agent, record);
     if (!isNativeCreationPreset(ctx, record.grant.agentPreset, agent.ctx)) throw fail('CREATION_EXECUTOR_UNSUPPORTED');
     if (initialized.has(agent)) return;
     // A reloaded Host registry never revives old grants. Surviving Agents retain
     // their exact-scope executor and old fail-closed guards; do not register a
     // second executor. Add fresh deny guards even if this is a rehydrated Agent.
-    if (record.active !== true || record.grant.expiresAt <= clock()) {
+    if (inactive) {
       if (!agent.ctx?.on || !agent.ctx?.tools?.guard) throw fail('CREATION_UNAVAILABLE');
-      const state = { grant: structuredClone(record.grant), invalid: true, disposers: [] };
-      initialized.set(agent, state);
-      state.disposers.push(agent.ctx.on('agent/pre-step', async () => ({ kind: 'reject' }), { prepend: true }));
-      state.disposers.push(agent.ctx.tools.guard(() => 'Desktop collaboration authorization is inactive.'));
+      initialized.set(agent, { grant: structuredClone(record.grant), invalid: true });
+      agent.ctx.on('agent/pre-step', async () => ({ kind: 'reject' }), { prepend: true });
+      agent.ctx.tools.guard(() => 'Desktop collaboration authorization is inactive.');
       return;
     }
     if (!agent.ctx?.on || !agent.ctx?.tools?.setRoot || !agent.ctx?.tools?.restrict || !agent.ctx?.tools?.guard || !agent.model?.select || !agent.model?.current || !agent.runMaintenance) throw fail('CREATION_UNAVAILABLE');
     if (!record.grant.allowedTools.every(name => shellSupported(ctx, name))) throw fail('CREATION_UNCONFINED_SHELL');
-    const state = { grant: structuredClone(record.grant), invalid: false, disposers: [] };
+    const state = { grant: structuredClone(record.grant), invalid: false };
     initialized.set(agent, state);
     try {
       // Public exact-scope root selection overrides any inherited Host/preset
@@ -135,20 +132,20 @@ export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, set
       // The root comes only from the Host's installed official native module.
       const root = createNativeRoot(agent.ctx);
       if (!root || typeof root.get !== 'function' || typeof root.getAll !== 'function') throw fail('CREATION_EXECUTOR_UNSUPPORTED');
-      state.disposers.push(agent.ctx.tools.setRoot(root));
+      agent.ctx.tools.setRoot(root);
       // Global allow names must exist in the restrictable registry. A scoped
       // or missing name fails closed rather than silently widening the mask.
-      state.disposers.push(agent.ctx.on('agent/pre-step', async ({ agent: current, modelSelection }, next) => {
+      agent.ctx.on('agent/pre-step', async ({ agent: current, modelSelection }, next) => {
         if (current !== agent || !permittedStep(agent, modelSelection)) return { kind: 'reject' };
         const result = await next();
         return permittedStep(agent, modelSelection) ? result : { kind: 'reject' };
-      }, { prepend: true }));
-      state.disposers.push(agent.ctx.tools.restrict({ allow: [...record.grant.allowedTools] }));
-      state.disposers.push(agent.ctx.tools.guard(exec => {
+      }, { prepend: true });
+      agent.ctx.tools.restrict({ allow: [...record.grant.allowedTools] });
+      agent.ctx.tools.guard(exec => {
         if (disposed || exec.agent !== agent || !permittedStep(agent) || !record.grant.allowedTools.includes(exec.name)) return 'Desktop collaboration scope denies this tool.';
         if (plain(exec.arguments) && Object.hasOwn(exec.arguments, 'sandbox_permissions')) return 'Desktop collaboration cannot escalate sandbox permissions.';
         return undefined;
-      }));
+      });
       setSandboxMode(agent.session, record.grant.sandboxMode);
       setApprovalPolicy(agent.session, record.grant.approvalPolicy);
       assertPinned(agent, record);
@@ -157,8 +154,9 @@ export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, set
   // Registered before any create. Rehydrated managed IDs are also pinned; a
   // missing durable record is never mistaken for an ordinary owner Session.
   const removePreStep = ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
-    if (!managed(agent.id)) return next();
-    if (!permittedStep(agent, modelSelection)) return { kind: 'reject' };
+    const record = lookupCreation(agent.id);
+    if (!managed(agent.id, record)) return next();
+    if (!record || !permittedStep(agent, modelSelection, record)) return { kind: 'reject' };
     const result = await next();
     return permittedStep(agent, modelSelection) ? result : { kind: 'reject' };
   }, { prepend: true });
@@ -211,10 +209,10 @@ export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, set
       try { result = await ctx.sessionController.create({ workspaceId: grant.workspaceId, sessionId: candidateSessionId, agentPreset: grant.agentPreset }); }
       finally { inNativeCreate.delete(candidateSessionId); }
       if (result?.sessionId !== candidateSessionId) throw fail('CREATION_ID_CHANGED', 'Native create returned another identity; reconciliation is required.');
-      checkSignal(signal); validRecord(candidateSessionId, grant, { ready: false });
+      checkSignal(signal); const created = validRecord(candidateSessionId, grant, { ready: false });
       const agent = ctx.agents.get(candidateSessionId);
-      if (!agent) throw fail('CREATION_UNAVAILABLE');
-      install(agent); assertPinned(agent, record);
+      if (!agent || agent.id !== candidateSessionId) throw fail('CREATION_UNAVAILABLE');
+      install(agent, created); assertPinned(agent, created);
       if (!workspace.sessionIds?.includes(candidateSessionId)) throw fail('CREATION_WORKSPACE_UNBOUND');
       await agent.runMaintenance(async maintenanceSignal => {
         checkSignal(signal); maintenanceSignal.throwIfAborted();

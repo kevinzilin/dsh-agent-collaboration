@@ -21,10 +21,25 @@ test('private control request settles and discards raw native error messages', a
   await assert.rejects(client.request('configure', {}), e => e.code === 'DSH_ACP_CONTROL_DENIED' && !e.message.includes('SECRET_RAW'));
   client.dispose();
 });
+test('private pipe accepts coalesced replies and rejects an oversized frame or unfinished tail', async () => {
+  for (const suffix of ['\n', '']) {
+    const stream = fixture(() => {}), client = createControlClient(stream);
+    const reply = id => JSON.stringify({ jsonrpc: '2.0', id, result: '界'.repeat(12000) });
+    const replies = [client.request('get', {}), client.request('get', {})];
+    const third = client.request('get', {});
+    stream.emit('data', reply(1) + '\n' + reply(2) + '\n' + reply(3).slice(0, -2));
+    assert.deepEqual((await Promise.all(replies)).map(x => x.length), [12000, 12000]);
+    stream.emit('data', '界'.repeat(10000) + '"}' + suffix);
+    await assert.rejects(third, { code: 'DSH_ACP_CONTROL_UNKNOWN' });
+    assert.equal(client.diagnostics().closed, true);
+    client.dispose();
+  }
+});
 test('control timeout becomes unknown and closes shared native connection without retry', async () => {
   let writes = 0, fatals = 0;
   const client = createControlClient(fixture(() => { writes++; }), { timeoutMs: 10, onFatal() { fatals++; } });
   await assert.rejects(client.request('configure', {}), { code: 'DSH_ACP_CONTROL_UNKNOWN' });
   await assert.rejects(client.request('configure', {}), { code: 'DSH_ACP_CONTROL_UNKNOWN' });
+  assert.equal(client.diagnostics().stopReason, 'timeout');
   assert.equal(writes, 1); assert.equal(fatals, 1); client.dispose();
 });

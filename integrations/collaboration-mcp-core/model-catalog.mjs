@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { optionValues, selectionOption } from './session-options.mjs';
 import { bindRuntimeModule } from './runtime-module.mjs';
 
-const catalogClient = await bindRuntimeModule(import('../../plugins/external-agent-routing/acp-client.js'), ['AcpClient', 'selectSession']);
+const catalogClient = await bindRuntimeModule(import('../../plugins/external-agent-routing/acp-client.js'), ['AcpClient', 'selectSessionState']);
 
 const fail = code => Object.assign(new Error(code), { code });
 export function choices(state) {
@@ -34,16 +34,10 @@ export async function withTemporarySession({ AcpClient, cwd, signal, timeoutMs =
 
 // Selecting a model here changes a temporary session only, with no prompts.
 export async function modelCatalog({ backend, cwd, model, signal }, argv) {
-  const { AcpClient, selectSession } = catalogClient();
-  return withTemporarySession({ AcpClient, cwd, signal }, argv, async (client, state) => {
-    if (model !== undefined) {
-      if (!choices(state).models.some(o => o.value === model)) throw fail('MODEL_UNSUPPORTED');
-      await selectSession({ rpc: async (...params) => {
-        const response = await client.rpc(...params);
-        state.configOptions = response.configOptions;
-        return response;
-      } }, state, { model });
-    }
+  const { AcpClient, selectSessionState } = catalogClient();
+  return withTemporarySession({ AcpClient, cwd, signal }, argv, async (client, session) => {
+    if (model !== undefined && !choices(session).models.some(o => o.value === model)) throw fail('MODEL_UNSUPPORTED');
+    const { state } = await selectSessionState(client, session, { model });
     const result = choices(state);
     if (!result.models.length) throw fail('CONFIGURATION_MISMATCH');
     return { backend, generationSent: false, ...result };

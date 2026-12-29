@@ -302,7 +302,7 @@ export function createStore(root, { readOnly = false } = {}) {
         if (stable && catalog.size < 16384) {
           const bytes = Buffer.byteLength(JSON.stringify(value));
           if (catalogBytes + bytes <= 16 * 1024 * 1024) {
-            catalog.set(id, { stamp, bytes, value: structuredClone(value) });
+            catalog.set(id, { stamp, bytes, value });
             catalogBytes += bytes;
           }
         }

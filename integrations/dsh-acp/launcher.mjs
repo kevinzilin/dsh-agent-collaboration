@@ -29,10 +29,10 @@ export function launchDsh(config, { platform = process.platform, findPowerShell 
     env.DSH_ACP_ALLOWED_PERMISSION_MODES = JSON.stringify(config.control.permissionModes);
   } else if (env.DSH_ACP_CONTROL_FD !== undefined || env.DSH_ACP_ALLOWED_PERMISSION_MODES !== undefined) throw fault('DSH_ACP_CONFIG_INVALID', 'Permission control requires the private launch channel.');
   const child = spawn(config.executable, config.args, { env, cwd: config.cwd, shell: false, windowsHide: true, stdio: config.control ? ['pipe', 'pipe', 'pipe', platform === 'win32' ? 'overlapped' : 'pipe'] : ['pipe', 'pipe', 'pipe'] });
-  // Count, but never retain raw stderr: it may contain credentials or thoughts.
-  let stderrBytes = 0;
-  child.stderr.on('data', chunk => { stderrBytes = Math.min(1024 * 1024, stderrBytes + chunk.length); });
-  return { child, diagnostics: () => ({ stderrObserved: stderrBytes > 0 }), async dispose() {
+  // Drain without retaining raw stderr: it may contain credentials or thoughts.
+  let stderrObserved = false;
+  child.stderr.on('data', chunk => { if (chunk.length) stderrObserved = true; });
+  return { child, diagnostics: () => ({ stderrObserved }), async dispose() {
     if (child.exitCode !== null || child.signalCode !== null) return;
     await new Promise((resolve, reject) => {
       let hardTimer;

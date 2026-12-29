@@ -694,6 +694,33 @@ for (const reconnect of [false, true]) for (const target of ['model', 'effort', 
   });
 }
 
+test('native extensions do not enter the ledger or become model configuration', async t => {
+  const extension = { id: 'custom', type: 'boolean', currentValue: true, metadata: 'PRIVATE' };
+  const flags = { newOverride: { configOptions: [extension, ...options()] }, setterOverride: [...options('model-a', 'high'), extension, extension] };
+  const x = await setup(t, flags);
+  const configured = await x.service.configure({ ...x.identity, reasoningEffort: 'high' });
+  const state = x.states.get(configured.nativeSessionId);
+  state.options.push({ id: 'other', type: 'range' });
+  const result = await x.service.getConfig(x.identity);
+  assert.equal(result.configRevision, configured.configRevision);
+  assert.deepEqual(result.configOptions.map(x => x.id), ['model', 'reasoning_effort']);
+  assert.equal((await x.send('extensions')).status, 'completed');
+  assert.doesNotMatch(JSON.stringify((await ledgerEntry(x)).value), /PRIVATE|custom|other/);
+});
+
+test('consumed options remain unique, typed and bounded despite extensions', async t => {
+  const x = await setup(t);
+  const original = await x.service.ensure(x.identity);
+  const state = x.states.get(original.nativeSessionId);
+  const [model, effort] = options();
+  for (const invalid of [[model, model], [model, effort, effort], [{ ...model, currentValue: 1 }, effort],
+    [model, { ...effort, type: 'boolean' }], [model, effort, ...Array(31).fill({ id: 'other' })]]) {
+    state.options = invalid;
+    await assert.rejects(x.service.getConfig(x.identity), { code: 'DSH_ACP_CONFIG_INVALID' });
+  }
+  assert.equal(x.calls.some(c => c.method === 'session/prompt'), false);
+});
+
 test('permission read race: check cached selection after final await and reserve rejected request', async t => {
   for (const changed of [options('model-b'), options('model-a', 'high'), options('outside'), undefined, [...options(), ...options()]]) {
     const flags = {}, x = await setup(t, flags); const original = await x.service.ensure(x.identity);
@@ -846,7 +873,7 @@ test('review after reconnect requires live read-only confirmation on the origina
 test('collab_access observes only a warm matching idle write session without RPC or ledger changes', async t => {
   const flags = {}, x = await setup(t, flags);
   const health = createWorkspaceHealth({
-    root: join(x.root, 'health'), caller: 'codex', policyHash: 'test', launch: x.config.launch,
+    caller: 'codex', policyHash: 'test', launch: x.config.launch,
     verifyPolicy: async () => {}, identity: async id => [id.cwd, 'grant'],
   });
   const create = () => x.create(x.config, { checkProjectMode: async () => {}, workspaceHealth: health });
@@ -862,6 +889,7 @@ test('collab_access observes only a warm matching idle write session without RPC
   const write = { ...id, permissionMode: 'workspace-write' };
   await service.configure(write);
   const result = await service.probe(id);
+  assert.deepEqual((await readdir(x.root)).sort(), ['ledger', 'project']);
   const count = x.calls.length, before = await ledgerEntry(x);
   assert.deepEqual(await read('task'), { ...result, cached: true });
   assert.equal((await read()).status, 'unchecked');
@@ -955,7 +983,7 @@ test('manual probe: coordinator errors cannot grant access or trigger a prompt',
     flags.check = () => { throw Object.assign(new Error('policy changed'), { code }); };
     await assert.rejects(x.service.probe(x.id), { code });
   }
-  flags.check = () => { throw Object.assign(new Error('store'), { code: 'WORKSPACE_HEALTH_STORE_UNAVAILABLE' }); };
+  flags.check = () => { throw Object.assign(new Error('probe'), { code: 'WORKSPACE_PROBE_FAILED' }); };
   assert.equal((await x.service.probe(x.id)).status, 'runtime-error');
   assert.equal((await x.service.status(x.id)).state, 'idle');
   assert.equal(x.methods().includes('session/prompt'), false);

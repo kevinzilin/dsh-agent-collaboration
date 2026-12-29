@@ -328,10 +328,14 @@ test('busy driver, maintenance, queued input, children, diagnostics and backgrou
 });
 
 test('post-mutation flush and readback failures return UNKNOWN, never a false rollback', async () => {
-  for (const change of [f => { f.ctx.sessions.flush = async () => { throw new Error('disk'); }; }, f => { f.ctx.permissionPresets.current = () => 'workspace-write'; }]) {
+  for (const [change, expectedMode] of [
+    [f => { f.ctx.sessions.flush = async () => { throw new Error('disk'); }; }, 'read-only'],
+    [f => { f.ctx.permissionPresets.current = () => 'workspace-write'; }, 'read-only'],
+    [f => { f.ctx.sessions.flush = async () => { f.state.preset = f.state.mode = 'workspace-write'; }; }, 'workspace-write'],
+  ]) {
     const f = fixture(); await f.control.dispatch('bind', f.params); change(f);
     await assert.rejects(f.control.dispatch('configure', { ...f.params, permissionMode: 'read-only' }), code('UNKNOWN'));
-    assert.equal(f.state.mode, 'read-only'); assert.equal(f.state.writes, 1);
+    assert.equal(f.state.mode, expectedMode); assert.equal(f.state.writes, 1);
   }
 });
 

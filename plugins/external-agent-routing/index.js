@@ -9,7 +9,7 @@ import { codexReadOnlyInstructions, withAccessGuidance } from '../../integration
 
 const clientModule = import('./acp-client.js');
 const taskClient = await bindRuntimeModule(clientModule, ['openSession', 'prepareTaskSession', 'disposeClient']);
-const catalogClient = await bindRuntimeModule(clientModule, ['openSession', 'selectSession', 'catalog', 'disposeClient']);
+const catalogClient = await bindRuntimeModule(clientModule, ['openSession', 'selectSessionState', 'catalog', 'disposeClient']);
 
 export const name = 'external-agent-routing';
 export const inject = ['tools', 'subagents', 'subprocess', 'workingDirectory'];
@@ -40,7 +40,6 @@ export function registerRouting(ctx, config, { defineTool, subprocessRunHandle }
   const specs = resolveBackendSpecs(config);
   for (const backend of ['codex', 'antigravity']) {
     const spec = specs[backend];
-    if (!spec || typeof spec.command !== 'string' || !Array.isArray(spec.args)) throw new Error(`Missing backend: ${backend}`);
     const providerName = `local-external-routing-${backend}`;
     ctx.subagents.registerProvider({
       name: providerName,
@@ -69,8 +68,7 @@ export function registerRouting(ctx, config, { defineTool, subprocessRunHandle }
           try { client.send({ method: 'session/cancel', params: { sessionId } }); } catch {}
           client.fail(new Error('ACP operation cancelled'));
         };
-        const onAbort = requestCancel;
-        request.signal.addEventListener('abort', onAbort, { once: true });
+        request.signal.addEventListener('abort', requestCancel, { once: true });
         const output = () => [{ type: 'text', text: `[${backend}: model=${selected.model ?? 'native-default'}, reasoning_effort=${selected.reasoning_effort ?? 'not-advertised'}]\n${text}` }];
         const result = (async () => {
           try {
@@ -86,7 +84,7 @@ export function registerRouting(ctx, config, { defineTool, subprocessRunHandle }
             return { stopReason: cancelled || request.signal.aborted ? 'aborted' : 'error', output: text ? output() : [], diagnostic: 'External ACP run failed; no model fallback or automatic retry was used.' };
           }
         })();
-        return subprocessRunHandle({ id: randomUUID(), result, signal: request.signal, onAbort, requestCancel, teardown: () => disposeClient(child, client) });
+        return subprocessRunHandle({ id: randomUUID(), result, signal: request.signal, onAbort: requestCancel, requestCancel, teardown: () => disposeClient(child, client) });
       },
     });
     ctx.tools.register(defineTool({
@@ -128,15 +126,12 @@ export function registerRouting(ctx, config, { defineTool, subprocessRunHandle }
     async execute(args, exec) {
       if (!exec.agent) throw new Error('Requires a calling agent');
       const { model } = modelOptions(args);
-      const { openSession, selectSession, catalog, disposeClient } = catalogClient();
+      const { openSession, selectSessionState, catalog, disposeClient } = catalogClient();
       const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal);
       const { child, client, session } = await openSession(s => ctx.subprocess.spawn(s), specs[args.backend], cwd, exec.signal);
       try {
-        let latest = session;
-        const originalRpc = client.rpc.bind(client);
-        client.rpc = async (...params) => { const value = await originalRpc(...params); if (value.configOptions) latest = { ...latest, configOptions: value.configOptions }; return value; };
-        const selected = await selectSession(client, session, { model });
-        return { backend: args.backend, generationSent: false, selected, ...catalog(latest) };
+        const { state, selected } = await selectSessionState(client, session, { model });
+        return { backend: args.backend, generationSent: false, selected, ...catalog(state) };
       } finally { await disposeClient(child, client); }
     },
   }));

@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { EventEmitter } from 'node:events';
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { createCollaborationService, createCollaborationReader } from '../collab-core/index.mjs';
 import { startCodexDshMcp } from './server.mjs';
 import { boundOperation, sendResult, workerFailure } from './antigravity-worker.mjs';
-import { dispatchAntigravity, workerEnv } from './antigravity.mjs';
+import { dispatchAntigravity, runAntigravity, workerEnv } from './antigravity.mjs';
 import { readOnlyInstructions } from '../collaboration-mcp-core/access.mjs';
 
 async function setup(t, overrides = {}) {
@@ -54,6 +55,18 @@ async function setup(t, overrides = {}) {
   }
   return { root, cwd, dir, connect, calls, adapter, request: { cwd, requestId: 'r1', prompt: 'inspect project', session: 'review' } };
 }
+
+test('Antigravity worker errors keep public operation codes across the parent boundary', async () => {
+  for (const code of ['SESSION_BUSY', 'CHANNEL_BUSY', 'MODEL_NOT_ALLOWED', 'CLEANUP_FAILED', 'PRIVATE']) {
+    const worker = new EventEmitter();
+    worker.stdout = new PassThrough(); worker.stderr = new PassThrough();
+    const pending = runAntigravity({}, {}, class { constructor() { return worker; } });
+    worker.emit('message', { ready: true });
+    worker.emit('message', workerFailure({ code }));
+    worker.emit('exit', 0);
+    await assert.rejects(pending, { code: code === 'PRIVATE' ? 'SESSION_OUTCOME_UNKNOWN' : code });
+  }
+});
 
 test('catalog failure never reports a submitted turn, while status retains uncertainty', async t => {
   const { connect, cwd } = await setup(t);

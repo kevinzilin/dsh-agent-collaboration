@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
-import { createCreationGrants } from './creation-grants.mjs';
+import { createCreationGrants, validCreationParent } from './creation-grants.mjs';
 const owner = () => ({ principal: { kind: 'owner' }, signal: new AbortController().signal });
 const model = { provider: 'test', model: 'small' };
 const input = () => ({ confirmed: true, ownerSessionId: 'owner-session', workspaceId: 'workspace', workspacePath: resolve('fixture'), agentPreset: 'standard', models: [model], defaultModel: model, sandboxMode: 'read-only', approvalPolicy: 'never', allowedTools: ['read'], expiresInMs: 60000, maxSessions: 2, maxConcurrent: 1 });
@@ -12,6 +12,18 @@ test('v2 issue requires actual peer-shaped owner, explicit bounded policy and no
   const aborted = new AbortController(); aborted.abort(); assert.throws(() => g.issue({ principal: { kind: 'owner' }, signal: aborted.signal }, input()), { code: 'OWNER_REQUIRED' });
   for (const patch of [{ confirmed: false }, { sandboxMode: 'danger-full-access' }, { approvalPolicy: 'always' }, { allowedTools: ['*'] }, { workspacePath: 'relative' }, { maxSessions: 21 }, { maxConcurrent: 5 }, { token: 'injected' }, { defaultModel: { provider: 'test', model: 'other' } }]) assert.throws(() => g.issue(owner(), { ...input(), ...patch }), { code: 'INVALID_GRANT' });
   const p = g.issue(owner(), input()); assert.equal(p.schemaVersion, 2); assert.equal(p.kind, 'workspace-create'); assert.equal(p.token.length, 43); assert.equal(g.lookup(p.grantId).token, undefined);
+});
+test('historical tuples stay readable without becoming eligible for new grants', () => {
+  const grants = createCreationGrants();
+  const limit = { provider: 'p'.repeat(200), model: 'm'.repeat(200), reasoningEffort: 'e'.repeat(64) };
+  const issued = grants.issue(owner(), { ...input(), models: [limit], defaultModel: limit });
+  const stored = grants.lookup(issued.grantId);
+  for (const patch of [{ provider: ' ' }, { model: '\t' }, { reasoningEffort: ' ' }, { reasoningEffort: 'e'.repeat(100) }]) {
+    const historical = { ...limit, ...patch };
+    assert.ok(validCreationParent({ ...stored, models: [historical], defaultModel: historical }));
+    assert.throws(() => grants.issue(owner(), { ...input(), models: [limit, historical], defaultModel: limit }), { code: 'INVALID_GRANT' });
+  }
+  grants.clear();
 });
 test('parent authorization pins host/client/actions; child is exact, internal, revoked with parent', () => {
   const g = createCreationGrants(), p = g.issue(owner(), input());

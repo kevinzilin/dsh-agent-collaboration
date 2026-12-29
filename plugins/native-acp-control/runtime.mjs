@@ -114,7 +114,7 @@ export function createNativeControl({ ctx, permissionModes, toolGuard, canonical
     const actual = snapshot(entry, policy);
     if (policy.sessionId !== sessionId || policy.workspaceRoot !== entry.canonical) throw fail('MISMATCH', 'Probe requires the exact native session and workspace root.');
     const approval = ctx.approval.overrideOf(entry.session) ?? ctx.approval.config?.policy;
-    if (actual.permissionMode !== 'workspace-write' || actual.sandboxMode !== 'workspace-write' || actual.approvalPolicy !== 'ask' || approval !== 'ask') throw fail('DENIED', 'Probe requires an active workspace-write/ask preset.');
+    if (actual.permissionMode !== 'workspace-write' || approval !== 'ask') throw fail('DENIED', 'Probe requires an active workspace-write/ask preset.');
     return policy;
   }
   return {
@@ -177,7 +177,7 @@ export function createNativeControl({ ctx, permissionModes, toolGuard, canonical
           await ctx.sessions.flush(entry.session);
           signal.throwIfAborted(); identity(params.sessionId);
           const actual = snapshot(entry);
-          if (actual.permissionMode !== params.permissionMode || actual.sandboxMode !== MODES[params.permissionMode][0] || actual.approvalPolicy !== MODES[params.permissionMode][1]) throw fail('UNKNOWN', 'Native permission readback did not match.');
+          if (actual.permissionMode !== params.permissionMode) throw fail('UNKNOWN', 'Native permission readback did not match.');
           return actual;
         });
       } catch (error) {

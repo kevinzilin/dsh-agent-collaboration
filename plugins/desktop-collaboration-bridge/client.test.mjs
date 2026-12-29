@@ -219,7 +219,8 @@ test('locales match, consent copy is explicit and no credential rendering or aut
   assert.ok(creationStart > 0 && warning > creationStart && warning < confirmation, 'creation safety summary precedes its own consent');
   for (const key of ['shellWarning', 'lifetimeWarning', 'presetWarning']) assert.ok(source.slice(creationStart, confirmation).includes(`t('${key}')`), `${key} rendered before creation consent`);
   assert.doesNotMatch(source, /dangerouslySetInnerHTML|\.token|Bearer|tools\.register|innerHTML/);
-  assert.match(source, /call\('creation-issue', creationPayload/); assert.match(source, /call\('creation-options', \{ sessionId \}/);
+  assert.match(source.slice(creationStart, warning), /const found = creationErrors\(form, options\);\s*if \(found\.length\) \{[^}]*return; \}\s*await call\('creation-issue', validatedPayload\(sessionId, form, options\), run\.signal\)/);
+  assert.match(source, /call\('creation-options', \{ sessionId \}/);
 });
 test('model search preserves authorization and uses provider/model multiword matching', () => {
   const catalog = [...options.models, { provider: 'Provider-C', model: 'other', label: 'Model C', reasoningEfforts: [] }];

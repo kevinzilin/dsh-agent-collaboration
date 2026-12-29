@@ -10,6 +10,14 @@ import { createNativeDshTools } from '../collaboration-mcp-core/native-dsh.mjs';
 import { createCollaborationService } from '../collab-core/index.mjs';
 import { trustedPowerShell } from '../../plugins/native-acp-control/windows-powershell.mjs';
 
+test('launcher drains large stderr and exposes only its presence', async t => {
+  const transport = launchDsh({ executable: process.execPath, args: ['-e', "process.stderr.write('private'.repeat(300000))"] });
+  t.after(() => transport.dispose());
+  assert.deepEqual(transport.diagnostics(), { stderrObserved: false });
+  assert.equal((await once(transport.child, 'close'))[0], 0);
+  assert.deepEqual(transport.diagnostics(), { stderrObserved: true });
+});
+
 test('only Windows ACP control children receive the pinned shell, without reordering their PATH', async () => {
   const path = 'D:\\bundled\\powershell;D:\\project-tools';
   const parentPath = process.env.PATH;

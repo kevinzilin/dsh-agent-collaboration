@@ -24,11 +24,14 @@ export const ACTION_FIELDS = Object.freeze({
 export const PUBLIC_ERRORS = Object.freeze(['UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'INVALID_BODY', 'GRANT_SCOPE_MISMATCH', 'REQUEST_CONFLICT', 'SESSION_BUSY', 'BRIDGE_UNAVAILABLE', 'MODEL_NOT_ALLOWED', 'MODEL_UNAVAILABLE', 'CREATION_LIMIT', 'CREATION_UNAVAILABLE', 'PROTOCOL_MISMATCH']);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const identity = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value);
+const validModelField = (value, limit) => typeof value === 'string' && value.trim().length > 0 && value.length <= limit && !value.includes('\0');
+export const validEffort = value => validModelField(value, 64);
 export function validModel(value) {
   return object(value) && Object.keys(value).every(k => ['provider', 'model', 'reasoningEffort'].includes(k)) &&
-    ['provider', 'model'].every(k => typeof value[k] === 'string' && value[k].trim().length > 0 && value[k].length <= 256 && !value[k].includes('\0')) &&
-    (value.reasoningEffort === undefined || typeof value.reasoningEffort === 'string' && value.reasoningEffort.length > 0 && value.reasoningEffort.length <= 64);
+    validModelField(value.provider, 200) && validModelField(value.model, 200) &&
+    (value.reasoningEffort === undefined || validEffort(value.reasoningEffort));
 }
+export const sameModel = (a, b) => a.provider === b.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort;
 export function validateActionArgs(action, args, { creation = false } = {}) {
   const fail = () => { throw Object.assign(new Error('Unsupported desktop request.'), { code: 'INVALID_BODY' }); };
   if (!ACTION_FIELDS[action] || !object(args) || Object.keys(args).some(k => !ACTION_FIELDS[action].includes(k))) fail();

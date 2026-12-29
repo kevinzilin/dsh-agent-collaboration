@@ -110,7 +110,7 @@ Git 查询使用固定系统 Git（Windows 标准安装或 `/usr/bin/git`，须�
 
 先看原任务的 `collab_result`。`PROJECT_ACCESS_DENIED` 表示缺少有效授权，`PROJECT_ACCESS_UNSUPPORTED` 表示不支持该审批方式。若收到 `AGENT_SPAWN_ENOENT`、`AGENT_STARTUP_FAILED`、`AUTH_REQUIRED` 或 `SESSION_RESUME_REQUIRED`，分别核对启动路径、进程启动、登录和原会话恢复条件。`AGENT_DISCONNECTED` 不能证明本轮没有执行，保留原会话并核实结果。历史 `EXECUTION_FAILED` 未保留的私有报错无法事后恢复。
 
-见[工作区健康与复验](workspace-health.md)。项目授权不等于可运行命令；已授权的 Windows 原生安装版写委派在首条模型请求前进行固定受限探测。该探测和正常的首次命令一样，可能使 Windows 沙箱在工作区建立持久权限项和低完整性标签。只读查询和普通审查不触发此写探测。
+见[工作区健康与复验](workspace-health.md)。项目授权不等于可运行命令。写委派不会自动探测，`collab_access` 只读取缓存。仅在 Windows 原生安装版 v2 上，对已有开发授权且空闲的 `workspace-write` 会话显式调用 `collab_check_workspace({backend:"dsh",cwd,session})` 才会运行固定受限探测。该探测和正常的首次命令一样，可能使 Windows 沙箱在工作区建立持久权限项和低完整性标签。
 
 ### Windows：文件能改，但命令未启动
 

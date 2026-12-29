@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { bridgeError } from './grants.mjs?bridge-cdx1';
-import { isDesktopClient } from './protocol.mjs?bridge-cdx1';
+import { isDesktopClient, sameModel, validModel } from './protocol.mjs?bridge-cdx1';
 
 /** V2 registry, separate from v1. issue(actualOwnerPeer,input) returns {token,...parent}.
  * authorize(token,{hostInstanceId,clientId,action}) returns a credential-free parent.
@@ -19,16 +19,17 @@ const exact = (x, keys) => obj(x) && Object.keys(x).every(k => keys.includes(k))
 const fail = code => { throw bridgeError(code, `Creation authorization unavailable (${code}).`); };
 const digest = x => createHash('sha256').update(x).digest('hex');
 const copy = x => structuredClone(x);
+// Historical ledger tuples allow nonempty, non-NUL efforts up to 100 characters.
 export function validCreationModel(x) {
   return exact(x, ['provider', 'model', 'reasoningEffort']) && ['provider', 'model'].every(k => typeof x[k] === 'string' && x[k].length > 0 && x[k].length <= 200 && !x[k].includes('\0')) && (x.reasoningEffort === undefined || (typeof x.reasoningEffort === 'string' && x.reasoningEffort.length > 0 && x.reasoningEffort.length <= 100 && !x.reasoningEffort.includes('\0')));
 }
-export const sameCreationModel = (a, b) => validCreationModel(a) && validCreationModel(b) && ['provider', 'model', 'reasoningEffort'].every(k => a[k] === b[k]);
+export const sameCreationModel = (a, b) => validCreationModel(a) && validCreationModel(b) && sameModel(a, b);
 const normalizeModel = x => ({ provider: x.provider, model: x.model, ...(x.reasoningEffort === undefined ? {} : { reasoningEffort: x.reasoningEffort }) });
 // Exact snapshot ceiling: 16 owner-selected routes * (omitted + 32 efforts).
 // No new persisted scope field or route limit: historical <=32 tuple grants keep
 // their original meaning, including grants covering more than 16 routes.
-export function validCreationParent(g) {
-  return exact(g, ['schemaVersion', 'kind', 'grantId', 'hostInstanceId', 'clientId', 'ownerSessionId', 'workspaceId', 'workspacePath', 'agentPreset', 'models', 'defaultModel', 'sandboxMode', 'approvalPolicy', 'allowedTools', 'maxSessions', 'maxConcurrent', 'actions', 'createdAt', 'expiresAt']) && g.schemaVersion === 2 && g.kind === 'workspace-create' && ['grantId', 'hostInstanceId', 'clientId', 'ownerSessionId', 'workspaceId'].every(k => id(g[k])) && typeof g.workspacePath === 'string' && isAbsolute(g.workspacePath) && !g.workspacePath.includes('\0') && typeof g.agentPreset === 'string' && g.agentPreset.length > 0 && g.agentPreset.length <= 200 && !g.agentPreset.includes('\0') && Array.isArray(g.models) && g.models.length > 0 && g.models.length <= 528 && g.models.every(validCreationModel) && new Set(g.models.map(x => JSON.stringify(normalizeModel(x)))).size === g.models.length && g.models.some(x => sameCreationModel(x, g.defaultModel)) && ['read-only', 'workspace-write'].includes(g.sandboxMode) && ['ask', 'never'].includes(g.approvalPolicy) && Array.isArray(g.allowedTools) && g.allowedTools.length <= 256 && g.allowedTools.every(x => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9_./:-]{0,199}$/.test(x)) && new Set(g.allowedTools).size === g.allowedTools.length && Number.isSafeInteger(g.maxSessions) && g.maxSessions >= 1 && g.maxSessions <= 20 && Number.isSafeInteger(g.maxConcurrent) && g.maxConcurrent >= 1 && g.maxConcurrent <= Math.min(g.maxSessions, 4) && Array.isArray(g.actions) && JSON.stringify(g.actions) === JSON.stringify(CREATION_ACTIONS) && Number.isSafeInteger(g.createdAt) && Number.isSafeInteger(g.expiresAt) && g.expiresAt > g.createdAt && g.expiresAt - g.createdAt <= 3600000;
+export function validCreationParent(g, checkModel = validCreationModel) {
+  return exact(g, ['schemaVersion', 'kind', 'grantId', 'hostInstanceId', 'clientId', 'ownerSessionId', 'workspaceId', 'workspacePath', 'agentPreset', 'models', 'defaultModel', 'sandboxMode', 'approvalPolicy', 'allowedTools', 'maxSessions', 'maxConcurrent', 'actions', 'createdAt', 'expiresAt']) && g.schemaVersion === 2 && g.kind === 'workspace-create' && ['grantId', 'hostInstanceId', 'clientId', 'ownerSessionId', 'workspaceId'].every(k => id(g[k])) && typeof g.workspacePath === 'string' && isAbsolute(g.workspacePath) && !g.workspacePath.includes('\0') && typeof g.agentPreset === 'string' && g.agentPreset.length > 0 && g.agentPreset.length <= 200 && !g.agentPreset.includes('\0') && Array.isArray(g.models) && g.models.length > 0 && g.models.length <= 528 && g.models.every(checkModel) && new Set(g.models.map(x => JSON.stringify(normalizeModel(x)))).size === g.models.length && checkModel(g.defaultModel) && g.models.some(x => sameModel(x, g.defaultModel)) && ['read-only', 'workspace-write'].includes(g.sandboxMode) && ['ask', 'never'].includes(g.approvalPolicy) && Array.isArray(g.allowedTools) && g.allowedTools.length <= 256 && g.allowedTools.every(x => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9_./:-]{0,199}$/.test(x)) && new Set(g.allowedTools).size === g.allowedTools.length && Number.isSafeInteger(g.maxSessions) && g.maxSessions >= 1 && g.maxSessions <= 20 && Number.isSafeInteger(g.maxConcurrent) && g.maxConcurrent >= 1 && g.maxConcurrent <= Math.min(g.maxSessions, 4) && Array.isArray(g.actions) && JSON.stringify(g.actions) === JSON.stringify(CREATION_ACTIONS) && Number.isSafeInteger(g.createdAt) && Number.isSafeInteger(g.expiresAt) && g.expiresAt > g.createdAt && g.expiresAt - g.createdAt <= 3600000;
 }
 export function createCreationGrants({ hostInstanceId = randomUUID(), clock = Date.now } = {}) {
   if (!id(hostInstanceId)) fail('INVALID_GRANT');
@@ -69,7 +70,7 @@ export function createCreationGrants({ hostInstanceId = randomUUID(), clock = Da
       sweep(now);
       if (!Number.isSafeInteger(ttl) || ttl < 60000 || ttl > 3600000 || parents.size >= 100) fail('INVALID_GRANT');
       const g = { schemaVersion: 2, kind: 'workspace-create', grantId: randomUUID(), hostInstanceId, clientId: input.clientId ?? 'antigravity', ownerSessionId: input.ownerSessionId, workspaceId: input.workspaceId, workspacePath: input.workspacePath, agentPreset: input.agentPreset, models: input.models, defaultModel: input.defaultModel, sandboxMode: input.sandboxMode, approvalPolicy: input.approvalPolicy, allowedTools: input.allowedTools, maxSessions: input.maxSessions, maxConcurrent: input.maxConcurrent, actions: [...CREATION_ACTIONS], createdAt: now, expiresAt: now + ttl };
-      if (!validCreationParent(g)) fail('INVALID_GRANT');
+      if (!validCreationParent(g, validModel)) fail('INVALID_GRANT');
       g.models = g.models.map(normalizeModel); g.defaultModel = normalizeModel(g.defaultModel);
       // Leave headroom for the enclosing 128 KiB ledger record. Enforce on new
       // issues only, without changing validation of historical stored grants.

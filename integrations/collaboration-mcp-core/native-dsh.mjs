@@ -2,7 +2,7 @@ import { homedir } from 'node:os';
 import { bindRuntimeModule } from './runtime-module.mjs';
 import { DSH_ACP_ERROR_CODES, RUNTIME_ERROR_CODES } from '../collab-core/error-codes.mjs';
 import { senderFields, senderInstructions, senderObservation } from './sender.mjs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { lstat, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { accessField, authorizeNativeAccess, checkNativeMode, resolveAccess, withAccessGuidance } from './access.mjs';
@@ -28,7 +28,6 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 export const codexNativeTools = nativeDshTools.map(tool => {
   const copy = structuredClone(tool);
   const fields = copy.inputSchema.properties;
-  fields.permissionMode.enum = ['read-only', 'workspace-write', 'danger-full-access'];
   fields.permissionMode.description = 'New sessions start read-only. Explicitly request read-only for reviews. Use workspace-write or operator-approved danger-full-access for authorized changes.';
   if (fields.action) {
     fields.action.enum.push('history');
@@ -52,7 +51,6 @@ function validate(name, args, codex) {
   if (args.requestId !== undefined && !/^[\w.:-]{1,128}$/.test(args.requestId)) throw fail('INVALID_INPUT', 'Invalid requestId.');
   if (name === 'dsh_session' && args.action !== 'configure' && (args.model !== undefined || args.reasoningEffort !== undefined || args.permissionMode !== undefined)) throw fail('INVALID_INPUT', 'Model options are only accepted by configure.');
   if (name === 'dsh_session' && args.action === 'configure' && args.model === undefined && args.reasoningEffort === undefined && args.permissionMode === undefined) throw fail('INVALID_INPUT', 'Provide model, reasoningEffort or permissionMode to configure.');
-  if (args.permissionMode !== undefined && !/^[a-z][a-z0-9-]{0,63}$/.test(args.permissionMode)) throw fail('INVALID_INPUT', 'Invalid permission mode.');
   return { cwd: resolve(args.cwd), session: `${codex ? 'cdx' : 'agy'}-${args.session ?? 'default'}` };
 }
 
@@ -106,7 +104,7 @@ export async function loadNativeDshService({ configPath = process.env.DSH_ACP_CO
     }
   };
   const workspaceHealth = process.platform === 'win32' && allowed.includes('workspace-write') && trustedConfig.runtime?.mode === 'installed'
-    ? createWorkspaceHealth({ root: join(dirname(root), 'workspace-health'), caller, policyHash: initial.hash, launch: trustedConfig.launch, verifyPolicy: check }) : undefined;
+    ? createWorkspaceHealth({ caller, policyHash: initial.hash, launch, verifyPolicy: check }) : undefined;
   const adapter = await create({ root, trustedConfig, ...(v2 && { checkProjectMode, preparePrompt: withAccessGuidance,
     ...(workspaceHealth && { workspaceHealth }), ...(allowed.includes('read-only') && { initialPermissionMode: 'read-only' }) }) });
   // Revalidate on every admission/config/resume, not merely when the MCP starts.

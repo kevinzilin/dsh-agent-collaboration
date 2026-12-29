@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const MAX_BYTES = 256 * 1024;
-const reservedEnv = new Set([...systemKeys, 'PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP',
+const reservedEnv = new Set([...systemKeys, 'PATH', 'PATHEXT', 'COMSPEC',
   'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE',
   'CODEX_HOME', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].map(key => key.toUpperCase()));
 const forbiddenKey = /^(?:__proto__|prototype|constructor|headers|apiKey|apiKeyEnv|baseURL)$/i;

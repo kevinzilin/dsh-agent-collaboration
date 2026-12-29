@@ -15,10 +15,10 @@ export function createWindowsEvidence() {
   const commands = new Map();
   let last;
   return {
-    observe(message) {
+    observe(message, hidden = isPrivateUpdate(message)) {
       const u = message.params?.update;
       if (!u?.toolCallId) return;
-      if (isPrivateUpdate(message)) {
+      if (hidden) {
         commands.delete(u.toolCallId);
         if (last?.id === u.toolCallId) last = undefined;
         return;

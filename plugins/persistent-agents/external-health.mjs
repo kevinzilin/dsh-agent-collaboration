@@ -29,7 +29,8 @@ const launchRejections = new WeakSet();
 // ACPX merges project overrides over the global launcher. Never accept those,
 // custom auth/policy or project-provided MCP servers as a protected launch.
 export async function protectedConfig({ backend, cwd }, execute, node = process.execPath) {
-  const { rows } = await execute(['--cwd', cwd, '--format', 'json', '--mcp-config', noMcp, 'config', 'show']);
+  const run = execute ?? (argv => readConfig(node, argv, {}));
+  const { rows } = await run(['--cwd', cwd, '--format', 'json', '--mcp-config', noMcp, 'config', 'show']);
   const cfg = rows.length === 1 ? rows[0] : null;
   const argv = cfg?.agents?.[backend]?.argv;
   if (cfg?.loaded?.global !== true || cfg.loaded.project !== false || cfg.paths?.mcp !== noMcp ||
@@ -59,14 +60,6 @@ async function requireFile(path, mode) {
   await access(path, mode);
 }
 
-async function checkFiles(backend, argv, deps) {
-  await requireFile(argv[0], constants.X_OK);
-  if (backend !== 'codex') return;
-  await requireFile(argv[1], constants.R_OK);
-  const { codexPath } = (deps.resolveCodexLaunchPaths ?? codexRuntime().resolveCodexLaunchPaths)();
-  await requireFile(codexPath, constants.X_OK);
-}
-
 async function admission({ backend, cwd }, deps) {
   // DSH can use a separate Node/Electron worker. The executable is supplied
   // by its trusted host configuration, never by the MCP input or project.
@@ -78,7 +71,13 @@ async function admission({ backend, cwd }, deps) {
   const empty = JSON.parse(await readFile(noMcp, 'utf8'));
   if (!Array.isArray(empty?.mcpServers) || empty.mcpServers.length || Object.keys(empty).length !== 1) throw new Error('Invalid MCP isolation');
   const cfg = await protectedConfig({ backend, cwd }, argv => readConfig(node, argv, deps), node);
-  await checkFiles(backend, cfg.agents[backend].argv, deps);
+  const [executable, launcher] = cfg.agents[backend].argv;
+  await requireFile(executable, constants.X_OK);
+  if (backend === 'codex') {
+    await requireFile(launcher, constants.R_OK);
+    const { codexPath } = (deps.resolveCodexLaunchPaths ?? codexRuntime().resolveCodexLaunchPaths)();
+    await access(codexPath, constants.X_OK); // Resolver already verified a regular file.
+  }
   return cfg;
 }
 

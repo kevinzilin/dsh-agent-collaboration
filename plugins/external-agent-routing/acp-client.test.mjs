@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { AcpClient, selectSession, prepareTaskSession } from './acp-client.js';
+import { AcpClient, catalog, selectSession, selectSessionState, prepareTaskSession } from './acp-client.js';
 import { optionValues } from '../../integrations/collaboration-mcp-core/session-options.mjs';
 import { registerRouting } from './index.js';
 const fixture=()=>({sessionId:'s',configOptions:[{id:'model',category:'model',currentValue:'a',options:[{value:'a'},{value:'b'}]},{id:'reasoning_effort',category:'thought_level',currentValue:'high',options:[{value:'low'},{value:'high'}]}]});
@@ -10,7 +10,15 @@ test('unknown model fails before RPC',async()=>{await assert.rejects(selectSessi
 test('unsupported effort fails, never silently ignored',async()=>{await assert.rejects(selectSession({rpc:()=>assert.fail()},fixture(),{reasoning_effort:'ultra'}),/Unsupported thought_level/)});
 test('unconfirmed setter fails closed',async()=>{await assert.rejects(selectSession({rpc:async()=>({configOptions:fixture().configOptions})},fixture(),{model:'b'}),/did not apply/)});
 test('defaults are preserved without setter',async()=>{assert.deepEqual(await selectSession({rpc:()=>assert.fail()},fixture(),{}),{model:'a',reasoning_effort:'high'})});
-test('legacy ACP model setter allowed, effort rejected',async()=>{const s={sessionId:'s',models:{currentModelId:'a',availableModels:[{modelId:'b'}]}};assert.equal((await selectSession({rpc:async(m)=>{assert.equal(m,'session/set_model');return {}}},s,{model:'b'})).model,'b');await assert.rejects(selectSession({},s,{reasoning_effort:'high'}),/does not advertise/)});
+test('legacy ACP setter updates the temporary catalog without mutating the initial session', async () => {
+  const session = { sessionId:'s', models:{ currentModelId:'a', availableModels:[{modelId:'b'}] } };
+  const client = Object.freeze({ async rpc(method) { assert.equal(method, 'session/set_model'); return {}; } });
+  const { state, selected } = await selectSessionState(client, session, { model:'b' });
+  assert.equal(selected.model, 'b');
+  assert.equal(catalog(state).models.currentModelId, 'b');
+  assert.equal(session.models.currentModelId, 'a');
+  await assert.rejects(selectSession({}, session, { reasoning_effort:'high' }), /does not advertise/);
+});
 test('grouped options flattened',()=>assert.deepEqual(optionValues({options:[{group:'g',options:[{value:'x'}]}]}),[{value:'x'}]));
 test('model-specific effort choices refreshed',async()=>{const s=fixture();await assert.rejects(selectSession({rpc:async()=>({configOptions:[{...s.configOptions[0],currentValue:'b'},{...s.configOptions[1],options:[{value:'low'}]}]})},s,{model:'b',reasoning_effort:'high'}),/Unsupported/)});
 test('setting effort cannot change confirmed model',async()=>{const s=fixture();let n=0;await assert.rejects(selectSession({rpc:async()=>({configOptions:s.configOptions.map(o=>o.id==='model'?({...o,currentValue:++n===1?'b':'a'}):({...o,currentValue:'low'}))})},s,{model:'b',reasoning_effort:'low'}),/changed the requested model/)});

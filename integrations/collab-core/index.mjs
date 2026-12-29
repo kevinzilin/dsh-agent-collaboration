@@ -51,10 +51,15 @@ function integer(value, min, max, field) {
   if (!Number.isSafeInteger(value) || value < min || value > max) throw fault('INVALID_INPUT', `${field} must be ${min}..${max}.`);
   return value;
 }
-function validate(input, metadataOnly, allowFullApproval = false) {
+function validateIdentity(input, exact = true) {
+  if (exact && (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['backend', 'cwd', 'session'].includes(key)))) throw fault('INVALID_INPUT', 'Exact channel identity required.');
   if (!input || !['codex', 'antigravity', 'dsh'].includes(input.backend)) throw fault('INVALID_INPUT', 'Unsupported backend.');
   if (typeof input.cwd !== 'string' || !isAbsolute(input.cwd) || input.cwd.includes('\0')) throw fault('INVALID_INPUT', 'Absolute cwd required.');
   if (typeof input.session !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(input.session)) throw fault('INVALID_INPUT', 'Invalid session.');
+  return { backend: input.backend, cwd: input.cwd, session: input.session };
+}
+function validate(input, metadataOnly, allowFullApproval = false) {
+  const identity = validateIdentity(input, false);
   if (typeof input.requestId !== 'string' || !/^[\w.:-]{1,128}$/.test(input.requestId)) throw fault('INVALID_INPUT', 'Invalid requestId.');
   if (typeof input.prompt !== 'string' || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 1024 * 1024) throw fault('INVALID_INPUT', 'Prompt required, maximum 1 MiB.');
   const permissions = input.permissions ?? 'approve-reads';
@@ -77,11 +82,7 @@ function validate(input, metadataOnly, allowFullApproval = false) {
     // Stable across callers and object key order. Authorization belongs to the target adapter.
     executionConfig = Object.fromEntries(fields.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
   }
-  return { backend: input.backend, cwd: input.cwd, session: input.session, requestId: input.requestId, prompt: input.prompt, permissions, timeout, ...(executionConfig ? { executionConfig } : {}) };
-}
-function validateIdentity(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['backend', 'cwd', 'session'].includes(key)) || !['codex', 'antigravity', 'dsh'].includes(input.backend) || typeof input.cwd !== 'string' || !isAbsolute(input.cwd) || input.cwd.includes('\0') || typeof input.session !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(input.session)) throw fault('INVALID_INPUT', 'Exact channel identity required.');
-  return { backend: input.backend, cwd: input.cwd, session: input.session };
+  return { ...identity, requestId: input.requestId, prompt: input.prompt, permissions, timeout, ...(executionConfig ? { executionConfig } : {}) };
 }
 async function channelDirectory({ backend, cwd }) {
   // Match the runner's textual path resolution for ACP channels. Do not
@@ -111,11 +112,20 @@ async function matchingSnapshots(snapshots, identity) {
   }
   return matches;
 }
+async function assertIdleJobs(store, identity) {
+  const snapshots = [];
+  for (const id of await store.ids()) snapshots.push(await store.read(id, { limit: 0 }));
+  if ((await matchingSnapshots(snapshots, identity)).some(unresolved))
+    throw fault('CHANNEL_BUSY', 'Channel has active or unresolved work; session control is blocked.');
+}
 function visible(job) { const { owner, payloadHash, ...rest } = job; return clone(rest); }
 function observedJob(snapshot, job = visible(snapshot.job)) {
   const evidence = snapshot.evidence ?? snapshotEvidence({ ...snapshot, events: snapshot.gapEvents });
   job.observationDetails = summarizeEvidence(evidence, job);
   return job;
+}
+function eventOptions({ afterSeq = 0, limit = 100 }) {
+  return { afterSeq: integer(afterSeq, 0, Number.MAX_SAFE_INTEGER, 'afterSeq'), limit: integer(limit, 1, 500, 'limit'), includeGaps: true };
 }
 function eventPage(snapshot, job, afterSeq) {
   const events = snapshot.events, nextSeq = events.at(-1)?.seq ?? afterSeq;
@@ -466,10 +476,7 @@ export function createCollaborationService({ root, execute, trustedContext = {},
       const token = await store.transaction(async () => {
         assertOpen();
         await store.assertNoControl(channelId);
-        const snapshots = [];
-        for (const id of await store.ids()) snapshots.push(await store.read(id,{limit:0}));
-        const matches = await matchingSnapshots(snapshots, identity);
-        if (matches.some(unresolved)) throw fault('CHANNEL_BUSY', 'Channel has active or unresolved work; session control is blocked.');
+        await assertIdleJobs(store, identity);
         assertOpen();
         return store.reserveControl(channelId);
       });
@@ -488,9 +495,9 @@ export function createCollaborationService({ root, execute, trustedContext = {},
     },
     ownsJob(jobId) { return !closed && active.has(jobId); },
     async status(jobId) { assertOpen(); return mutate(jobId, observedJob, { summary: true }); },
-    async events({ jobId, afterSeq = 0, limit = 100 } = {}) {
-      assertOpen(); integer(afterSeq, 0, Number.MAX_SAFE_INTEGER, 'afterSeq'); integer(limit, 1, 500, 'limit');
-      return mutate(jobId, snapshot => eventPage(snapshot, observedJob(snapshot), afterSeq), { afterSeq, limit, includeGaps: true });
+    async events(page = {}) {
+      assertOpen(); const options = eventOptions(page);
+      return mutate(page.jobId, snapshot => eventPage(snapshot, observedJob(snapshot), options.afterSeq), options);
     },
     async result(jobId) { assertOpen(); return mutate(jobId, resultView); },
     async list({ limit = 50, offset = 0 } = {}) {
@@ -560,12 +567,7 @@ export function createCollaborationReader({ root, canAccess = () => true, source
     async assertChannelIdle(input) {
       const identity = validateIdentity(input);
       identity.cwd = await channelDirectory(identity);
-      // Scan the complete read-only catalog, not a recent UI page. Unknown and
-      // incomplete/dead-owner observations remain blocked; never repair/release.
-      const snapshots = [];
-      for (const id of await store.ids()) snapshots.push(await store.read(id,{limit:0}));
-      const matches = await matchingSnapshots(snapshots, identity);
-      if (matches.some(unresolved)) throw fault('CHANNEL_BUSY', 'Channel has active or unresolved work; session control is blocked.');
+      await assertIdleJobs(store, identity);
       const channelId = channelFor(identity);
       await store.assertNoControl(channelId);
       return { idle: true, channelId };
@@ -614,10 +616,10 @@ export function createCollaborationReader({ root, canAccess = () => true, source
         ...(dispatchProject && { dispatchProject }),
         ...(unavailableCount ? { partial: true, unavailableCount } : {}) };
     },
-    async events({ jobId, afterSeq = 0, limit = 100 } = {}) {
-      integer(afterSeq, 0, Number.MAX_SAFE_INTEGER, 'afterSeq'); integer(limit, 1, 500, 'limit');
-      const snapshot = await store.read(jobId, {afterSeq,limit,includeGaps:true});
-      return eventPage(snapshot, observed(snapshot), afterSeq);
+    async events(page = {}) {
+      const options = eventOptions(page);
+      const snapshot = await store.read(page.jobId, options);
+      return eventPage(snapshot, observed(snapshot), options.afterSeq);
     },
     async result(jobId) { const snapshot = await store.read(jobId, { limit: 0 }); return resultView(snapshot, observed(snapshot).state); },
   };

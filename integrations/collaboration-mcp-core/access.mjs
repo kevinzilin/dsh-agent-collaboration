@@ -84,8 +84,8 @@ export async function authorizeExternalAccess(source, backend, args, projectAcce
   let unsandboxedDevelop = false;
   if (args?.access === 'develop' || args?.access === 'full') {
     const grants = await lookup(source, backend, args.cwd, { projectAccess });
-    if (args.access === 'full' ? grants.full !== true : grants.develop !== true) throw denied();
-    unsandboxedDevelop = args.access === 'develop' && grants.unsandboxedDevelop === true && grants.full === true;
+    if (grants[args.access] !== true) throw denied();
+    unsandboxedDevelop = grants.unsandboxedDevelop === true && grants.full === true;
   }
   return resolveAccess(source, backend, args, { unsandboxedDevelop });
 }
@@ -211,7 +211,7 @@ export async function queryAccess(source, name, args, deps = {}) {
   if (native) {
     let adapter;
     try { adapter = await deps.native(); modes = await adapter.accessModes(cwd); }
-    catch { modes = []; }
+    catch { /* No native modes confirmed. */ }
     if (grants.develop && modes.includes('workspace-write') && adapter.health) {
       try { workspaceHealth = publicWorkspaceHealth(await adapter.health(healthSession(source, grants.cwd, options.session))) ?? { status:'unknown' }; }
       catch { workspaceHealth = { status:'unknown' }; }
@@ -221,7 +221,7 @@ export async function queryAccess(source, name, args, deps = {}) {
   const fullSupported = !native || modes.includes('danger-full-access');
   const full = grants.full === true && fullSupported;
   const unsandboxedDevelop = grants.unsandboxedDevelop === true && grants.develop === true && full;
-  const developSupported = !native || modes.includes('workspace-write') || (unsandboxedDevelop && fullSupported);
+  const developSupported = !native || modes.includes('workspace-write') || unsandboxedDevelop;
   return { sourceBackend: source, backend, cwd: grants.cwd,
     enforcement: native ? 'native-sandbox-and-preset-readback' : backend === 'codex' ? 'codex-mode-readback-and-acp-approvals' : 'acp-approvals-not-a-sandbox',
     read, review: read, inspection: grants.review === true,

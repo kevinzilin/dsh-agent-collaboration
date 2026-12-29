@@ -95,10 +95,12 @@ if (parentPort && workerData?.backend === 'antigravity' && process.env.DSH_COLLA
   });
   const { standalone, diagnostic, ...input } = workerData;
   const a = { ...input, signal: controller.signal };
-  if (a.action === 'send') a.onSelection = selection => parentPort.postMessage({ selection });
-  if (a.action === 'send') a.onEvents = events => {
-    const ack = Promise.withResolvers(); pending.push(ack); parentPort.postMessage({ events }); return ack.promise;
-  };
+  if (a.action === 'send') {
+    a.onSelection = selection => parentPort.postMessage({ selection });
+    a.onEvents = events => {
+      const ack = Promise.withResolvers(); pending.push(ack); parentPort.postMessage({ events }); return ack.promise;
+    };
+  }
   try {
     // Do not reserve a new session label for an unavailable execution module.
     if (a.action === 'send' || a.action === 'configure') assertTurnRuntime();

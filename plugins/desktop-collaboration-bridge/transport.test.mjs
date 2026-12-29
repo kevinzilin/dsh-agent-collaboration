@@ -19,6 +19,20 @@ test('dispatcher pins registry session and never accepts arbitrary RPC/session o
   grants.revoke({ owner: true }, pair.grantId);
   await assert.rejects(dispatch(request, JSON.stringify(body)), { code: 'UNAUTHORIZED' });
 });
+test('dispatcher rejects invalid envelopes before consuming the stream and bounds the actual body', async () => {
+  const dispatch = createBridgeDispatcher({ grants: {}, adapter: { invoke: assert.fail } });
+  const request = { remoteAddress: '127.0.0.1', host: 'localhost', expectedHost: 'localhost', method: 'POST', url: '/collaboration/create', authorization: 'Bearer ' + 'a'.repeat(43) };
+  let reads = 0;
+  const stream = { headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() { reads++; yield Buffer.from('{'); } };
+  for (const [patch, code] of [
+    [{ origin: 'null' }, 'FORBIDDEN'], [{ host: 'other' }, 'FORBIDDEN'], [{ remoteAddress: '192.0.2.1' }, 'FORBIDDEN'],
+    [{ method: 'GET' }, 'NOT_FOUND'], [{ url: '/collaboration/create?x=1' }, 'NOT_FOUND'], [{ authorization: '' }, 'UNAUTHORIZED'],
+  ]) await assert.rejects(dispatch({ ...request, ...patch }, stream), { code });
+  assert.equal(reads, 0);
+  await assert.rejects(dispatch(request, stream), { code: 'INVALID_BODY' });
+  assert.equal(reads, 1);
+  await assert.rejects(dispatch(request, '{}'.padEnd(256 * 1024 + 1)), { code: 'INVALID_BODY' });
+});
 test('listener binds loopback, gates origin/token, hides backend errors and cleans up', async t => {
   const grants = createGrantRegistry({ hostInstanceId: 'host1' });
   const pair = grants.issue({ owner: true }, { sessionId: 's1', clientId: 'codex', confirmed: true });

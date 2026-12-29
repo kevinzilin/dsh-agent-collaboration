@@ -1,8 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { realpath, lstat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { ownerClient, validModel } from './protocol.mjs?bridge-cdx1';
-import { validCreationModel } from './creation-grants.mjs?bridge-cdx1';
+import { ownerClient, validEffort, validModel } from './protocol.mjs?bridge-cdx1';
 import { creationPresetTools } from './creation-adapter.mjs?bridge-cdx1';
 export { CREATION_TOOL_CEILING } from './creation-adapter.mjs?bridge-cdx1';
 export const OWNER_CREATION_ENDPOINTS = ['creation-options', 'creation-status', 'creation-issue', 'creation-revoke'];
@@ -15,18 +14,17 @@ function catalogSnapshot(allowedModels, available) {
   return allowedModels.flatMap(model => {
     // Only expand routes against the Host options the owner actually reviewed.
     exact(model, ['provider', 'model']);
-    if (!validModel(model) || !validCreationModel(model)) fail('MODEL_UNAVAILABLE');
+    if (!validModel(model)) fail('MODEL_UNAVAILABLE');
     const key = routeKey(model);
     if (seen.has(key)) fail('INVALID_INPUT');
     seen.add(key);
     const row = available.models.find(m => m.provider === model.provider && m.model === model.model);
-    if (!row || row.reasoningEfforts.length > 32) fail('MODEL_UNAVAILABLE');
-    const allModels = [model, ...row.reasoningEfforts.map(reasoningEffort => ({ ...model, reasoningEffort }))];
-    if (!allModels.every(m => validModel(m) && validCreationModel(m)) || new Set(allModels.map(routeKey)).size !== allModels.length) fail('MODEL_UNAVAILABLE');
-    if (row.reasoningEfforts.length === 0) return allModels;
-    const models = allModels.filter(m => m.reasoningEffort !== undefined && m.reasoningEffort !== 'off');
-    if (!models.length) fail('MODEL_UNAVAILABLE');
-    return models;
+    const efforts = row?.reasoningEfforts;
+    if (!efforts || efforts.length > 32 || !efforts.every(validEffort) || new Set(efforts).size !== efforts.length) fail('MODEL_UNAVAILABLE');
+    if (!efforts.length) return [model];
+    const allowed = efforts.filter(effort => effort !== 'off');
+    if (!allowed.length) fail('MODEL_UNAVAILABLE');
+    return allowed.map(reasoningEffort => ({ ...model, reasoningEffort }));
   });
 }
 const publicGrant = g => ({ pairingId: g.grantId, clientId: g.clientId, workspaceId: g.workspaceId, workspacePath: g.workspacePath, agentPreset: g.agentPreset, models: g.models, defaultModel: g.defaultModel, sandboxMode: g.sandboxMode, approvalPolicy: g.approvalPolicy, allowedTools: g.allowedTools, maxSessions: g.maxSessions, maxConcurrent: g.maxConcurrent, expiresAt: g.expiresAt });

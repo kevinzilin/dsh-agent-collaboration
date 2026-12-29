@@ -96,7 +96,7 @@ await service.dispose();              // 退出进程，保留可恢复身份。
 
 MCP 默认策略位置为 `%USERPROFILE%\.dsh\collaboration\acp-policy.json`，或由操作者设置绝对路径环境变量 `DSH_ACP_CONFIG`；普通工具输入不能指定策略路径。缺少配置返回 `DSH_ACP_CONFIG_REQUIRED`，不启动进程或退回桌面。DSH 运行版本只作诊断记录（`launch.runtimeVersion` / `versionNote`），不作为硬性拒绝条件；真实兼容性问题由对应的原生能力错误明确报告。
 
-ACP 子进程的模型目录由本次启动的 `--patch` 供应商声明决定，与桌面 profile 相互独立。补丁仅接受 `llm-pi-ai` 的 `sub` 与 `strata-local`，`apiKeyEnv` 必须分别为 `SUB_API_KEY` 与 `STRATA_LOCAL_API_KEY`，不能引用其他供应商或启动环境变量。新增供应商或模型时同步修改补丁、策略 `allowedSelections` 与补丁哈希。目录里出现模型不等于认证或额度可用。
+使用自定义 `--patch` 时，`llm-pi-ai` 可声明符合校验规则的供应商，不限于 `sub` 与 `strata-local`。每个供应商通过 `apiKeyEnv` 指定凭据环境变量名，不得引用系统或启动保留变量，也不能在补丁中直接写入密钥。新增供应商或模型时同步修改补丁、策略 `allowedSelections` 与补丁哈希。目录里出现模型不等于认证或额度可用。
 
 启动使用 executable+argv、`shell:false`。不自动复制外部模型凭据和 DSH profile 环境；只传基本系统路径、临时目录变量与明确的可信环境。创建和恢复时的 MCP 声明均来自策略白名单。普通任务不能传入命令、环境、MCP headers 或密钥。
 
