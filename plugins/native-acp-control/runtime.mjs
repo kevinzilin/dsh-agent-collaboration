@@ -24,7 +24,7 @@ async function physicalDirectory(path) {
 }
 
 /** Trusted Host adapter, not an ACP protocol extension. No model calls or disk policy edits. */
-export function createNativeControl({ ctx, permissionModes, toolGuard, canonicalize = physicalDirectory, platform = process.platform, loadProviders, inspectPath, localAppData, physicalStoreCheck }) {
+export function createNativeControl({ ctx, permissionModes, toolGuard, canonicalize = physicalDirectory, platform = process.platform, inspectPath, localAppData, physicalStoreCheck }) {
   if (ctx?.profileContext?.name !== 'acp') throw fail('DENIED', 'Native control is restricted to the ACP profile.');
   for (const [fn, name] of [[ctx.agents?.get, 'agents.get'], [ctx.permissionPresets?.catalog, 'permissionPresets.catalog'], [ctx.permissionPresets?.resolve, 'permissionPresets.resolve'], [ctx.permissionPresets?.set, 'permissionPresets.set'], [ctx.permissionPresets?.current, 'permissionPresets.current'], [ctx.sandboxPolicy?.resolve, 'sandboxPolicy.resolve'], [ctx.approval?.overrideOf, 'approval.overrideOf'], [ctx.sessions?.flush, 'sessions.flush'], [ctx.jobs?.list, 'jobs.list'], [ctx.subagents?.listDescendants, 'subagents.listDescendants']]) required(fn, name);
   if (!Array.isArray(permissionModes) || !permissionModes.length || permissionModes.length > 3 || new Set(permissionModes).size !== permissionModes.length || permissionModes.some(mode => !Object.hasOwn(MODES, mode))) throw fail('INVALID', 'Trusted launch must supply an exact permission-mode allowlist.');
@@ -163,7 +163,7 @@ export function createNativeControl({ ctx, permissionModes, toolGuard, canonical
             const active = AbortSignal.any([signal, closing.signal]);
             const verify = () => verifyProbe(entry, params, active);
             await verify();
-            const outcome = await probeWorkspace({ ctx, root: entry.canonical, sessionId: params.sessionId, signal: active, verify, loadProviders, inspectPath, localAppData, physicalStoreCheck });
+            const outcome = await probeWorkspace({ ctx, root: entry.canonical, sessionId: params.sessionId, signal: active, verify, inspectPath, localAppData, physicalStoreCheck });
             active.throwIfAborted();
             if (outcome.status === 'unknown') return outcome;
             try { await verify(); }

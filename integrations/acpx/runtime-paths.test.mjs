@@ -29,12 +29,14 @@ test('missing dependency fails only on resolution, without import-time global fa
   assert.throws(() => resolveAcpxPaths(f.options), { code: 'DEPENDENCY_MISSING' });
   assert.throws(() => resolveCodexLaunchPaths(f.options), { code: 'DEPENDENCY_MISSING' });
 });
-test('release-local acpx has exact version and portable URLs including spaces', async t => {
+test('release-local acpx accepts 0.x and returns portable URLs including spaces', async t => {
   const f = await fixture(t); await acpx(f);
   const result = resolveAcpxPaths(f.options);
   assert.equal(result.cli, join(f.root, 'node_modules/acpx/dist/cli.js'));
   assert.equal(result.runtimeUrl, pathToFileURL(join(f.root, 'node_modules/acpx/dist/runtime.js')).href);
   await acpx(f, '0.24.0');
+  assert.deepEqual(resolveAcpxPaths(f.options), result);
+  await acpx(f, '1.0.0');
   assert.throws(() => resolveAcpxPaths(f.options), { code: 'RUNTIME_VERSION_UNSUPPORTED' });
 });
 test('explicit package override is absolute, validated, and never falls back', async t => {
@@ -57,13 +59,20 @@ test('configure refuses absent pinned internals instead of selecting other chunk
   await f.put('node_modules/acpx/dist/cli.js'); await f.put('node_modules/acpx/dist/runtime.js');
   assert.throws(() => resolveAcpxConfigurePaths(f.options), { code: 'DEPENDENCY_MISSING' });
 });
-test('Codex explicit binary stays explicit and adapter version remains pinned', async t => {
+test('Codex explicit binary stays explicit and adapter accepts semver 2.x', async t => {
   const f = await fixture(t); await adapter(f);
   const binary = await f.put('chosen codex.exe');
   assert.equal(resolveCodexLaunchPaths({ ...f.options, env: { CODEX_PATH: binary } }).codexPath, binary);
   assert.throws(() => resolveCodexLaunchPaths({ ...f.options, env: { CODEX_PATH: 'codex' } }), { code: 'RUNTIME_PATH_INVALID' });
-  await f.pkg('@agentclientprotocol/codex-acp', '2.14.0');
-  assert.throws(() => resolveCodexLaunchPaths({ ...f.options, env: { CODEX_PATH: binary } }), { code: 'RUNTIME_VERSION_UNSUPPORTED' });
+  const launch = () => resolveCodexLaunchPaths({ ...f.options, env: { CODEX_PATH: binary } });
+  for (const version of ['2.13.0', '2.14.1', '2.15.0-beta.1', '2.16.0-rc.2+build.1']) {
+    await f.pkg('@agentclientprotocol/codex-acp', version);
+    assert.equal(launch().codexPath, binary);
+  }
+  for (const version of ['1.9.0', '3.0.0', '2.1', '2.01.0', '2.0.0-01', '2.0.0+.', '2.0.0 dirty', null]) {
+    await f.pkg('@agentclientprotocol/codex-acp', version);
+    assert.throws(launch, { code: 'RUNTIME_VERSION_UNSUPPORTED' });
+  }
 });
 
 test('Windows npm install follows upgrades in place and never selects the adapter CLI', async t => {

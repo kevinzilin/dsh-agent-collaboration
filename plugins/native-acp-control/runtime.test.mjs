@@ -47,35 +47,27 @@ async function probeFixture(overrides = {}) {
     assert.deepEqual(Object.keys(request), ['session']); assert.equal(request.session, session);
     return state.policy = { mode: state.mode, workspaceRoot: root, sessionId: session.id, ...state.override };
   };
-  class LocalSandboxProvider {
-    describe() { return state.description; }
-    confine() {}
-  }
-  class LocalSubprocessRuntime { spawn() {} }
-  class SandboxPwshExecutor {
-    ctx = { sandbox: new LocalSandboxProvider(), subprocess: new LocalSubprocessRuntime() };
-    program = { dialect: 'pwsh', executable: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' };
-    sandboxMode = 'read-only';
-    confine() {} executeArgv() {}
+  f.shell = {
+    ctx: { sandbox: { describe: () => state.description } },
+    program: { dialect: 'pwsh', executable: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' },
+    sandboxMode: 'read-only',
     argv(spec) {
       return state.argv ?? [this.program.executable, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
         '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ' + spec.command];
-    }
-    resolve(request) { return { ...request, ...state.specOverride }; }
+    },
+    resolve(request) { return { ...request, ...state.specOverride }; },
     async execute(spec) {
       state.specs.push(spec); state.inMaintenance = state.lock; state.samePolicy = spec.sandboxPolicy === state.policy;
-      await Promise.resolve(); state.lateChange?.(); state.finalArgv = this.argv(spec);
       if (state.spawnFailure) throw state.spawnFailure;
       const success = { exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: spec.timeoutMs,
         stdout: { text: `${spec.command.slice(1, -1)}\r\n`, truncated: false }, stderr: { text: '', truncated: false },
         sandbox: { mode: 'workspace-write', denied: false, enforcement: 'partial' } };
       return { kill() { state.kills++; }, result() { return state.result ? state.result(success) : success; } };
     }
-  }
-  f.shell = new SandboxPwshExecutor(); ctx.getShell = () => f.shell;
-  const loadProviders = () => ({ shell: SandboxPwshExecutor, sandbox: LocalSandboxProvider, subprocess: LocalSubprocessRuntime });
+  };
+  ctx.getShell = () => f.shell;
   const inspectPath = path => ({ real: path, stat: { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => true } });
-  f.control = createNativeControl({ ...f.options, platform: 'win32', loadProviders, inspectPath, ...overrides });
+  f.control = createNativeControl({ ...f.options, platform: 'win32', inspectPath, ...overrides });
   f.probe = () => f.control.dispatch('probe', f.params);
   await f.control.dispatch('bind', f.params);
   return f;
@@ -113,34 +105,32 @@ test('probe refuses extra fields, wrong platform, unauthorized, stale, busy and 
   }
 });
 
-test('probe rejects lookalikes, custom runners and rewritten specs without running any command', async () => {
-  for (const change of [f => { f.shell = { ...f.shell, constructor: f.shell.constructor, execute() { f.state.specs.push('unsafe'); } }; },
-    f => { f.shell.execute = () => { f.state.specs.push('unsafe'); }; }, f => { f.shell.ctx.sandbox = { describe: () => f.state.description }; },
-    f => { f.shell.ctx.subprocess = {}; }, f => { f.shell.program.dialect = 'bash'; }, f => { f.shell.program.executable = 'pwsh'; },
+test('probe rejects missing capabilities, unsafe programs, custom runners and rewritten specs before execution', async () => {
+  for (const change of [f => { f.ctx.getShell = undefined; }, ...['execute', 'resolve', 'argv'].map(key => f => { delete f.shell[key]; }),
+    f => { f.shell.program.dialect = 'bash'; }, f => { f.shell.program.executable = 'pwsh'; },
     f => { f.shell.program.executable = root + '\\pwsh.exe'; }, f => { f.shell.program.executable = 'D:\\evil\\powershell.exe'; },
     f => { f.state.argv = ['pwsh.exe', '-Command', 'unsafe']; },
     f => { f.state.description = undefined; }, f => { f.state.description.runner = 'other'; }, f => { f.state.description.enforcement = 'full'; },
     f => { f.shell.sandboxMode = undefined; }, f => { f.shell.sandboxMode = 'danger-full-access'; },
     ...[{ command: 'untrusted' }, { workdir: 'C:\\other' }, { sandboxPolicy: { mode: 'danger-full-access' } }, { onExpiry: 'none' },
-      { timeoutMs: 0 }, { env: {} }, { stdin: '' }, { signal: undefined }].map(spec => f => { f.state.specOverride = spec; })]) {
+      { timeoutMs: 0 }, { env: {} }, { dshEnv: {} }, { stdin: '' }, { signal: undefined }].map(spec => f => { f.state.specOverride = spec; })]) {
     const f = await probeFixture(); change(f); assert.deepEqual(await f.probe(), failed); assert.equal(f.state.specs.length, 0);
   }
-  const f = await probeFixture({ loadProviders: undefined }); // no installation anchor, no module resolution
-  assert.deepEqual(await f.probe(), failed); assert.equal(f.state.specs.length, 0);
 });
 
-test('probe rejects redirected executable paths and changes during final verification, pins native argv during asynchronous preparation', async () => {
+test('sandbox description is optional but validated when provided by the host', async () => {
+  const f = await probeFixture();
+  delete f.shell.ctx;
+  f.shell.sandboxMode = 'workspace-write';
+  assert.deepEqual(await f.probe(), { status: 'healthy' });
+  f.ctx.sandbox = { describe: signal => ({ runner: 'other', enforcement: 'partial' }) };
+  assert.deepEqual(await f.probe(), failed);
+  assert.equal(f.state.specs.length, 1);
+});
+
+test('probe rejects redirected executable paths before execution', async () => {
   const redirected = await probeFixture({ inspectPath: path => ({ real: path, stat: { isSymbolicLink: () => true } }) });
   assert.deepEqual(await redirected.probe(), failed); assert.equal(redirected.state.specs.length, 0);
-  for (const change of [f => { f.shell.program.executable = root + '\\pwsh.exe'; }, f => { f.shell.ctx.sandbox = {}; },
-    f => { f.shell.ctx.subprocess = {}; }, f => { f.shell = { ...f.shell }; }, f => { f.shell.ctx.sandbox.runnerCommand = ['unsafe']; }]) {
-    const f = await probeFixture(); let count = 0;
-    f.ctx.subagents.listDescendants = async () => { if (++count === 2) change(f); return []; };
-    assert.deepEqual(await f.probe(), unknown); assert.equal(f.state.specs.length, 0);
-  }
-  const f = await probeFixture(); const executable = f.shell.program.executable;
-  f.state.lateChange = () => { f.shell.program.executable = root + '\\pwsh.exe'; };
-  assert.deepEqual(await f.probe(), unknown); assert.ok(f.state.finalArgv[0] === executable || f.state.finalArgv[0].includes('project'));
 });
 
 const localAppData = 'C:\\Users\\fixture\\AppData\\Local';

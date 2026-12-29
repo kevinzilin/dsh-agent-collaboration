@@ -1,145 +1,120 @@
 import { launchEnvironment, systemKeys } from '../collab-core/launch-environment.mjs';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const MAX_BYTES = 256 * 1024;
-const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-const APIS = new Set(['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai']);
-// Operator-owned pi-ai providers this overlay may declare. Add a route here
-// deliberately; unknown provider keys still fail closed.
-const CREDENTIALS = new Map([['sub', 'SUB_API_KEY'], ['strata-local', 'STRATA_LOCAL_API_KEY']]);
-const COMPAT_KEYS = ['supportsDeveloperRole', 'maxTokensField'];
-const MAX_TOKENS_FIELDS = new Set(['max_tokens', 'max_completion_tokens']);
-const fail = code => Object.assign(new Error(`Provider overlay verification failed (${code}); contents withheld.`), { code: `DSH_ACP_PROVIDER_PATCH_${code}` });
-const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
+const reservedEnv = new Set([...systemKeys, 'PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP',
+  'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE',
+  'CODEX_HOME', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].map(key => key.toUpperCase()));
+const forbiddenKey = /^(?:__proto__|prototype|constructor|headers|apiKey|apiKeyEnv|baseURL)$/i;
+const fail = (code, reason) => Object.assign(new Error(`Provider overlay verification failed (${code}): ${reason}; contents withheld.`), { code: `DSH_ACP_PROVIDER_PATCH_${code}` });
+// Only schema literals and numeric positions belong in diagnostics, never user-supplied keys.
+function invalid(field) { throw fail('INVALID_DOCUMENT', field); }
+const plain = value => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const text = (value, max = 256) => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value) && !/^\s*(?:!!?js\b|!<|\$\{)/iu.test(value);
 
-function keys(value, allowed, required = []) {
-  if (!plain(value) || Object.keys(value).some(key => !allowed.includes(key)) || required.some(key => !Object.hasOwn(value, key))) throw fail('INVALID_DOCUMENT');
+function keys(value, path, required, optional = []) {
+  if (!plain(value)) invalid(`${path}: expected object`);
+  for (const key of required) if (!Object.hasOwn(value, key)) invalid(`${path}.${key}: missing`);
+  if (Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) invalid(`${path}: unsupported field`);
 }
 
-function safeTree(value, depth = 0) {
-  if (depth > 12) throw fail('INVALID_DOCUMENT');
-  if (typeof value === 'string') {
-    if (!text(value, 4096)) throw fail('INVALID_DOCUMENT');
-  } else if (Array.isArray(value)) {
-    if (value.length > 256) throw fail('INVALID_DOCUMENT');
-    for (const child of value) safeTree(child, depth + 1);
-  } else if (value !== null && typeof value === 'object') {
-    if (!plain(value)) throw fail('INVALID_DOCUMENT');
-    for (const [key, child] of Object.entries(value)) {
-      if (['__proto__', 'prototype', 'constructor'].includes(key) || !text(key)) throw fail('INVALID_DOCUMENT');
-      safeTree(child, depth + 1);
-    }
-  }
-}
-
-function modelValid(model) {
-  keys(model, ['id', 'name', 'contextWindow', 'maxTokens', 'input', 'reasoningEfforts', 'compat'], ['id']);
-  compatValid(model.compat);
-  if (!text(model.id) || (Object.hasOwn(model, 'name') && !text(model.name))) throw fail('INVALID_DOCUMENT');
-  for (const key of ['contextWindow', 'maxTokens']) {
-    if (Object.hasOwn(model, key) && (!Number.isSafeInteger(model[key]) || model[key] <= 0)) throw fail('INVALID_DOCUMENT');
-  }
-  if (Object.hasOwn(model, 'input') && (!Array.isArray(model.input) || model.input.length > 2 || model.input.some(value => !['text', 'image'].includes(value)) || new Set(model.input).size !== model.input.length)) throw fail('INVALID_DOCUMENT');
-  if (Object.hasOwn(model, 'reasoningEfforts') && model.reasoningEfforts !== false) {
-    if (!plain(model.reasoningEfforts) || Object.keys(model.reasoningEfforts).length === 0) throw fail('INVALID_DOCUMENT');
-    for (const [effort, wire] of Object.entries(model.reasoningEfforts)) {
-      if (!EFFORTS.has(effort) || !(effort === 'off' && wire === null) && !(text(wire, 64) && /^[A-Za-z0-9_-]+$/.test(wire))) throw fail('INVALID_DOCUMENT');
-    }
-  }
-}
-
-function compatValid(compat) {
+function compatValid(compat, path) {
   if (compat === undefined) return;
-  keys(compat, COMPAT_KEYS);
-  if (Object.keys(compat).length === 0) throw fail('INVALID_DOCUMENT');
-  if (Object.hasOwn(compat, 'supportsDeveloperRole') && typeof compat.supportsDeveloperRole !== 'boolean') throw fail('INVALID_DOCUMENT');
-  if (Object.hasOwn(compat, 'maxTokensField') && !MAX_TOKENS_FIELDS.has(compat.maxTokensField)) throw fail('INVALID_DOCUMENT');
+  if (!plain(compat)) invalid(path);
+  for (const [key, value] of Object.entries(compat)) {
+    if (!text(key) || forbiddenKey.test(key)) invalid(`${path}: forbidden key`);
+    if (typeof value !== 'boolean' && !Number.isFinite(value) && !text(value, 4096)) invalid(`${path}: expected safe scalar`);
+  }
+}
+
+function modelValid(model, path) {
+  keys(model, path, ['id'], ['name', 'contextWindow', 'maxTokens', 'input', 'reasoningEfforts', 'compat']);
+  compatValid(model.compat, `${path}.compat`);
+  if (!text(model.id)) invalid(`${path}.id`);
+  if (model.name !== undefined && !text(model.name)) invalid(`${path}.name`);
+  for (const key of ['contextWindow', 'maxTokens']) {
+    if (model[key] !== undefined && (!Number.isSafeInteger(model[key]) || model[key] <= 0)) invalid(`${path}.${key}`);
+  }
+  const { input, reasoningEfforts } = model;
+  if (input !== undefined && (!Array.isArray(input) || input.length > 2 || input.some(value => !['text', 'image'].includes(value)) || new Set(input).size !== input.length)) invalid(`${path}.input`);
+  if (reasoningEfforts === undefined || reasoningEfforts === false) return;
+  if (!plain(reasoningEfforts) || !Object.keys(reasoningEfforts).length) invalid(`${path}.reasoningEfforts`);
+  for (const [effort, wire] of Object.entries(reasoningEfforts)) {
+    if (!/^[a-z][a-z0-9_-]{0,31}$/i.test(effort) || forbiddenKey.test(effort)) invalid(`${path}.reasoningEfforts: invalid key`);
+    if (effort === 'off' && wire === null) continue;
+    if (typeof wire !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(wire)) invalid(`${path}.reasoningEfforts: invalid value`);
+  }
 }
 
 export function validate(document) {
-  safeTree(document);
-  if (!Array.isArray(document) || document.length !== 1) throw fail('INVALID_DOCUMENT');
+  if (!Array.isArray(document) || document.length !== 1) invalid('expected one plugin');
   const [row] = document;
-  keys(row, ['id', 'name', 'config'], ['id', 'name', 'config']);
-  if (row.id !== 'llm-pi-ai' || row.name !== '@deepseek-ai/dsh-llm-pi-ai') throw fail('INVALID_DOCUMENT');
-  keys(row.config, ['providers'], ['providers']);
+  keys(row, 'plugin', ['id', 'name', 'config']);
+  if (row.id !== 'llm-pi-ai' || row.name !== '@deepseek-ai/dsh-llm-pi-ai') invalid('plugin.id or plugin.name');
+  keys(row.config, 'config', ['providers']);
   const providers = row.config.providers;
-  if (!plain(providers)) throw fail('INVALID_DOCUMENT');
+  if (!plain(providers)) invalid('providers: expected object');
   const names = Object.keys(providers);
-  if (!names.length || names.length > CREDENTIALS.size || names.some(name => !CREDENTIALS.has(name))) throw fail('INVALID_DOCUMENT');
+  if (!names.length || names.length > 64) invalid('providers: expected 1..64 entries');
   const credentialEnv = new Set();
   const routeHashes = [];
-  for (const name of names) {
+  for (const [index, name] of names.entries()) {
+    const path = `providers[${index}]`;
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(name) || forbiddenKey.test(name)) invalid(`${path}: invalid name`);
     const provider = providers[name];
-    keys(provider, ['displayName', 'apiKeyEnv', 'api', 'baseURL', 'models', 'compat'], ['apiKeyEnv', 'api', 'baseURL', 'models']);
-    if (Object.hasOwn(provider, 'displayName') && !text(provider.displayName)) throw fail('INVALID_DOCUMENT');
-    // Exact per-provider keys also exclude case aliases of launcher controls on Windows.
-    if (provider.apiKeyEnv !== CREDENTIALS.get(name) || !APIS.has(provider.api)) throw fail('INVALID_DOCUMENT');
-    if (!text(provider.baseURL, 2048) || /[?#\\\s]/u.test(provider.baseURL) || !/^https?:\/\//u.test(provider.baseURL)) throw fail('INVALID_DOCUMENT');
-    let url;
-    try { url = new URL(provider.baseURL); } catch { throw fail('INVALID_DOCUMENT'); }
-    if (!['https:', 'http:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash) throw fail('INVALID_DOCUMENT');
-    compatValid(provider.compat);
-    if (!Array.isArray(provider.models) || provider.models.length === 0 || provider.models.length > 100) throw fail('INVALID_DOCUMENT');
+    keys(provider, path, ['apiKeyEnv', 'api', 'baseURL', 'models'], ['displayName', 'compat']);
+    const { apiKeyEnv, api, baseURL, models } = provider;
+    if (provider.displayName !== undefined && !text(provider.displayName)) invalid(`${path}.displayName`);
+    if (typeof apiKeyEnv !== 'string' || !/^[A-Z][A-Z0-9_]{1,127}$/.test(apiKeyEnv) || reservedEnv.has(apiKeyEnv) ||
+        /^(?:DSH_|LD_|DYLD_|PYTHON|NPM_)/.test(apiKeyEnv)) invalid(`${path}.apiKeyEnv: invalid or reserved`);
+    if (typeof api !== 'string' || !/^[a-z][a-z0-9-]{1,63}$/.test(api)) invalid(`${path}.api`);
+    if (!text(baseURL, 2048) || /[?#\\\s]/u.test(baseURL) || !/^https?:\/\//u.test(baseURL) || !URL.canParse(baseURL)) invalid(`${path}.baseURL`);
+    const url = new URL(baseURL);
+    if (!url.hostname || url.username || url.password || url.search || url.hash) invalid(`${path}.baseURL`);
+    compatValid(provider.compat, `${path}.compat`);
+    if (!Array.isArray(models) || !models.length || models.length > 100) invalid(`${path}.models: expected 1..100 entries`);
     const ids = new Set();
-    for (const model of provider.models) {
-      modelValid(model);
-      if (ids.has(model.id)) throw fail('INVALID_DOCUMENT');
+    for (const [i, model] of models.entries()) {
+      modelValid(model, `${path}.models[${i}]`);
+      if (ids.has(model.id)) invalid(`${path}.models[${i}].id: duplicate`);
       ids.add(model.id);
     }
-    credentialEnv.add(provider.apiKeyEnv);
+    credentialEnv.add(apiKeyEnv);
     // Pin existing destinations without freezing the model catalog or the patch file.
-    routeHashes.push(createHash('sha256').update(JSON.stringify([name, provider.api, provider.baseURL, provider.apiKeyEnv])).digest('hex'));
+    routeHashes.push(digest(JSON.stringify([name, api, baseURL, apiKeyEnv])));
   }
   return { apiKeyEnv: [...credentialEnv].sort(), routeHashes: routeHashes.sort() };
 }
 
-/** Verify an operator-owned JSON launch overlay, without importing plugins or
- * resolving credentials. Returns only the verified handle, never configuration.
- * Recheck immediately before launch: the CLI reopens this path, so this is not
- * protection against a hostile same-user writer replacing it after verification.
- * Unknown fields (including unlisted compat fields and headers) fail closed.
+/** Verify an operator-owned JSON launch overlay without resolving credentials.
+ * The CLI reopens the path; recheck immediately before launch.
  */
 export async function verifyProviderPatch(options) {
-  if (!plain(options) || Object.keys(options).some(key => !['path', 'sha256'].includes(key))) throw fail('INVALID_CONFIG');
+  if (!plain(options) || Object.keys(options).some(key => !['path', 'sha256'].includes(key))) throw fail('INVALID_CONFIG', 'expected path and sha256');
   const { path, sha256 } = options;
-  if (typeof path !== 'string' || path.length > 32768 || path.includes('\0') || !isAbsolute(path) || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw fail('INVALID_CONFIG');
+  if (typeof path !== 'string' || path.length > 32768 || path.includes('\0') || !isAbsolute(path)) throw fail('INVALID_CONFIG', 'expected absolute path');
+  if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw fail('INVALID_CONFIG', 'invalid sha256');
   const bytes = await readPatch(path);
-  if (digest(bytes) !== sha256) throw fail('HASH_MISMATCH');
+  if (digest(bytes) !== sha256) throw fail('HASH_MISMATCH', 'file digest differs');
   let document;
-  try { document = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { throw fail('INVALID_DOCUMENT'); }
+  try { document = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { throw fail('INVALID_DOCUMENT', 'invalid UTF-8 or JSON'); }
   return { path, sha256, ...validate(document) };
 }
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 async function readPatch(path) {
   try {
-    const before = await lstat(path);
-    if (!before.isFile() || before.isSymbolicLink() || before.size > MAX_BYTES) throw Error();
-    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    try {
-      const opened = await handle.stat();
-      if (!opened.isFile() || opened.size > MAX_BYTES || opened.dev !== before.dev || opened.ino !== before.ino) throw Error();
-      const buffer = Buffer.alloc(MAX_BYTES + 1);
-      let used = 0;
-      while (used < buffer.length) {
-        const { bytesRead } = await handle.read(buffer, used, buffer.length - used, null);
-        if (bytesRead === 0) break;
-        used += bytesRead;
-      }
-      if (used > MAX_BYTES) throw Error();
-      const after = await lstat(path);
-      if (!after.isFile() || after.isSymbolicLink() || after.dev !== opened.dev || after.ino !== opened.ino) throw Error();
-      return buffer.subarray(0, used);
-    } finally { await handle.close(); }
-  } catch { throw fail('UNREADABLE'); }
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.size > MAX_BYTES) throw Error();
+    const bytes = await readFile(path);
+    if (bytes.length > MAX_BYTES) throw Error();
+    return bytes;
+  } catch { throw fail('UNREADABLE', 'expected a readable regular file up to 256 KiB'); }
 }
 
 // Run the installed YAML reader without mounting desktop plugins, resolving
@@ -158,5 +133,5 @@ export async function desktopProviders(home, runtime, previous) {
     task.child.stdin.on('error', () => {}).end(bytes);
     const { stdout } = await task;
     return { sha256, ...JSON.parse(stdout) };
-  } catch { throw fail('INVALID_DOCUMENT'); }
+  } catch { throw fail('INVALID_DOCUMENT', 'desktop provider reader failed'); }
 }

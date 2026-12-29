@@ -26,7 +26,7 @@ const direct = input => input?.sourceBackend !== 'dsh' && input?.backend !== 'ds
 const defaultRoot = external => external ? join(home(), '.acpx', 'project-access') : join(home(), '.dsh', 'collaboration', 'project-access');
 const operatorPolicy = () => process.env.DSH_ACP_CONFIG ?? join(home(), '.dsh', 'collaboration', 'acp-policy.json');
 
-async function operatorDefaults(input, options) {
+async function operatorDefaults(directory, options) {
   if (options.standalone || options.disableDefaultDevelop === true) return undefined;
   const path = options.root === undefined ? operatorPolicy() : options.policyPath;
   if (path === undefined) return undefined;
@@ -43,9 +43,6 @@ async function operatorDefaults(input, options) {
         !['workspace-write', 'danger-full-access'].includes(policy.defaultPermissionMode) ||
         !validAccess || policy.collaboration?.mutualDispatch !== true) return undefined;
     if (defaultAccess === 'full' && (!Array.isArray(policy.permissionModes) || !policy.permissionModes.includes('danger-full-access'))) return undefined;
-    const cwd = normalize(input.cwd);
-    const directory = await project(input, options.root ?? defaultRoot());
-    if (directory.cwd !== cwd) throw unsafe();
     const generation = [directory.cwd, directory.directoryId, 'operator-default', createHash('sha256').update(text).digest('hex')];
     return {
       develop: generation,
@@ -75,39 +72,45 @@ function storage(options, external) {
 }
 
 function projectPath(value, root) {
-  const path = absolute(value), cwd = normalize(path), store = normalize(root);
-  if (dirname(dirname(cwd)) === dirname(cwd) || contains(cwd, home()) || cwd === normalize(tmpdir()) ||
-      contains(store, cwd) || contains(cwd, store)) throw invalid('Choose one project, not a root, home, temporary or authorization directory.');
-  return path;
+  const cwd = normalize(absolute(value)), store = normalize(root), account = home();
+  const system = windows
+    ? ['Windows', 'Program Files', 'Program Files (x86)'].map(name => join(parse(cwd).root, name))
+    : ['/etc', '/private/etc', '/usr', '/bin', '/sbin', '/System'];
+  if (dirname(cwd) === cwd || contains(cwd, account) || cwd === normalize(tmpdir()) ||
+      contains(store, cwd) || contains(cwd, store) ||
+      ['.dsh', '.acpx', '.codex', '.gemini', '.ssh'].some(name => contains(join(account, name), cwd)) ||
+      system.some(path => contains(normalize(path), cwd))) {
+    throw invalid('Choose a project outside protected directories.');
+  }
+  return cwd;
 }
 
-// Inspect ancestors too: checking just the final lstat misses a junction further up.
-// A created directory must be checked in the same way as a pre-existing one.
+// The private ledger must not be redirected through a project alias.
 async function directory(path, create = false) {
-  let current = parse(path).root, stat;
-  for (const segment of path.slice(current.length).split(sep)) {
-    current = join(current, segment);
-    try { stat = await lstat(current, big); }
-    catch (e) {
-      if (e.code !== 'ENOENT' || !create) throw e;
-      try { await mkdir(current, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-      stat = await lstat(current, big);
-    }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw unsafe();
-  }
-  const canonical = normalize(await realpath(path));
-  if (!stat.ino || canonical !== normalize(path) || identity(await lstat(canonical, big)) !== identity(stat)) throw unsafe();
+  if (create) await mkdir(path, { recursive: true, mode: 0o700 });
+  const stat = await lstat(path, big);
+  if (!stat.isDirectory() || !stat.ino || normalize(await realpath(path)) !== normalize(path)) throw unsafe();
   return stat;
 }
 
-async function project(input, root) {
+async function project(input, root, allowMissing = false) {
   const { sourceBackend, backend } = input ?? {};
   if (!validDirection(sourceBackend, backend)) throw invalid('Select two different backends: dsh, codex or antigravity.');
   const path = projectPath(input.cwd, root);
   try {
-    const stat = await directory(path);
-    return { cwd: normalize(path), sourceBackend, backend, directoryId: identity(stat) };
-  } catch { throw invalid('The project must be an existing local directory without symlinks or junctions.'); }
+    const cwd = projectPath(await realpath(path), root);
+    const stat = await lstat(cwd, big);
+    if (!stat.isDirectory() || !stat.ino) throw invalid();
+    return { cwd, sourceBackend, backend, directoryId: identity(stat) };
+  } catch (error) {
+    if (allowMissing && error.code === 'ENOENT') return { cwd: path, sourceBackend, backend };
+    throw invalid('Choose an existing local project directory outside protected paths.');
+  }
+}
+
+async function verifyProject(input, root, id) {
+  const current = await project(input, root);
+  if (!sameRoute(current, id) || current.directoryId !== id.directoryId) throw unsafe();
 }
 
 // A private account is the trust boundary. This digest detects accidental damage,
@@ -123,7 +126,7 @@ function decode(bytes, root) {
   const seen = new Set();
   for (const row of records) {
     if (!row || !allowed(row) || Object.keys(row).some(k => !['cwd', 'sourceBackend', 'backend', 'directoryId', 'scope', 'issuedAt', 'expiresAt', 'revoked'].includes(k)) ||
-        normalize(projectPath(row.cwd, root)) !== row.cwd || typeof row.directoryId !== 'string' || !/^\d+:[1-9]\d*:\d+$/.test(row.directoryId) ||
+        projectPath(row.cwd, root) !== row.cwd || typeof row.directoryId !== 'string' || !/^\d+:[1-9]\d*:\d+$/.test(row.directoryId) ||
         !Number.isSafeInteger(row.issuedAt) || row.issuedAt <= 0 || !Number.isSafeInteger(row.expiresAt) || row.expiresAt > 8640000000000000 ||
         row.expiresAt < row.issuedAt || (row.expiresAt === row.issuedAt && !row.revoked) || row.expiresAt - row.issuedAt > minutes[row.scope] * 60000 || typeof row.revoked !== 'boolean') throw unsafe();
     const key = JSON.stringify([row.cwd, row.sourceBackend, row.backend, row.scope]);
@@ -186,11 +189,11 @@ async function readAccess(input, options) {
   // An explicit project decision owns this direction until an operator re-grants it.
   const hasDevelopRow = rows.some(row => row.scope === 'develop');
   const hasFullRow = rows.some(row => row.scope === 'full');
-  const defaults = hasDevelopRow && hasFullRow ? undefined : await operatorDefaults(input, options);
+  const defaults = hasDevelopRow && hasFullRow ? undefined : await operatorDefaults(id, options);
   const defaultGeneration = hasDevelopRow ? undefined : defaults?.develop;
   const defaultFull = hasFullRow ? undefined : defaults?.full;
   const access = { cwd: id.cwd, review: false, develop: !!defaultGeneration, full: !!defaultFull, managed: rows.length > 0 || !!defaultGeneration || !!defaultFull };
-  if ((await project(id, store.root)).directoryId !== id.directoryId) throw unsafe();
+  await verifyProject(input, store.root, id);
   const now = Date.now();
   let generation = defaultGeneration;
   for (const row of rows) if (row.directoryId === id.directoryId && live(row, now)) {
@@ -256,9 +259,8 @@ export async function operatorProjectAccess(action, input, confirm, options = {}
   const { scope, ttlMinutes } = input;
   const grant = action === 'grant';
   if (grant ? !Number.isSafeInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > minutes[scope] : ttlMinutes !== undefined) throw invalid(`Only grant takes --ttl-minutes (1–${minutes[scope]}).`);
-  const path = projectPath(input.cwd, store.root);
   // A removed project must still be revocable by its stored absolute pathname.
-  const id = grant ? await project(input, store.root) : { cwd: normalize(path), sourceBackend: input.sourceBackend, backend: input.backend };
+  const id = await project(input, store.root, !grant);
   const summary = { action, ...(options.standalone && { standalone:true }), cwd: id.cwd, sourceBackend: id.sourceBackend, backend: id.backend, scope, ...(grant ? { ttlMinutes } : {}) };
   if (typeof confirm !== 'function' || await confirm({ ...summary }) !== true) throw invalid('No operator confirmation; authorization was not changed.');
   const parent = dirname(store.root);
@@ -269,8 +271,8 @@ export async function operatorProjectAccess(action, input, confirm, options = {}
     if (identity(await directory(parent)) !== identity(base)) throw unsafe();
     const rows = await readLedger(store);
     const index = rows.findIndex(row => sameGrant(summary, row));
+    if (grant || index === -1) await verifyProject(input, store.root, id);
     if (grant) {
-      if ((await project(summary, store.root)).directoryId !== id.directoryId) throw unsafe();
       const issuedAt = Date.now();
       const row = { ...id, scope, issuedAt, expiresAt: issuedAt + ttlMinutes * 60000, revoked: false };
       if (index === -1) rows.push(row); else rows[index] = row;
@@ -278,10 +280,10 @@ export async function operatorProjectAccess(action, input, confirm, options = {}
       if (index !== -1) rows[index].revoked = true;
       else {
         // A default-only permission has no ledger row to mark revoked.
-        const defaults = await operatorDefaults(input, options);
+        const defaults = await operatorDefaults(id, options);
         if (!((scope === 'develop' && defaults?.develop) || (scope === 'full' && defaults?.full))) throw invalid('No matching project grant to revoke.');
         const issuedAt = Date.now();
-        rows.push({ ...await project(input, store.root), scope, issuedAt, expiresAt: issuedAt, revoked: true });
+        rows.push({ ...id, scope, issuedAt, expiresAt: issuedAt, revoked: true });
       }
     }
     await replace(store, rows);

@@ -20,13 +20,18 @@ function file(value, label) {
   }
   throw fail('RUNTIME_PATH_INVALID', `${label} must name a regular file`);
 }
+function compatible(value, version) {
+  if (typeof value !== 'string') return false;
+  const match = /^(0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/.exec(value);
+  return match?.[1] === version.split('.')[0] && !match[2]?.split('.').some(id => /^0\d+$/.test(id));
+}
 function packageAt(directory, name, version) {
   const manifestPath = file(join(directory, 'package.json'), name === '@openai/codex' ? 'Codex npm package (check DSH_CODEX_PACKAGE_DIR or CODEX_PATH)' : name);
   let manifest;
   try { manifest = JSON.parse(readFileSync(manifestPath, 'utf8')); }
   catch (cause) { throw fail('RUNTIME_PACKAGE_INVALID', `${name} package.json is invalid`, cause); }
   if (manifest?.name !== name) throw fail('RUNTIME_PACKAGE_INVALID', `Expected package ${name}`);
-  if (version && manifest.version !== version) throw fail('RUNTIME_VERSION_UNSUPPORTED', `${name} ${version} is required; found ${manifest.version}`);
+  if (version && !compatible(manifest.version, version)) throw fail('RUNTIME_VERSION_UNSUPPORTED', `${name} ${version.split('.')[0]}.x is required; found ${manifest.version}`);
   return { directory: dirname(manifestPath), manifestPath, manifest };
 }
 function selectedPackage(name, version, envKey, { env = process.env, root = repositoryRoot, platform } = {}) {

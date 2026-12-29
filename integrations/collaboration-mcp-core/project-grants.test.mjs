@@ -3,7 +3,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir, userInfo } from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
+import os, { tmpdir, userInfo } from 'node:os';
 import { dirname, join, parse, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -115,15 +116,44 @@ test('replacement directory never inherits grants, including replacement during 
   assert.equal((await run(['list']))[0].status, 'revoked');
 });
 
-test('junction/symlink ancestors and aliases cannot grant, consult or redirect state', async t => {
-  const { base, cwd, id, root, run, check } = await fixture(t);
+test('ordinary home projects are allowed, protected roots and their aliases are refused', async t => {
+  const { base, id, run, check } = await fixture(t);
+  const home = join(base, 'home'), cwd = join(home, 'projects', 'my-app');
+  await mkdir(cwd, { recursive: true });
+  const account = userInfo();
+  const mock = t.mock.method(os, 'userInfo', () => ({ ...account, homedir: home }));
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  await run(args('grant', { ...id, cwd }));
+  assert.equal((await check({ ...id, cwd })).review, true);
+  for (const name of ['', '.dsh', '.acpx', '.codex', '.gemini', '.ssh']) {
+    const path = join(home, name);
+    await mkdir(join(path, 'nested'), { recursive: true });
+    const alias = join(base, 'alias' + name);
+    await symlink(path, alias, windows ? 'junction' : 'dir');
+    for (const target of [path, alias, ...(name ? [join(alias, 'nested')] : [])]) {
+      await assert.rejects(run(args('grant', { ...id, cwd: target })), invalid);
+    }
+  }
+});
+
+test('junctions and their children share grants with the real project', async t => {
+  const { base, cwd, id, run, check } = await fixture(t);
   const target = join(cwd, 'child'), alias = join(base, 'alias');
   await mkdir(target);
   await symlink(cwd, alias, windows ? 'junction' : 'dir');
   for (const path of [alias, join(alias, 'child')]) {
-    await assert.rejects(check({ ...id, cwd: path }), invalid);
-    await assert.rejects(run(args('grant', { ...id, cwd: path })), invalid);
+    const route = { ...id, cwd: path };
+    const real = await realpath(path);
+    assert.equal((await run(args('grant', route))).cwd, canonical(real));
+    assert.equal((await check({ ...id, cwd: real })).review, true);
+    await run(args('revoke', route));
+    assert.equal((await check(route)).review, false);
   }
+});
+
+test('an alias cannot redirect the grants ledger', async t => {
+  const { cwd, id, root, run, check } = await fixture(t);
   await symlink(cwd, root, windows ? 'junction' : 'dir');
   await assert.rejects(check(), unsafe);
   await assert.rejects(run(args('grant', id)), unsafe);
