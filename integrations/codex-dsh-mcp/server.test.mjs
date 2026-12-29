@@ -570,9 +570,9 @@ test('private AG binding never silently ensures a missing session, child env exc
 test('Windows Worker gets one unambiguous SystemRoot without changing the host or other keys', () => {
   const root = 'E:\\OS', base = { WINDIR:'F:\\Other', PATH:'bin', DSH_COLLAB_CODEX_TO_AGY:'1' };
   const filter = (vars, platform='win32') => workerEnv({ ...base, NODE_OPTIONS:'private', ...vars }, platform);
-  assert.deepEqual(workerEnv({Path:'bin', appData:'a', teMp:'t', dsh_acpx_package_dir:'p', DSH_COLLAB_DEBUG:'1',
+  assert.deepEqual(workerEnv({Path:'bin', appData:'a', teMp:'t', dsh_agy_path:'p', DSH_COLLAB_DEBUG:'1',
     CODEX_WINDOWS_REGISTERED_CORE:'private', NODE_OPTIONS:'private'}, 'win32'),
-    {PATH:'bin', APPDATA:'a', TEMP:'t', DSH_ACPX_PACKAGE_DIR:'p', DSH_COLLAB_DEBUG:'1', DSH_COLLAB_CODEX_TO_AGY:'1'});
+    {PATH:'bin', APPDATA:'a', TEMP:'t', DSH_AGY_PATH:'p', DSH_COLLAB_DEBUG:'1', DSH_COLLAB_CODEX_TO_AGY:'1'});
   assert.deepEqual(workerEnv({Path:'bin',PATH:'local'}, 'linux'),{Path:'bin',PATH:'local',DSH_COLLAB_CODEX_TO_AGY:'1'});
   for (const key of ['SYSTEMROOT','SystemRoot','sYsTeMrOoT']) {
     const input = Object.freeze({ [key]:root });

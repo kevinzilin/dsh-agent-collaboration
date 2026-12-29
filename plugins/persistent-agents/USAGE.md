@@ -109,21 +109,21 @@ Antigravity 的 `delegate_to_codex` / `codex_send` 可在发送时携带模型�
 
 保留完整目录结构。从源码安装时在根目录执行 `npm ci --ignore-scripts`。精简 ZIP 已包含锁定的 `acpx@0.23.0` 与 `@agentclientprotocol/codex-acp@2.13.0`，无需再安装依赖。这两个版本约束针对协作依赖。Codex CLI 单独选择，版本仅用于诊断。安装依赖本身不代表登录、额度、生成或真实恢复已验证。
 
-路径按需解析，不在导入 runner 时加载依赖，因此缺少 acpx 不影响纯 fixture 测试。ACPX 和适配器默认只查本仓库根 `node_modules` 的 package entry（支持包管理器符号链接），不查 cwd、父项目、PATH 或全局 npm。版本不符、缺少固定内部模块或缺少 binary 都明确失败；不会自动安装、下载、调用模型或切换全局版本。`@openclaw/fs-safe/file-lock` 从选定 acpx package 解析，兼容 npm hoist，不假设嵌套路径。
+路径按需解析，不在导入 runner 时加载原生依赖。Codex ACP 适配器默认只查本仓库根 `node_modules` 的 package entry（支持包管理器符号链接），不查 cwd、父项目、PATH 或全局 npm；版本不符或缺少可执行文件时立即失败，不会自动安装、下载、调用模型或切换全局版本。持久会话已移除 `acpx` 依赖，直接通过原生 ACP JSON-RPC 与自有单文件会话存储运行。
 
 | 环境变量 | 含义 |
 | --- | --- |
 | `DSH_INSTALL_DIR` | 安装版隔离检查使用的 CLI 包绝对目录。桌面组件直接使用宿主的 `profileContext.installAnchor`。 |
 | `DSH_NODE_EXECUTABLE` | DSH 提供的运行时可执行文件。Desktop 可为 Electron；worker 显式设置 `ELECTRON_RUN_AS_NODE=1`。非 DSH 启动入口应明确提供合适 Node 运行时，不能依赖固定系统目录。 |
-| `DSH_ACPX_PACKAGE_DIR` | 可选：指定完整 `acpx@0.23.0` package 绝对目录（含 manifest、dist 与可解析依赖）；设置但无效时立即失败，不回退。 |
-| `DSH_CODEX_ACP_PACKAGE_DIR` | 可选：指定 `@agentclientprotocol/codex-acp@2.13.0` package 绝对目录。 |
-| `CODEX_PATH` | 优先使用指定的原生可执行文件绝对路径。显式路径失效时停止。 |
+| `DSH_CODEX_ACP_PACKAGE_DIR` | 可选：指定 `@agentclientprotocol/codex-acp`（2.x）package 绝对目录。 |
+| `CODEX_PATH` | 优先使用指定的原生 Codex 可执行文件绝对路径。显式路径失效时停止。 |
 | `DSH_CODEX_PACKAGE_DIR` | 其次使用指定的官方 npm 包 `@openai/codex` 的绝对目录（含 package.json）。Windows 未指定时使用 `%APPDATA%/npm/node_modules/@openai/codex`。非 Windows 或自定义安装位置请设置其中一项。 |
+| `DSH_AGY_PATH` | 可选：指定持久 runner 所用的 Antigravity（`agy` / `agy.exe`）可执行文件绝对路径。 |
 | `AGY_EXECUTABLE` | 一次性路由所用的 Antigravity 可执行文件绝对路径，也可用该组件的 `antigravity` 配置。 |
 
 健康检查和启动应继承相同的宿主设置。每次启动从选定包内解析平台依赖或旧版内置 vendor，随原地升级更新。缺失时不会改用适配器附带的 CLI 或旧副本。
 
-一次性路由的 `codexArgs` 留空时使用仓库内 [codex-launch.mjs](<../../integrations/acpx/codex-launch.mjs>)，参数按独立 argv 传递。两个后端默认拒绝审批请求。缺少 Antigravity 可执行文件路径会阻止一次性路由组件激活，其他组件独立加载。持久 runner 仍要求显式配置 acpx 的共享 launcher，详见 [Agent 协作](../agent-collaboration/README.md)。
+一次性路由的 `codexArgs` 留空时使用仓库内 [codex-launch.mjs](<../../integrations/acpx/codex-launch.mjs>)，参数按独立 argv 传递。两个后端默认拒绝审批请求。缺少 Antigravity 可执行文件路径会阻止一次性路由组件激活，其他组件独立加载。
 
 ## 隔离验证
 

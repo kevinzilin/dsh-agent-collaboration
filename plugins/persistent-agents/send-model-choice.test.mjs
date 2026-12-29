@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { apply } from './index.js';
@@ -144,12 +144,13 @@ for (const backend of ['codex', 'antigravity']) test(`DSH carries independent ${
   const { tools, activations, lines } = await plugin();
   const root = await temporaryRoot(t);
   const seen = [];
+  const agy = join(root, process.platform === 'win32' ? 'agy.exe' : 'agy');
+  await writeFile(agy, '', {mode:0o700});
   const deps = { root, withSessionLock: directLock,
-    run: args => run(args, async argv => {
-      assert.deepEqual(argv.slice(-2), ['config', 'show']);
-      return { rows: [{ agents: { [backend]: { argv: ['offline'] } } }] };
-    }, {
-      configuredFirstTurn: async options => { seen.push(options); return { ok: true, text: 'done' }; },
+    run: args => run(args, undefined, {
+      resolveAgyLaunchPath: () => agy,
+      resolveCodexLaunchPaths: () => ({codexPath:process.execPath}),
+      lifecycle: {sendTurn: options => { seen.push(options); return { ok:true, text:'done' }; }},
       saveTrace: () => assert.fail('no user traces'),
     }),
   };

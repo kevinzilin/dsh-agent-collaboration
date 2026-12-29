@@ -1,4 +1,4 @@
-// Opt-in: real ACPX + worker + mock ACP executable, never a user account or model.
+// Opt-in: real workers and session store + isolated native ACP fixtures, never a user account or model.
 import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { resolveAcpxPaths } from '../acpx/runtime-paths.mjs';
+import { createSessionStore } from '../../plugins/persistent-agents/session-store.mjs';
 import { runCollaboration } from '../../plugins/persistent-agents/collaboration-worker.mjs';
 import { handleRequest } from '../../plugins/persistent-agents/runner.mjs';
 import { startMcpServer } from '../antigravity-codex-mcp/server.mjs';
@@ -22,13 +22,16 @@ if (!process.argv[2]) {
     const cwd = join(root,'project'), exe=join(root,process.platform==='win32'?'agy.exe':'agy');
     await mkdir(cwd); await mkdir(join(root,'.acpx')); await mkdir(join(root,'Temp'));
     await copyFile(process.execPath,exe);
-    await copyFile(new URL('./offline-acp-fixture.cjs',import.meta.url),join(cwd,'acp'));
+    // Native ACP denies with a cancelled outcome instead of a reject option.
+    // Adapt the throwaway peer only. Missing or malformed replies must still fail.
+    const fixture = (await readFile(new URL('./offline-acp-fixture.cjs',import.meta.url),'utf8'))
+      .replace('reply.outcome.optionId', "reply.outcome.outcome === 'cancelled' ? 'no' : reply.outcome.optionId");
+    await writeFile(join(cwd,'acp'),fixture);
     const adapter = join(root,'mock-adapter');
     await mkdir(join(adapter,'dist'),{recursive:true});
     await writeFile(join(adapter,'package.json'), JSON.stringify({name:'@agentclientprotocol/codex-acp', version:'2.13.0'}));
-    await copyFile(new URL('./offline-acp-fixture.cjs',import.meta.url),join(adapter,'dist','index.js'));
-    const launcher = fileURLToPath(new URL('../acpx/codex-launch.mjs',import.meta.url));
-    await writeFile(join(root,'.acpx','config.json'),JSON.stringify({agents:{antigravity:{argv:[exe,'acp']},codex:{argv:[process.execPath,launcher]}}}));
+    await writeFile(join(adapter,'dist','index.js'),fixture);
+    await writeFile(join(root,'.acpx','config.json'),JSON.stringify({agents:{antigravity:{command:exe}}}));
     const env={MOCK_CODEX:'1', DSH_CODEX_ACP_PACKAGE_DIR:adapter, CODEX_PATH:process.execPath, HOME:root,USERPROFILE:root,SUB_API_KEY:'fixture-only',APPDATA:root,LOCALAPPDATA:root};
     for(const k of ['PATH','TMP','TEMP','SystemRoot','WINDIR','COMSPEC','PATHEXT']) if(process.env[k])env[k]=process.env[k];
     const child=spawn(process.execPath,[fileURLToPath(import.meta.url),root],{cwd,env,stdio:'inherit',windowsHide:true});
@@ -69,6 +72,17 @@ if (!process.argv[2]) {
   }
   const ledger = {root:join(root,'.acpx','project-access'),standalone:true};
   const projectAccess = route => readAccess(route,ledger);
+  const store = createSessionStore();
+  // The delegated worker binds a public label to a private runner name.
+  async function delegatedName(nativeSessionId) {
+    const dir = join(root,'.acpx','codex-antigravity');
+    for (const file of await readdir(dir)) {
+      const binding = JSON.parse(await readFile(join(dir,file),'utf8'));
+      if (binding.nativeSessionId === nativeSessionId) return binding.name;
+    }
+    assert.fail('No binding for the mock ACP session');
+  }
+
   async function lifecycle(sourceBackend,backend) {
     const session='matrix-'+sourceBackend+'-'+backend;
     const id={cwd,session};
@@ -94,20 +108,6 @@ if (!process.argv[2]) {
       const {state,result}=await call('collab_result',{jobId});
       return {state,answer:result.answer,code:result.error?.code};
     };
-    const storage=await import(new URL('./ipc-CyhxsuDZ.js',resolveAcpxPaths().runtimeUrl));
-    const checkpoint=async recordId=>{
-      const record=await storage.R(recordId);
-      const files=await readdir(storage.gt());
-      return {record,locked:files.some(file=>join(storage.gt(),file)===storage.vt(recordId))};
-    };
-    const findRecord=async native=>{
-      for(const name of await readdir(storage.gt())){
-        if(!/^[a-f0-9-]{36}\.json$/.test(name))continue;
-        const r=await storage.R(name.slice(0,-5));
-        if(r.acpSessionId===native)return r.acpxRecordId;
-      }
-      assert.fail('missing native record');
-    };
     await operatorProjectAccess('grant',{...grant,ttlMinutes:5},async()=>true,grants);
     await writeFile('probe-approvals','');
     if(dsh && backend==='antigravity'){
@@ -116,7 +116,7 @@ if (!process.argv[2]) {
       process.env.MOCK_DSH='1';
     }
     try{
-      let native,recordId,prefix=[];
+      let native,recordId,runnerName,prefix=[];
       for(const [step,access,n] of [['start','read',1],['startup','read',1],['edit','develop',2],['review','read',3],['disconnect','read',4]]){
         const fault=['startup','disconnect'].includes(step);
         if(fault)await writeFile(step,'');
@@ -124,32 +124,37 @@ if (!process.argv[2]) {
         try{outcome=await dispatch(step,access);}finally{if(fault)await rm(step);}
         const current=await saved();
         native??=current.sessionId;
-        recordId??=await findRecord(native);
-        const {record,locked}=await checkpoint(recordId);
-        console.log(session,step,native,current.count,outcome.state,outcome.code??outcome.answer,'pid',record.pid,'locked',locked);
+        runnerName ??= dsh ? session : backend === 'codex' ? 'agy-'+session : await delegatedName(native);
+        const record = await store.readSnapshot({backend,cwd,session:runnerName});
+        assert.ok(record, 'missing native session checkpoint');
+        recordId ??= record.recordId;
+        console.log(session,step,current.count,outcome.state,outcome.code??outcome.answer,record.state);
+        assert.equal(record.recordId,recordId);
         assert.equal(current.sessionId,native);
-        assert.equal(record.acpSessionId,native);
+        assert.equal(record.nativeSessionId,native);
         assert.equal(current.count,n);
-        assert.deepEqual(record.messages.slice(0,prefix.length),prefix);
+        assert.deepEqual(record.history.slice(0,prefix.length),prefix);
+        assert.equal(record.locked,false);
         if(step==='disconnect'){
           assert.equal(outcome.state,'unknown');
-          assert.ok(locked);
+          // Durable quarantine survives release of the transient writer lock.
+          assert.equal(record.state,'unknown');
           break;
         }
-        assert.equal(record.pid??null,null);
-        assert.equal(locked,false);
+        assert.equal(record.state,'idle');
         if(step==='startup'){
           assert.equal(outcome.state,'failed');
           assert.equal(outcome.code,'AGENT_STARTUP_FAILED');
-          assert.deepEqual(record.messages,prefix);
+          assert.deepEqual(record.history,prefix);
           continue;
         }
         assert.equal(outcome.state,'completed');
-        assert.equal(record.lastRequestId,session+'-'+step);
+        assert.equal(record.lastTurn.requestId,session+'-'+step);
         const mode=backend==='codex'?' mode='+(access==='develop'?'workspace-write':'read-only'):'';
         assert.equal(outcome.answer,'neon/high #'+n+mode+' edit='+(access==='develop'?'yes':'no')+' execute=no');
-        assert.ok(record.messages.length>prefix.length);
-        prefix=record.messages;
+        assert.ok(record.history.length>prefix.length);
+        assert.equal(record.history.at(-1).textPreview,outcome.answer);
+        prefix=record.history;
       }
       await assert.rejects(dispatch('blocked'),/CHANNEL_BUSY|Channel|unresolved/i);
       if(dsh){
@@ -197,14 +202,6 @@ if (!process.argv[2]) {
       }
       return;
     }
-    if(value.state!=='completed'){
-      const storage=await import(new URL('./ipc-CyhxsuDZ.js',resolveAcpxPaths().runtimeUrl));
-      for(const file of await readdir(storage.gt())){
-        if(!/^[a-f0-9-]{36}\.json$/.test(file))continue;
-        const r=await storage.R(file.slice(0,-5));
-        if(r.lastRequestId===requestId)console.log('unsettled',requestId,r.pid,r.lastAgentExitCode,r.lastAgentExitSignal,r.lastAgentDisconnectReason,r.lastSeq,await new storage.J(r).readTail());
-      }
-    }
     assert.equal(value.state,'completed',JSON.stringify(value));return value.result.answer;
   }
   try {
@@ -225,7 +222,9 @@ if (!process.argv[2]) {
       assert.equal((await saved()).count,before.count,'unconfirmed replay dispatched a prompt');
       assert.equal(failed.result.error?.code,'CONFIGURATION_MISMATCH',JSON.stringify(failed));
     } finally { await rm('ignore-replay'); }
-    assert.equal(await send('after-drift'),'neon/high #3');
+    const drifted = await store.readSnapshot({backend:'antigravity',cwd,session:await delegatedName(before.sessionId)});
+    assert.equal(drifted.state,'unknown');
+    assert.equal(drifted.nativeSessionId,before.sessionId);
     assert.equal((await saved()).sessionId,before.sessionId);
     await lifecycle('codex','antigravity');
     await server.close();
@@ -261,7 +260,6 @@ if (!process.argv[2]) {
     await lifecycle('antigravity','codex');
     await lifecycle('dsh','codex');
     await lifecycle('dsh','antigravity');
-    console.log('Standalone Antigravity → ACPX → mock Codex: default, model + effort, effort only, same-session mode and approval changes.');
-    console.log('Offline MCP → ACPX → mock AGY: first selection, idle switch, unconfirmed replay stopped, original context resumed.');
+    console.log('Offline ACP matrix passed: both MCP directions and both DSH targets.');
   } finally {await server.close()}
 }

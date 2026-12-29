@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { resolveAcpxPaths, resolveAcpxConfigurePaths, resolveCodexLaunchPaths } from './runtime-paths.mjs';
+import { resolveAgyLaunchPath, resolveCodexLaunchPaths } from './runtime-paths.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'portable-runtime-'));
@@ -16,49 +15,53 @@ async function fixture(t) {
   const pkg = (name, version, extra = {}) => put(`node_modules/${name}/package.json`, JSON.stringify({ name, version, ...extra }));
   return { root, put, pkg, options: { root, env: {} } };
 }
-async function acpx(f, version = '0.23.0') {
-  await f.pkg('acpx', version);
-  for (const entry of ['cli.js', 'runtime.js', 'queue-owner-runtime-gIOqwtV0.js', 'ipc-CyhxsuDZ.js']) await f.put(`node_modules/acpx/dist/${entry}`);
-}
 async function adapter(f) {
   await f.pkg('@agentclientprotocol/codex-acp', '2.13.0');
   await f.put('node_modules/@agentclientprotocol/codex-acp/dist/index.js');
 }
 test('missing dependency fails only on resolution, without import-time global fallback', async t => {
   const f = await fixture(t);
-  assert.throws(() => resolveAcpxPaths(f.options), { code: 'DEPENDENCY_MISSING' });
   assert.throws(() => resolveCodexLaunchPaths(f.options), { code: 'DEPENDENCY_MISSING' });
 });
-test('release-local acpx accepts 0.x and returns portable URLs including spaces', async t => {
-  const f = await fixture(t); await acpx(f);
-  const result = resolveAcpxPaths(f.options);
-  assert.equal(result.cli, join(f.root, 'node_modules/acpx/dist/cli.js'));
-  assert.equal(result.runtimeUrl, pathToFileURL(join(f.root, 'node_modules/acpx/dist/runtime.js')).href);
-  await acpx(f, '0.24.0');
-  assert.deepEqual(resolveAcpxPaths(f.options), result);
-  await acpx(f, '1.0.0');
-  assert.throws(() => resolveAcpxPaths(f.options), { code: 'RUNTIME_VERSION_UNSUPPORTED' });
+test('AGY uses explicit paths before home JSON and never searches PATH or the project', async t => {
+  const f = await fixture(t);
+  const exe = await f.put('tools with spaces/agy.exe');
+  const env = { PATH: f.root };
+  const resolve = () => resolveAgyLaunchPath({ home:f.root, env, platform:'linux' });
+  await f.put('agy');
+  assert.throws(resolve, { code:'DEPENDENCY_MISSING' });
+  const config = agent => f.put('.acpx/config.json', JSON.stringify({ agents:{ antigravity:agent } }));
+  for (const agent of [{command:exe}, {command:'"'+exe+'" acp'}, {command:exe+' acp'}, {argv:[exe,'acp']}]) {
+    await config(agent);
+    assert.equal(resolve(), exe);
+  }
+  for (const agent of [{command:'agy'}, {command:exe+' --other'}, {command:process.execPath}, {argv:[exe,'other']}]) {
+    await config(agent);
+    assert.throws(resolve, { code:'RUNTIME_PATH_INVALID' });
+  }
+  await f.put('.acpx/config.json', '{');
+  assert.throws(resolve, { code:'RUNTIME_PATH_INVALID' });
+  env.DSH_AGY_PATH = exe;
+  assert.equal(resolve(), exe);
+  await config({command:exe});
+  for (const bad of ['agy', '', process.execPath, exe+'\0']) {
+    env.DSH_AGY_PATH = bad;
+    assert.throws(resolve, { code:'RUNTIME_PATH_INVALID' });
+  }
+  env.DSH_AGY_PATH = join(f.root, 'missing', 'agy');
+  assert.throws(resolve, { code:'DEPENDENCY_MISSING' });
 });
-test('explicit package override is absolute, validated, and never falls back', async t => {
-  const f = await fixture(t); await acpx(f);
-  const env = { DSH_ACPX_PACKAGE_DIR: join(f.root, 'node_modules/acpx') };
-  assert.ok(resolveAcpxPaths({ root: join(f.root, 'missing-root'), env }).cli);
-  for (const bad of ['', 'relative', 'bad\0path']) assert.throws(() => resolveAcpxPaths({ ...f.options, env: { DSH_ACPX_PACKAGE_DIR: bad } }), { code: 'RUNTIME_PATH_INVALID' });
-  assert.throws(() => resolveAcpxPaths({ ...f.options, env: { DSH_ACPX_PACKAGE_DIR: join(f.root, 'missing') } }), { code: 'DEPENDENCY_MISSING' });
+
+test('Windows AGY defaults are limited to the install bin and prefer the executable', async t => {
+  const f = await fixture(t);
+  const resolve = () => resolveAgyLaunchPath({ home:f.root, env:{LocalAppData:f.root}, platform:'win32' });
+  assert.throws(resolve, { code:'DEPENDENCY_MISSING' });
+  for (const name of ['agy.cmd','agy.exe']) {
+    const path = await f.put('Programs/Antigravity/bin/'+name);
+    assert.equal(resolve(), path);
+  }
 });
-test('configure lock dependency resolves npm-hoisted exported subpath', async t => {
-  const f = await fixture(t); await acpx(f);
-  await f.pkg('@openclaw/fs-safe', '0.28.2', { exports: { './file-lock': './dist/file-lock.js' } });
-  const lock = await f.put('node_modules/@openclaw/fs-safe/dist/file-lock.js');
-  const result = resolveAcpxConfigurePaths(f.options);
-  assert.equal(result.locksUrl, pathToFileURL(lock).href);
-  assert.match(result.engineUrl, /queue-owner-runtime-gIOqwtV0\.js$/);
-});
-test('configure refuses absent pinned internals instead of selecting other chunks', async t => {
-  const f = await fixture(t); await f.pkg('acpx', '0.23.0');
-  await f.put('node_modules/acpx/dist/cli.js'); await f.put('node_modules/acpx/dist/runtime.js');
-  assert.throws(() => resolveAcpxConfigurePaths(f.options), { code: 'DEPENDENCY_MISSING' });
-});
+
 test('Codex explicit binary stays explicit and adapter accepts semver 2.x', async t => {
   const f = await fixture(t); await adapter(f);
   const binary = await f.put('chosen codex.exe');

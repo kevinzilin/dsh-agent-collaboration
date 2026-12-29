@@ -105,10 +105,7 @@ test('a cancelled read-only close lookup releases only this control reservation'
   const f=await fixture(t,()=>assert.fail());
   const controller=new AbortController();
   const a={...f.id,action:'close',signal:controller.signal};
-  await assert.rejects(withActivationAdmission(a,()=>run(a,async argv=>{
-    assert.ok(argv.includes('show'));
-    controller.abort();
-    return {rows:[{schema:'acpx.session.v1',name:a.session,cwd:a.cwd,acpxRecordId:'r',acpSessionId:'id',agents:{codex:{argv:['mock']}}}]};
-  }),{service:f.service}),{code:'ABORTED'});
+  const store={withLock:async(_scope,fn)=>fn({read:async()=>{controller.abort();return null;},commit:()=>assert.fail(),verify:()=>assert.fail(),quarantine:()=>assert.fail()})};
+  await assert.rejects(withActivationAdmission(a,()=>run(a,undefined,{store}),{service:f.service}),{code:'ABORTED'});
   assert.equal(await f.configure(()=>true),true);
 });

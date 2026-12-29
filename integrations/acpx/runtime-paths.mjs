@@ -1,10 +1,9 @@
 import { launchEnvironment } from '../collab-core/launch-environment.mjs';
 import { readFileSync, statSync, realpathSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const ACPX_VERSION = '0.23.0';
 export const CODEX_ACP_VERSION = '2.13.0';
 const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 const fail = (code, message, cause) => Object.assign(new Error(message, { cause }), { code });
@@ -32,7 +31,7 @@ function packageAt(directory, name, version) {
   catch (cause) { throw fail('RUNTIME_PACKAGE_INVALID', `${name} package.json is invalid`, cause); }
   if (manifest?.name !== name) throw fail('RUNTIME_PACKAGE_INVALID', `Expected package ${name}`);
   if (version && !compatible(manifest.version, version)) throw fail('RUNTIME_VERSION_UNSUPPORTED', `${name} ${version.split('.')[0]}.x is required; found ${manifest.version}`);
-  return { directory: dirname(manifestPath), manifestPath, manifest };
+  return { directory: dirname(manifestPath), manifest };
 }
 function selectedPackage(name, version, envKey, { env = process.env, root = repositoryRoot, platform } = {}) {
   env = launchEnvironment(env, [envKey], platform);
@@ -43,29 +42,46 @@ function selectedPackage(name, version, envKey, { env = process.env, root = repo
     : absolute(env[envKey], envKey);
   return packageAt(directory, name, version);
 }
-function dependencyFile(anchor, specifier) {
-  try { return file(createRequire(anchor).resolve(specifier), specifier); }
-  catch (cause) { throw fail('DEPENDENCY_MISSING', `Required dependency ${specifier} is unavailable from the selected package; install its dependencies`, cause); }
-}
+export function resolveAgyLaunchPath({ env = process.env, home = homedir(), platform = process.platform } = {}) {
+  const { DSH_AGY_PATH, LOCALAPPDATA } = launchEnvironment(env, ['DSH_AGY_PATH', 'LOCALAPPDATA'], platform);
+  function executable(path, allowCmd = false) {
+    const valid = name => /^agy(?:\.exe)?$/i.test(name) || (allowCmd && /^agy\.cmd$/i.test(name));
+    const check = value => {
+      if (!valid(basename(value))) throw fail('RUNTIME_PATH_INVALID', 'Expected the Antigravity CLI executable');
+      return value;
+    };
+    const candidate = check(absolute(path, 'Antigravity CLI'));
+    return check(file(candidate, 'Antigravity CLI'));
+  }
+  if (DSH_AGY_PATH !== undefined) return executable(DSH_AGY_PATH);
 
-// Deliberately lazy: importing runners and fixture tests never requires acpx.
-export function resolveAcpxPaths(options) {
-  const { directory, manifestPath } = selectedPackage('acpx', ACPX_VERSION, 'DSH_ACPX_PACKAGE_DIR', options);
-  return {
-    directory, manifestPath,
-    cli: file(join(directory, 'dist/cli.js'), 'acpx CLI'),
-    runtimeUrl: pathToFileURL(file(join(directory, 'dist/runtime.js'), 'acpx runtime')).href,
-  };
-}
-export function resolveAcpxConfigurePaths(options) {
-  const pkg = resolveAcpxPaths(options);
-  return {
-    engineUrl: pathToFileURL(file(join(pkg.directory, 'dist/queue-owner-runtime-gIOqwtV0.js'), 'acpx 0.23.0 configure engine')).href,
-    storageUrl: pathToFileURL(file(join(pkg.directory, 'dist/ipc-CyhxsuDZ.js'), 'acpx 0.23.0 storage')).href,
-    // Resolve the exported subpath from acpx, not an assumed nested node_modules:
-    // npm may hoist fs-safe and pnpm may link it beside the real package.
-    locksUrl: pathToFileURL(dependencyFile(pkg.manifestPath, '@openclaw/fs-safe/file-lock')).href,
-  };
+  let agent;
+  try {
+    const config = join(absolute(home, 'home'), '.acpx', 'config.json');
+    agent = JSON.parse(readFileSync(config, 'utf8'))?.agents?.antigravity;
+  } catch (cause) {
+    if (cause.code !== 'ENOENT') throw fail('RUNTIME_PATH_INVALID', 'Cannot read Antigravity configuration', cause);
+  }
+  if (agent?.command !== undefined) {
+    // Extract a single path, optionally quoted and followed by the fixed ACP verb.
+    const match = typeof agent.command === 'string' && /^(?:"([^"\r\n]+)"|([^"\r\n]+?))(?: +acp)?$/.exec(agent.command);
+    return executable(match?.[1] ?? match?.[2]);
+  }
+  // Existing standalone installations store the same launch as two arguments.
+  if (agent?.argv !== undefined) {
+    const { argv } = agent;
+    if (!Array.isArray(argv) || argv.length !== 2 || argv[1] !== 'acp')
+      throw fail('RUNTIME_PATH_INVALID', 'Invalid Antigravity arguments');
+    return executable(argv[0]);
+  }
+  if (platform === 'win32' && LOCALAPPDATA) {
+    const bin = join(absolute(LOCALAPPDATA, 'LOCALAPPDATA'), 'Programs', 'Antigravity', 'bin');
+    for (const name of ['agy.exe', 'agy.cmd']) {
+      const path = join(bin, name);
+      if (statSync(path, { throwIfNoEntry: false })) return executable(path, true);
+    }
+  }
+  throw fail('DEPENDENCY_MISSING', 'Set DSH_AGY_PATH to the installed Antigravity CLI');
 }
 
 const targets = {

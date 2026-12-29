@@ -1,15 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import childProcess from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { diagnose, processDiagnostics } from '../collab-core/diagnostic.mjs';
+import { diagnose } from '../collab-core/diagnostic.mjs';
 import { createCollaborationService } from '../collab-core/index.mjs';
-import { loadOwnedTurnRuntime } from './owned-turn-runtime.mjs';
-import { resolveAcpxPaths } from './runtime-paths.mjs';
-import { settleClient } from '../../plugins/persistent-agents/shared-send.mjs';
+import { spawnOwned } from './owned-process.mjs';
 
 const task = { backend:'antigravity', requestId:'PRIVATE', permissions:'approve-reads' };
 test('stderr diagnostics are bounded, structured and never control the turn', t => {
@@ -33,41 +31,40 @@ test('stderr diagnostics are bounded, structured and never control the turn', t 
   assert.doesNotThrow(()=>diagnose(task,'exit',{},failure,()=>{throw secret;}));
 });
 
-for(const [snapshot,descendantsExited] of [[false,false],[true,false],[true,true]]) {
-  test('installed close with mock child snapshot='+snapshot+' descendantsExited='+descendantsExited,async t=>{
-    const {J}=await loadOwnedTurnRuntime(resolveAcpxPaths().runtimeUrl);
-    const observed=[];
-    const client=new J({agentCommand:'offline',cwd:process.cwd(),
-      observeRetirement:(stage,facts)=>observed.push([stage,facts])});
-    const child=Object.assign(new EventEmitter(),{pid:2147483647,exitCode:0,signalCode:null});
-    client.agent=child;
-    client.agentDescendants.set(child,{capture:async()=>snapshot,signal:async()=>{},waitForExit:async()=>descendantsExited,retire(){}});
-    const root=await mkdtemp(join(tmpdir(),'close-mock-'));
-    let calls=0;
-    const service=createCollaborationService({root,execute:async()=>{
-      calls++;
-      try { await client.close(); }
-      catch(error) {
-        assert.equal(error.message,'ACP client cleanup failed');
-        assert.equal(error.cause.code,'CLEANUP_FAILED');
-        diagnose(task,'client.close',{},error);
-        throw error.cause;
-      }
-      return {ok:true,text:'ok'};
-    }});
-    t.after(async()=>{await service.close();await rm(root,{recursive:true,force:true});});
-    const input={...task,cwd:root,session:'fixture',prompt:'PRIVATE'};
-    const {jobId}=await service.send(input);
-    assert.equal((await service.wait(jobId,3000)).job.state,descendantsExited?'completed':'unknown');
-    assert.equal((await service.send(input)).jobId,jobId);
-    if(!descendantsExited) await assert.rejects(service.send({...input,requestId:'next'}),{code:'CHANNEL_BUSY'});
-    assert.equal(calls,1);
-    assert.equal(observed[0][1].snapshot,snapshot);
-    assert.equal(observed.at(-1)[1].exited,true);
-    assert.equal(observed.at(-1)[1].descendantsExited,descendantsExited);
-    for(const [stage,facts] of observed) processDiagnostics(task).observeRetirement(stage,facts);
+test('failed ownership inventory quarantines the job even after root exit, without exposing stderr', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'owned-diag-'));
+  const events = [], rows = [];
+  t.mock.method(childProcess, 'execFile', (exe, args, options, done) => {
+    assert.equal(exe, 'powershell.exe');
+    done(Object.assign(Error('PRIVATE'), {code:'EIO',stderr:'PRIVATE'}));
   });
-}
+  const service = createCollaborationService({root, execute:async () => {
+    const owned = await spawnOwned({
+      argv:[process.execPath, '-e', "process.stderr.write('PRIVATE');process.stdin.resume()"],
+      cwd:root, platform:'win32', onDiagnostic:event => events.push(event),
+    });
+    try { await owned.retire(); }
+    catch (error) {
+      assert.equal(owned.isRunning(), false);
+      rows.push(error.code, error.cause.code);
+      diagnose(task, 'client.close', {pid:owned.pid}, error);
+      throw error;
+    }
+  }});
+  t.after(async () => { await service.close(); await rm(root,{recursive:true,force:true}); });
+  const input = {...task,cwd:root,session:'fixture',prompt:'PRIVATE'};
+  const {jobId} = await service.send(input);
+  assert.equal((await service.wait(jobId,5000)).job.state, 'unknown');
+  assert.equal((await service.send(input)).jobId, jobId);
+  await assert.rejects(service.send({...input,requestId:'next'}), {code:'CHANNEL_BUSY'});
+  assert.deepEqual(rows, ['CLEANUP_FAILED','EIO']);
+  assert.deepEqual(events, [{stderrSeen:true}]);
+  const raw = await readFile(join(root,jobId+'.diagnostic.jsonl'),'utf8');
+  assert.doesNotMatch(raw,/PRIVATE/);
+  const close = raw.trim().split('\n').map(JSON.parse).find(row => row.stage === 'client.close');
+  assert.deepEqual(close.failure,{code:'CLEANUP_FAILED',cause:{code:'EIO'}});
+});
+
 test('same request on parallel channels has distinct private files after host exit',async t=>{
   const root=await mkdtemp(join(tmpdir(),'diagnostic-host-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
@@ -98,11 +95,4 @@ test('same request on parallel channels has distinct private files after host ex
     assert.ok(rows.every(r=>r.jobId===id));
     assert.equal(rows.find(r=>r.stage==='client.close').pid,i+1);
   }
-});
-
-test('checkpoint IO error remains distinct after confirmed exit',async()=>{
-  const record={schema:'acpx.session.v1',cwd:process.cwd(),acpxRecordId:'record',acpSessionId:'native'};
-  const client={close:async()=>{},getAgentLifecycleSnapshot:()=>({running:false}),hasActivePrompt:()=>false,hasUnresolvedPrompt:()=>false};
-  const api={readRecord:async()=>record,applyLifecycleSnapshot(){},writeRecord:async()=>{throw Object.assign(new Error('PRIVATE'),{code:'ENOSPC'});}};
-  await assert.rejects(settleClient({client,api,record,expected:record,controls:[],task}),{code:'ENOSPC'});
 });

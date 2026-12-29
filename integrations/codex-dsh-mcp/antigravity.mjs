@@ -41,7 +41,7 @@ export async function project(cwd) {
 // The dedicated worker and all its ACPX descendants receive a limited launch
 // environment. No DSH provider keys, Codex overrides or arbitrary NODE_OPTIONS.
 export function workerEnv(env, platform = process.platform) {
-  const allowed = inheritedEnvironment(env, [...workerKeys, 'DSH_ACPX_PACKAGE_DIR'], platform);
+  const allowed = inheritedEnvironment(env, [...workerKeys, 'DSH_AGY_PATH'], platform);
   return { ...allowed, ...(env.DSH_COLLAB_DEBUG === '1' && { DSH_COLLAB_DEBUG: '1' }), DSH_COLLAB_CODEX_TO_AGY: '1' };
 }
 export function runAntigravity(input, { signal, onEvents, onSelection, standalone = false } = {}, WorkerClass = Worker) {

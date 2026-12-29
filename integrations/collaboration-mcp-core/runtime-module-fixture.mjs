@@ -26,5 +26,5 @@ export async function release(t) {
   }
   const agents = join(root,'plugins','persistent-agents');
   return { root, load: file => import(pathToFileURL(join(agents, file))),
-    setLifecycle: code => writeFile(join(agents,'first-turn-lifecycle.mjs'), code) };
+    setLifecycle: code => writeFile(join(agents,'turn-lifecycle.mjs'), code) };
 }
