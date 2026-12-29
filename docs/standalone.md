@@ -4,7 +4,7 @@
 
 ## 接入
 
-使用 Node.js 22 以上版本、已登录的 Codex 与已登录且支持 `agy acp` 的 Antigravity。按[运行时路径](../plugins/persistent-agents/USAGE.md#发布副本的依赖与运行时路径)选择 Codex CLI。新副本在仓库根目录执行 `npm ci --ignore-scripts`。在 Windows PowerShell 中执行以下命令可打印与本机路径匹配的三段配置。脚本只读取安装路径，不修改配置，不启动 Agent。
+使用 Node.js 22 以上版本、已登录的 Codex 与已登录且支持 `agy acp` 的 Antigravity。按[运行时路径](../plugins/persistent-agents/USAGE.md#发布副本的依赖与运行时路径)选择 Codex CLI。从源码安装时在仓库根目录执行 `npm ci --ignore-scripts`。精简 ZIP 已带依赖，完整解压后直接在解包根目录继续。在 Windows PowerShell 中执行以下命令可打印与本机路径匹配的三段配置。脚本只读取安装路径，不修改配置，不启动 Agent。
 
 ```powershell
 node scripts/standalone-config.mjs (Get-Command agy -CommandType Application | Select-Object -First 1 -ExpandProperty Source)

@@ -45,7 +45,11 @@ Codex 和 Antigravity 可以直接互调，不需要安装或启动 DSH。两个
 
 ## 安装依赖与测试
 
-需要 Node.js 22+、Git，以及所需的 Agent 及其登录环境。仅涉及 DSH 的方向需要 DSH。
+需要 Node.js 22+ 及所用 Agent 的登录环境。仅涉及 DSH 的方向需要 DSH。
+
+**已有 Windows x64 精简 ZIP 时**，完整解压到独立目录，保留目录结构和随附的 `node_modules`。跳过下方源码安装与构建步骤，直接按所用宿主的说明接入。
+
+**从源码安装**需要 Git。在新目录执行以下命令。
 
 ```sh
 git clone https://github.com/kevinzilin/dsh-agent-collaboration.git
@@ -57,6 +61,18 @@ npm test
 默认测试使用本地 fixture，不向真实模型发送请求。真实安装控制面 smoke 是手动 opt-in，见各组件说明；真实模型调用、跨平台沙箱或浏览器界面不由 fixture 通过结果担保。
 
 acpx 固定为 `0.23.0`，部分会话空闲检查依赖该版本的内部模块；不要只改版本号后直接运行。`@agentclientprotocol/codex-acp` 固定为 `2.13.0`。运行时路径说明见[持久 Agent 使用说明](<plugins/persistent-agents/USAGE.md>)。
+
+### Windows x64 精简部署
+
+开发和完整部署沿用上面的 `npm ci --ignore-scripts`。需要较小的分发副本时，在干净的 Git 工作树根目录完成同样的安装，再运行：
+
+```sh
+node scripts/build-slim.mjs ../dsh-collab-release
+```
+
+指定仓库外尚不存在的目录，父目录需已存在。脚本复制 Git 跟踪的文件和本平台依赖，保留根锁文件，省去 Codex 包装器声明的本平台可选二进制和 npm 隐藏索引。原安装树不变，首次下载和安装体积不变。
+
+精简副本使用[正常安装的 Codex 或显式指定的可执行文件](<plugins/persistent-agents/USAGE.md#发布副本的依赖与运行时路径>)。不要在副本里运行安装命令，也不要直接调用项目内的 `node_modules/.bin/codex`。需要该命令或依赖布局不匹配时，请用完整部署。
 
 ## 接入 Antigravity
 

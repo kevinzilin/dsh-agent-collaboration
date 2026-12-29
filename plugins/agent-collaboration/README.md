@@ -1,6 +1,6 @@
 # Agent 协作
 
-DSH Desktop 只需链接本目录。包名为 `@local/agent-collaboration`，运行时依赖同一仓库中的其他模块与根依赖。先在仓库根目录执行 `npm ci --ignore-scripts`。在插件管理器中选择本地目录安装，保持目录链接，避免将子目录单独打包。
+DSH Desktop 只需链接本目录。包名为 `@local/agent-collaboration`，运行时依赖同一仓库中的其他模块与根依赖。从源码安装时先在仓库根目录执行 `npm ci --ignore-scripts`。使用精简 ZIP 时完整解压，直接链接解包目录中的 `plugins/agent-collaboration`，无需再次安装依赖。在插件管理器中选择本地目录安装，保持目录链接，避免将子目录单独打包。
 
 ## 组件与权限
 

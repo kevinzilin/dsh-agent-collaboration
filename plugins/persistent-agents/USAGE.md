@@ -107,7 +107,7 @@ Antigravity 的 `delegate_to_codex` / `codex_send` 可在发送时携带模型�
 
 ## 发布副本的依赖与运行时路径
 
-必须保留整个仓库目录关系，在仓库根安装锁定依赖：`acpx@0.23.0` 与 `@agentclientprotocol/codex-acp@2.13.0`。这两个版本约束针对协作依赖。Codex CLI 单独选择，版本仅用于诊断。安装依赖本身不代表登录、额度、生成或真实恢复已验证。
+保留完整目录结构。从源码安装时在根目录执行 `npm ci --ignore-scripts`。精简 ZIP 已包含锁定的 `acpx@0.23.0` 与 `@agentclientprotocol/codex-acp@2.13.0`，无需再安装依赖。这两个版本约束针对协作依赖。Codex CLI 单独选择，版本仅用于诊断。安装依赖本身不代表登录、额度、生成或真实恢复已验证。
 
 路径按需解析，不在导入 runner 时加载依赖，因此缺少 acpx 不影响纯 fixture 测试。ACPX 和适配器默认只查本仓库根 `node_modules` 的 package entry（支持包管理器符号链接），不查 cwd、父项目、PATH 或全局 npm。版本不符、缺少固定内部模块或缺少 binary 都明确失败；不会自动安装、下载、调用模型或切换全局版本。`@openclaw/fs-safe/file-lock` 从选定 acpx package 解析，兼容 npm hoist，不假设嵌套路径。
 
