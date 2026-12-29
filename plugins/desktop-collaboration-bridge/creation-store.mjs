@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, lstat, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
+import { link, mkdir, lstat, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { bridgeError } from './grants.mjs';
-import { validCreationParent, validCreationModel, sameCreationModel } from './creation-grants.mjs';
+import { acquireOwnerLock } from '../../integrations/collab-core/owner-lock.mjs?bridge-cdx1';
+import { bridgeError } from './grants.mjs?bridge-cdx1';
+import { validCreationParent, validCreationModel, sameCreationModel } from './creation-grants.mjs?bridge-cdx1';
 
 /** V2 durable creation ledger. No native session is created by loading this module.
  * createCreationStore({root,grants,adapter}) uses an exclusive root lock; adapter must
@@ -31,18 +33,67 @@ const publicView = r => ({ creationId: r.operationId, operationId: r.operationId
 function validRecord(r) {
   return exact(r, ['schemaVersion', 'operationId', 'requestId', 'payloadHash', 'candidateSessionId', 'grant', 'model', 'state', 'createdAt', 'updatedAt', 'sessionId', 'childHandle', 'reason']) && r.schemaVersion === 2 && opId(r.operationId) && id(r.requestId) && /^[a-f0-9]{64}$/.test(r.payloadHash) && sid(r.candidateSessionId) && validCreationParent(r.grant) && validCreationModel(r.model) && r.grant.models.some(m => sameCreationModel(m, r.model)) && states.includes(r.state) && Number.isSafeInteger(r.createdAt) && Number.isSafeInteger(r.updatedAt) && (r.sessionId === undefined || r.sessionId === r.candidateSessionId) && (r.childHandle === undefined || /^child-[a-f0-9-]{36}$/.test(r.childHandle)) && (r.reason === undefined || reasons.includes(r.reason)) && (r.state !== 'ready' || r.sessionId === r.candidateSessionId);
 }
-export async function createCreationStore({ root, grants, adapter, clock = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+// Keep both lookup keys without loading historical grants on every Host start.
+// The two archive names refer to ONE immutable record. Archived scopes are
+// always inactive, even if a caller still has a reference to their old grant.
+function archivedRecord(directory, identity) {
+  if (typeof identity !== 'string' || (!sid(identity) && !opId(identity))) return null;
+  let fd;
+  try {
+    if (!lstatSync(directory).isDirectory()) fail('BRIDGE_FAILED');
+    const path = join(directory, `${identity}.json`);
+    const info = lstatSync(path, { bigint: true });
+    if (!info.isFile() || info.size > 128n * 1024n) fail('BRIDGE_FAILED');
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const stat = fstatSync(fd, { bigint: true });
+    if (stat.ino !== info.ino || stat.dev !== info.dev || stat.size !== info.size) fail('BRIDGE_FAILED');
+    const data = Buffer.alloc(Number(info.size) + 1);
+    if (readSync(fd, data, 0, data.length, 0) !== Number(info.size)) fail('BRIDGE_FAILED');
+    const r = JSON.parse(data.toString('utf8', 0, data.length - 1));
+    if (!validRecord(r) || r.state !== 'ready' || !r.childHandle || r.reason || ![r.operationId, r.sessionId].includes(identity)) fail('BRIDGE_FAILED');
+    return r;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    fail('BRIDGE_FAILED');
+  } finally { if (fd !== undefined) closeSync(fd); }
+}
+
+export async function createCreationStore({ root, grants, adapter, clock = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, capacity = 1000 } = {}) {
+  if (!Number.isInteger(capacity) || capacity < 1 || capacity > 1000) fail('INVALID_ADAPTER');
   if (!isAbsolute(root ?? '') || typeof grants?.lookup !== 'function' || typeof grants?.derive !== 'function' || typeof adapter?.provision !== 'function') fail('INVALID_ADAPTER');
   await mkdir(root, { recursive: true, mode: 0o700 });
   const rootInfo = await lstat(root);
   if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) fail('BRIDGE_FAILED');
   const lockPath = join(root, 'creations.lock');
   let lock;
-  try { lock = await open(lockPath, 'wx', 0o600); } catch (e) { if (e.code === 'EEXIST') fail('SESSION_BUSY'); throw e; }
+  try { lock = await acquireOwnerLock(lockPath); } catch (e) { if (e.code === 'EEXIST') fail('SESSION_BUSY'); throw e; }
   const records = new Map(), active = new Map(), pending = new Set();
   let closed = false, chain = Promise.resolve();
   const serial = fn => { const p = chain.then(fn); chain = p.catch(() => {}); return p; };
   const file = operationId => { if (!opId(operationId)) fail('INVALID_BODY'); return join(root, `${operationId}.json`); };
+  const archive = join(root, 'archive');
+  async function makeRoom() {
+    if (records.size < capacity) return;
+    const r = [...records.values()].filter(r => r.state === 'ready' && r.childHandle && !r.reason &&
+      !active.has(r.operationId) && !grants.lookup(r.grant.grantId)).sort((a, b) => a.updatedAt - b.updatedAt)[0];
+    if (!r) fail('SESSION_BUSY');
+    await mkdir(archive, { recursive: true, mode: 0o700 });
+    if (!(await lstat(archive)).isDirectory()) fail('BRIDGE_FAILED');
+    const source = file(r.operationId), before = await lstat(source, { bigint: true });
+    if (!before.isFile() || before.ino === 0n || before.size > 128n * 1024n) fail('BRIDGE_FAILED');
+    // A crash between links leaves the original in place. Only resume links
+    // to that exact file; never overwrite an existing history or move unknowns.
+    for (const key of [r.operationId, r.sessionId]) {
+      const dest = join(archive, `${key}.json`);
+      try { await link(source, dest); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+      const linked = await lstat(dest, { bigint: true });
+      if (!linked.isFile() || linked.dev !== before.dev || linked.ino !== before.ino) fail('BRIDGE_FAILED');
+    }
+    if (JSON.stringify(archivedRecord(archive, r.operationId)) !== JSON.stringify(r)) fail('BRIDGE_FAILED');
+    const currentSource = await lstat(source, { bigint: true });
+    if (!currentSource.isFile() || currentSource.dev !== before.dev || currentSource.ino !== before.ino) fail('BRIDGE_FAILED');
+    await unlink(source); records.delete(r.operationId);
+  }
   function current(g, action) {
     const live = grants.lookup(g?.grantId);
     if (closed || !live || live.kind !== 'workspace-create' || !validCreationParent(live) || JSON.stringify(live) !== JSON.stringify(g) || !live.actions.includes(action)) fail('UNAUTHORIZED');
@@ -66,9 +117,8 @@ export async function createCreationStore({ root, grants, adapter, clock = Date.
     try { await save(next); } catch { records.set(operationId, next); }
   }
   try {
-    await lock.writeFile(JSON.stringify({ pid: process.pid, instance: randomUUID() })); await lock.sync();
     const names = (await readdir(root)).filter(x => /^create-[a-f0-9-]{36}\.json$/.test(x));
-    if (names.length > 1000) fail('SESSION_BUSY');
+    if (names.length > capacity) fail('SESSION_BUSY');
     const seen = new Set();
     for (const name of names) {
       const path = join(root, name), info = await lstat(path);
@@ -78,7 +128,7 @@ export async function createCreationStore({ root, grants, adapter, clock = Date.
       seen.add(`${r.grant.grantId}:${r.requestId}`); records.set(r.operationId, r);
       if (r.state === 'prepared' || r.state === 'invoking') await markUnknown(r.operationId, 'restart-unresolved');
     }
-  } catch (e) { await lock.close(); await unlink(lockPath); throw e; }
+  } catch (e) { await lock.release(); throw e; }
   const removeListener = grants.onRevoke?.(grantId => {
     for (const [operationId, entry] of active) if (entry.grantId === grantId) { entry.control.abort(); void serial(() => markUnknown(operationId, 'authorization-ended')); }
   });
@@ -121,9 +171,10 @@ export async function createCreationStore({ root, grants, adapter, clock = Date.
   }
   return {
     lookupCreation(identity) {
-      const r = records.get(identity) ?? [...records.values()].find(x => x.candidateSessionId === identity || x.sessionId === identity);
+      const current = records.get(identity) ?? [...records.values()].find(x => x.candidateSessionId === identity || x.sessionId === identity);
+      const r = current ?? archivedRecord(archive, identity);
       if (!r) return null;
-      return { operationId: r.operationId, candidateSessionId: r.candidateSessionId, ...(r.sessionId ? { sessionId: r.sessionId } : {}), state: r.state, grant: copy(r.grant), model: copy(r.model), active: !closed && !!grants.lookup(r.grant.grantId) };
+      return { operationId: r.operationId, candidateSessionId: r.candidateSessionId, ...(r.sessionId ? { sessionId: r.sessionId } : {}), state: r.state, grant: copy(r.grant), model: copy(r.model), active: !!current && !closed && !!grants.lookup(r.grant.grantId) };
     },
     async invoke({ grant, action, args } = {}) {
       current(grant, action);
@@ -145,7 +196,8 @@ export async function createCreationStore({ root, grants, adapter, clock = Date.
         const payloadHash = hash(JSON.stringify({ model: canonicalModel(model) }));
         if (existing) { if (existing.payloadHash !== payloadHash) fail('REQUEST_CONFLICT'); return publicView(existing); }
         const owned = [...records.values()].filter(r => r.grant.grantId === grant.grantId);
-        if (owned.length >= grant.maxSessions || owned.filter(r => ['prepared', 'invoking', 'unknown'].includes(r.state)).length >= grant.maxConcurrent || records.size >= 1000) fail('SESSION_BUSY');
+        if (owned.length >= grant.maxSessions || owned.filter(r => ['prepared', 'invoking', 'unknown'].includes(r.state)).length >= grant.maxConcurrent) fail('SESSION_BUSY');
+        await makeRoom(); current(grant, action);
         const now = clock(), r = { schemaVersion: 2, operationId: `create-${randomUUID()}`, requestId: args.requestId, payloadHash, candidateSessionId: `collab-created-${randomUUID()}`, grant: copy(grant), model: canonicalModel(model), state: 'prepared', createdAt: now, updatedAt: now };
         await save(r);
         const control = new AbortController(); active.set(r.operationId, { control, grantId: grant.grantId });
@@ -158,7 +210,7 @@ export async function createCreationStore({ root, grants, adapter, clock = Date.
       for (const entry of active.values()) entry.control.abort();
       await serial(async () => { for (const r of records.values()) if (r.state === 'prepared' || r.state === 'invoking') await markUnknown(r.operationId, 'service-closed'); });
       await Promise.allSettled([...pending]);
-      await lock.close(); await unlink(lockPath);
+      await lock.release();
     },
   };
 }

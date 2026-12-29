@@ -6,3 +6,8 @@
 # Do not publish ACP before the private control listener is actually mounted.
 - id: acp
   inject: [acpAppStartup, nativeAcpControlReady]
+
+# Pin only this ACP executor. Keep PATH intact for other project tools.
+- id: pwsh-sandbox
+  config:
+    pwshPath: !!js process.env.DSH_ACP_PWSH_PATH

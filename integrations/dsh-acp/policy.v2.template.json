@@ -5,7 +5,8 @@
   "policyRevision": "reviewed-v2-1",
   "runtime": {
     "mode": "installed",
-    "expectedVersion": "0.2.2-rc.5"
+    "providerPatch": "desktop",
+    "expectedVersion": "0.3.0-rc.1"
   },
   "workspacePolicy": {
     "mode": "explicit-cwd"

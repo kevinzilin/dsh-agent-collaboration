@@ -61,13 +61,12 @@ export function createFetchRoute(endpoint, reader) {
 }
 
 export function apply(ctx, config = {}) {
-  keys(config, ['root', 'desktopJobsRoot']);
+  keys(config, ['root']);
   const root = config.root ?? process.env.DSH_COLLAB_ROOT ?? join(homedir(), '.acpx', 'collaboration-v1');
-  const desktopJobsRoot = config.desktopJobsRoot ?? join(homedir(), '.acpx', 'dsh-desktop-jobs');
-  for (const path of [root, desktopJobsRoot]) if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) throw new Error('Monitor root must be an absolute operator-owned directory.');
+  if (typeof root !== 'string' || !isAbsolute(root) || root.includes('\0')) throw new Error('Monitor root must be an absolute operator-owned directory.');
   // Lazy until the first authorized read. A fresh process imports all reader
   // dependencies, unlike a cache-busted Host entry with stale ESM descendants.
-  const reader = createMonitorWorker({ root, desktopJobsRoot });
+  const reader = createMonitorWorker({ root });
   ctx.effect(() => () => reader.dispose(), 'collaboration-monitor: read worker lifetime');
   for (const endpoint of READ_ENDPOINTS) ctx.effect(() => ctx.connection.fetch.register(createFetchRoute(endpoint, reader)), `collaboration-monitor: owner-only ${endpoint}`);
 }

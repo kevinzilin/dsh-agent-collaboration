@@ -1,12 +1,20 @@
 # DSH Agent Collaboration
 
-面向 **DeepSeek Harness (DSH) / Codex / Antigravity** 的本地持久协作集成，包含共享任务存储、双端公开活动监控，以及可选的原生 DSH ACP 和桌面授权桥接。
+面向 **DeepSeek Harness (DSH) / Codex / Antigravity** 的本地持久协作集成，包含共享任务存储、三端公开活动监控，以及可选的原生 DSH ACP 和桌面授权桥接。
 
-> 实验性源码发布，主要验证环境为 Windows、DSH `0.2.2-rc.5`、acpx `0.23.0`。不是 DSH 官方发行版，不包含 DSH 本体、第三方二进制、账号配置或凭据。请保留整个仓库布局；各插件存在跨目录引用，不可仅复制单个插件。
+> 实验性源码发布，主要验证环境为 Windows、DSH `0.3.0-rc.5`、acpx `0.23.0`。不是 DSH 官方发行版，不包含 DSH 本体、第三方二进制、账号配置或凭据。请保留整个仓库布局；各插件存在跨目录引用，不可仅复制单个插件。插件不设置 `engines.dsh` 硬门禁，优先兼容不同 DSH 版本；版本差异导致的真实问题会以明确错误或诊断字段暴露，便于按版本修复。
+
+## 双端独立运行
+
+Codex 和 Antigravity 可以直接互调，不需要安装或启动 DSH。两个 MCP 都支持 `--standalone`，只公开对端委派、查询和任务工具。见[独立运行配置与验收](docs/standalone.md)。`npm run test:standalone` 使用真实 ACPX 和模拟后端验证双向多轮协作。
 
 ## 能做什么
 
 - 自然语言委派 Codex / Antigravity，相关后续工作继续原持久会话。
+- [Codex → DSH / Antigravity](<integrations/codex-dsh-mcp/README.md>)：同一 stdio MCP，独立的持久会话和项目历史，可选的 Codex 专属 DSH 桌面配对。
+- 三端之间六个方向的持久委派均可在首轮指定模型和推理强度，或在原会话空闲时切换。取值以目标端的实际目录和授权为准；不自动换模型或重发。
+- [项目权限、审查查询与迁移](docs/project-access.md)：`collab_access` 查当前方向能力，`collab_inspect` 查获批项目元数据。新版 MCP 新建原生 DSH 会话优先只读，工作区写入和 DSH 出站完整审批都需要独立的本机限时授权。
+- [工作区健康与复验](docs/workspace-health.md)：Windows 安装版原生 DSH 写委派在提交前验证受限 PowerShell；Codex、Antigravity 检查启动前提，不用它代替执行验证。可用 `collab_check_workspace` 主动检查。
 - 异步任务返回 durable job ID；等待超时不等于任务取消。
 - DSH 侧栏与 Antigravity MCP 面板查看同一份已授权公开活动。
 - 原生 DSH ACP：显式项目目录、空闲时选择模型/强度/原生权限，重启后恢复原会话。
@@ -22,19 +30,22 @@
 
 ## 监控与采集
 
+- [共享监控界面](integrations/collab-monitor-ui/README.md) 提供并排监控、任务总览和专注阅读。对话中发起方在右、回复方在左，支持 Markdown 表格、代码块、原文、执行和结果。每端只显示其获准读取的任务。
+- [三端监控验收](integrations/collab-monitor-ui/UX-ACCEPTANCE.md) 说明如何用一条命令跑离线回归、检查浏览器交互并导出截图。
+- Antigravity 辅助面板、Codex 全局应用和会话入口使用 `collab_open_monitor`。支持这些入口的 Codex 可将「协作监控」固定到侧边栏，无需另起网页服务。使用 Codex 工具白名单时需同时放行该入口、`collab_app_snapshot` 和 `collab_app_events`。详见 [Codex 接入](integrations/codex-dsh-mcp/README.md)。
 - DSH 对话与执行活动分别分页并保留阅读位置；对话读取跳过工具事件，已完成的原生任务可直接查看独立保存的最终回复。
-- DSH 监控通过独立只读进程加载当前读取逻辑，避免宿主长期缓存旧依赖；部分损坏记录不会隐藏其余健康任务。
-- Antigravity 面板采用可搜索任务列表，区分自动跟随与固定历史阅读，轮询不强制移动阅读位置。
+- DSH 监控仅列出 DSH 发往 Codex 和 Antigravity 的 ACP 任务。独立只读进程在分页前按发起方筛选，按 ID 读取时也检查同一范围。更新读取逻辑后需重载「Agent 协作」的监控组件。
 - 公开事件按有界批次持久化，减少逐事件重读日志和磁盘同步；回调停滞、正常积压收尾和取消宽限分别处理。
-- 两端展示实际缺口原因、记录的丢弃数量及独立最终回复的保存/截断证据。旧历史缺口不会被清除或伪造补回。
+- 三端展示实际缺口原因、记录的丢弃数量及独立最终回复的保存/截断证据。旧历史缺口不会被清除或伪造补回。
+- 新的持久任务在确认正常结束但没有公开回复时记录失败，按证据区分审批被拒、审批取消、工具失败和空答。中间工具失败、最终仍提供报告时保留成功状态。
 
-**加载边界：**DSH 后续协作执行进程会读取新版代码；监控更新后刷新页面。Antigravity 常驻 MCP 需在当前工作安全结束后重连，单独重开面板不代表执行器已更新。不要将 unknown 当作空闲，不要为了升级重发任务或创建替代会话。
+**加载边界：**DSH 后续协作执行进程会读取新版代码；监控更新后刷新页面。Antigravity 和 Codex 常驻 MCP 需在当前工作安全结束后重连，单独重开面板不代表执行器已更新。不要将 unknown 当作空闲，不要为了升级重发任务或创建替代会话。
 
 批处理仍有条数、字节和时间上限，并非无限速率下的无损保证。acpx 内部队列不提供端到端背压；文件锁采用协作式竞争窗口，不保证跨进程 FIFO。详见[存储与事件契约](<integrations/collab-core/API.md>)。
 
 ## 安装依赖与测试
 
-需要 Node.js 22+、Git，以及你自行安装和认证的外部 Agent/DSH。
+需要 Node.js 22+、Git，以及所需的 Agent 及其登录环境。仅涉及 DSH 的方向需要 DSH。
 
 ```sh
 git clone https://github.com/kevinzilin/dsh-agent-collaboration.git
@@ -70,14 +81,48 @@ Windows 使用 `node.exe` 的实际路径，并按 JSON 规则转义反斜杠。
 
 日常可说：“使用 Codex 审查当前项目”“使用 DSH 修改登录功能”“继续刚才的会话，把模型改为……”。Agent 管理内部标识；每次必须提供实际项目绝对目录。
 
+## 三端持久委派约定
+
+用户说明目标、工作范围和验收要求。发起端负责组装请求，续聊时沿用同一目标、项目绝对路径 `cwd` 和公开标签 `session`。内部前缀和原生会话 ID 由适配器管理。
+
+| 发起端 | 持久发送工具 | 每个新逻辑轮的 `requestId` |
+| --- | --- | --- |
+| DSH | `external_subagent_send` 用 `backend` 选 `codex` 或 `antigravity`，另传简短的 `description` | 宿主生成，不传给工具 |
+| Codex | `delegate_to_dsh`、`delegate_to_antigravity` | 发起端生成并传入 |
+| Antigravity | `delegate_to_codex`、`delegate_to_dsh` | 发起端生成并传入，前者省略时由适配器生成 |
+
+同一逻辑请求保持原 ID 和输入。遇到超时、断连或结果未知，按原任务回执查证，不换 ID 重发。
+
+- 先用 `collab_access` 核对方向和项目。每轮明确传 `access`，读取用 `read`，审查用 `review`，获准修改才用 `develop`，写后复核切回只读。不要与 `permissionMode` 或 `permissions` 混用。DSH 和 Codex 确认原生 `read-only` 或 `workspace-write`，Codex 另有 ACP 审批。Antigravity 使用 ACP 读或文件类审批，不提供路径级沙箱。详见[权限说明](docs/project-access.md)。
+- 有选模要求时按目标端目录传 `model` 和支持的强度。目标为 DSH 用 `reasoningEffort`，目标为 Codex 或 Antigravity 用 `reasoning_effort`。省略时沿用会话选择，新会话使用目标端配置的默认值。监控中未请求的值留空，实际选择看 `reported`。
+- 发起端根据实际 `cwd` 将任务中的相对路径解析为已授权工作区内的绝对路径。在 `prompt` 里写清目标和验收要求，每个 `file_path` 单独一行，路径加双引号，行尾不加标点。目标端调用文件工具时使用完整路径，不截成相对路径。`file_path` 只是正文，不增加工具字段或权限。
+
+例如 Windows 项目 `cwd` 为 `D:/work/demo` 时，发送以下正文。
+
+```text
+只读，读取以下文件中的 LABEL。
+file_path="D:/work/demo/fixtures/带 空格.py"
+返回 LABEL 的实际值。读取失败时报告原因，不修改文件。
+```
+
+若 POSIX 项目的 `cwd` 为 `/work/demo`，将路径行替换为
+
+```text
+file_path="/work/demo/fixtures/带 空格.py"
+```
+
+协议能传递原文，模型仍可能用错路径。验收时核对实际工具参数、文件结果和任务终态，不能只看 `completed`。
+
+## 启动环境约定
+
+Windows 启动时，各入口只从原有可信来源选取允许的变量，再按消费者读取的键名传递。例如 `Path` 统一为 `PATH`，`SYSTEMROOT` 统一为 `SystemRoot`，值保持原样。Node.js 主线程可以忽略大小写读取环境变量，Worker 需要精确拼写。缺少系统根时不推测安装位置。显式部署配置按原有权限覆盖继承值，凭证、审批和保护标志仍由各自入口管理。其他平台保留原键名。
+
 ## 接入 DSH
 
-通过 DSH 的插件管理器安装本仓库内的本地 bundle（各目录含 package manifest 与 Cordis patch），保留仓库位置不变：
+在 DSH 插件管理器中以本地目录链接安装 [Agent 协作](plugins/agent-collaboration/README.md)（`plugins/agent-collaboration`），保留仓库位置不变。桌面端只需这一个插件，详情页显示四个独立组件。
 
-1. [external-agent-routing](<plugins/external-agent-routing/USAGE.md>)：一次性委派及外部模型目录查询。
-2. [persistent-agents](<plugins/persistent-agents/USAGE.md>)：持久外部会话工具。
-3. [collaboration-monitor](<plugins/collaboration-monitor/README.md>)：侧栏公开活动监控。
-4. [desktop-collaboration-bridge](<plugins/desktop-collaboration-bridge/README.md>)：可选，人工授权桌面会话桥接。
+- [一次性委派和模型选择](plugins/external-agent-routing/USAGE.md) 与 [持久会话](plugins/persistent-agents/USAGE.md) 提供对外委派工具。
+- 右侧栏的 [协作](plugins/collaboration-monitor/README.md) 只读展示 DSH 发出的任务。[桌面配对](plugins/desktop-collaboration-bridge/README.md) 单独授权，安装插件不会创建配对。
 
 `native-acp-control` **不安装到桌面 profile**；仅由 ACP 启动器临时加载。宿主 API 从已安装 DSH 加载，项目不 vendoring DSH 包。具体运行路径与环境参数以各组件文档为准。
 
@@ -87,7 +132,7 @@ Windows 使用 `node.exe` 的实际路径，并按 JSON 规则转义反斜杠。
 |---|---|
 | [collab-core](<integrations/collab-core/API.md>) | 共享任务、原子准入与持久状态 |
 | [collab-monitor-reader](<integrations/collab-monitor-reader/API.md>) | 已授权任务聚合读取 |
-| [collab-monitor-ui](<integrations/collab-monitor-ui/README.md>) | Antigravity MCP UI |
+| [collab-monitor-ui](<integrations/collab-monitor-ui/README.md>) | 三端共享监控界面及 MCP App |
 | [antigravity-codex-mcp](<integrations/antigravity-codex-mcp/README.md>) | stdio MCP 入口 |
 | [dsh-acp](<integrations/dsh-acp/README.md>) | 原生 DSH ACP 客户端与策略 |
 | [native-acp-control](<plugins/native-acp-control/README.md>) | 私有同 Host 权限扩展 |

@@ -4,11 +4,12 @@ import { createGrantRegistry } from './grants.mjs';
 import { createBridgeDispatcher, startBridgeListener } from './transport.mjs';
 test('dispatcher pins registry session and never accepts arbitrary RPC/session or approval fields', async () => {
   const grants = createGrantRegistry({ hostInstanceId: 'host1' });
-  const pair = grants.issue({ owner: true }, { sessionId: 'session1', clientId: 'agy', confirmed: true });
+  const pair = grants.issue({ owner: true }, { sessionId: 'session1', clientId: 'antigravity', confirmed: true });
   const calls = [];
   const dispatch = createBridgeDispatcher({ grants, adapter: { invoke: async input => { calls.push(input); return { accepted: true, jobId: 'j1' }; } } });
   const request = { remoteAddress: '127.0.0.1', host: '127.0.0.1:1', expectedHost: '127.0.0.1:1', method: 'POST', url: '/collaboration/send', authorization: `Bearer ${pair.token}` };
-  const body = { hostInstanceId: 'host1', clientId: 'agy', requestId: 'r1', prompt: 'read only' };
+  const body = { hostInstanceId: 'host1', clientId: 'antigravity', requestId: 'r1', prompt: 'read only' };
+  await assert.rejects(dispatch(request, JSON.stringify({ ...body, clientId: 'codex' })), { code: 'UNAUTHORIZED' });
   assert.equal((await dispatch(request, JSON.stringify(body))).accepted, true);
   assert.equal(calls[0].grant.sessionId, 'session1');
   assert.equal(calls[0].args.prompt, 'read only');
@@ -20,11 +21,11 @@ test('dispatcher pins registry session and never accepts arbitrary RPC/session o
 });
 test('listener binds loopback, gates origin/token, hides backend errors and cleans up', async t => {
   const grants = createGrantRegistry({ hostInstanceId: 'host1' });
-  const pair = grants.issue({ owner: true }, { sessionId: 's1', clientId: 'agy', confirmed: true });
+  const pair = grants.issue({ owner: true }, { sessionId: 's1', clientId: 'codex', confirmed: true });
   const listener = await startBridgeListener({ grants, adapter: { invoke: async () => { throw new Error('PRIVATE_BACKEND_DETAIL'); } } });
   t.after(() => listener.close());
   assert.match(listener.url, /^http:\/\/127\.0\.0\.1:\d+$/);
-  const init = { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pair.token}` }, body: JSON.stringify({ hostInstanceId: 'host1', clientId: 'agy', requestId: 'r1', prompt: 'test' }) };
+  const init = { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pair.token}` }, body: JSON.stringify({ hostInstanceId: 'host1', clientId: 'codex', requestId: 'r1', prompt: 'test' }) };
   const invalid = await fetch(listener.url + '/collaboration/send', { ...init, headers: { ...init.headers, Origin: 'null' } });
   assert.equal(invalid.status, 403);
   const result = await fetch(listener.url + '/collaboration/send', init);

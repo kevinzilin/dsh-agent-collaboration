@@ -13,9 +13,16 @@ export function validateWorkspacePolicy(config) {
 
 export async function canonicalDirectory(path) {
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) throw fault('DSH_ACP_INVALID_INPUT', 'The caller must supply its actual absolute project directory.');
-  let resolved;
-  try { resolved = await realpath(path); if (!(await stat(resolved)).isDirectory()) throw new Error(); }
-  catch { throw fault('DSH_ACP_INVALID_INPUT', 'The requested project must be an existing directory.'); }
+  let resolved, directory;
+  try {
+    resolved = await realpath(path);
+    directory = (await stat(resolved)).isDirectory();
+  } catch (error) {
+    if (!['ENOENT','ENOTDIR'].includes(error.code)) {
+      throw fault('DSH_ACP_WORKSPACE_UNAVAILABLE', 'The project directory could not be checked.');
+    }
+  }
+  if (!directory) throw fault('DSH_ACP_INVALID_INPUT', 'The requested project must be an existing directory.');
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 

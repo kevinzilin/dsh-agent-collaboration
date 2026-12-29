@@ -59,6 +59,27 @@ test('send is asynchronous, persistent idempotency and conflicts survive restart
   assert.equal((await reopened.result(first.jobId)).result.answer, 'answer');
 });
 
+test('reader applies async workspace decisions inside caller scope and before offset, limit and hasMore', async t => {
+  const { root, service, input } = await setup(t, async () => ({ text: 'done' }));
+  for (const requestId of ['oldest', 'third', 'second', 'denied', 'foreign', 'newest']) {
+    const { jobId } = await service.send({ ...input, requestId });
+    await service.wait(jobId, 3000);
+  }
+  const reader = createCollaborationReader({ root, canAccess: job => job.requestId !== 'foreign' });
+  const seen = [];
+  const authorize = async job => {
+    seen.push(job.requestId);
+    return job.requestId !== 'denied';
+  };
+  const middle = await reader.list({ offset: 1, limit: 1, authorize });
+  assert.deepEqual(seen, ['newest', 'denied', 'second', 'third']);
+  assert.deepEqual(middle.jobs.map(job => job.requestId), ['second']);
+  assert.equal(middle.hasMore, true);
+  const last = await reader.list({ limit: 1, authorize: async job => job.requestId === 'oldest' });
+  assert.deepEqual(last.jobs.map(job => job.requestId), ['oldest']);
+  assert.equal(last.hasMore, false);
+});
+
 test('channel identity is exact backend/cwd/session and active channel is exclusive', async t => {
   let release;
   const gate = new Promise(resolve => { release = resolve; });
@@ -109,10 +130,12 @@ test('ACP tool update tags and terminal statuses map to correct activity kinds',
 });
 
 test('explicit unresolved outcomes and non-string bodies cannot report completion', async t => {
-  for (const output of [{ status: 'unknown', text: 'partial' }, { text: null }, { answer: 42 }, { status: 'running', ok: true, text: 'partial' }]) {
+  for (const output of [{ status: 'unknown', text: 'partial' }, {status:'unknown',text:'partial',error:{code:'CLEANUP_FAILED'}}, { text: null }, { answer: 42 }, { status: 'running', ok: true, text: 'partial' }]) {
     const { service, input } = await setup(t, async () => output);
     const job = await service.send(input);
     assert.equal((await service.wait(job.jobId, 3000)).job.state, 'unknown');
+    assert.equal((await service.result(job.jobId)).result.answer,'');
+    assert.ok(!(await service.events({jobId:job.jobId})).events.some(e=>e.kind==='message.completed' && e.actor.role==='assistant'));
   }
 });
 

@@ -8,10 +8,14 @@ const config = () => ({ backends: {
   antigravity: { command: process.execPath, args: ['acp'], permission: 'reject', env: {} },
 } });
 test('repository Codex launcher is argv not a shell command and config is immutable', () => {
-  const value = config(); const before = structuredClone(value);
+  const value = config();
+  value.backends.antigravity.env = {Path:'tools', SYSTEMROOT:'E:\\OS', custom:'value'};
+  const before = structuredClone(value);
   const result = resolveBackendSpecs(value);
   assert.deepEqual(result.codex.args, [fileURLToPath(new URL('../../integrations/acpx/codex-launch.mjs', import.meta.url))]);
   assert.deepEqual(result.antigravity.args, ['acp']);
+  assert.deepEqual(result.antigravity.env, process.platform === 'win32'
+    ? {PATH:'tools', SystemRoot:'E:\\OS', custom:'value'} : value.backends.antigravity.env);
   assert.deepEqual(value, before);
 });
 test('missing or relative backend executable fails closed without launching anything', () => {

@@ -7,6 +7,7 @@ const model = { provider: 'test', model: 'small' };
 const input = () => ({ confirmed: true, ownerSessionId: 'owner-session', workspaceId: 'workspace', workspacePath: resolve('fixture'), agentPreset: 'standard', models: [model], defaultModel: model, sandboxMode: 'read-only', approvalPolicy: 'never', allowedTools: ['read'], expiresInMs: 60000, maxSessions: 2, maxConcurrent: 1 });
 test('v2 issue requires actual peer-shaped owner, explicit bounded policy and no extra fields', () => {
   const g = createCreationGrants();
+  for (const clientId of ['agy', 'Codex', 'other', '', null, undefined, ['codex']]) assert.throws(() => g.issue(owner(), { ...input(), clientId }), { code: 'INVALID_GRANT' });
   assert.throws(() => g.issue({ owner: true }, input()), { code: 'OWNER_REQUIRED' });
   const aborted = new AbortController(); aborted.abort(); assert.throws(() => g.issue({ principal: { kind: 'owner' }, signal: aborted.signal }, input()), { code: 'OWNER_REQUIRED' });
   for (const patch of [{ confirmed: false }, { sandboxMode: 'danger-full-access' }, { approvalPolicy: 'always' }, { allowedTools: ['*'] }, { workspacePath: 'relative' }, { maxSessions: 21 }, { maxConcurrent: 5 }, { token: 'injected' }, { defaultModel: { provider: 'test', model: 'other' } }]) assert.throws(() => g.issue(owner(), { ...input(), ...patch }), { code: 'INVALID_GRANT' });
@@ -29,6 +30,37 @@ test('expiry and restart never restore parent or child authority', () => {
   const c = g.derive(p.grantId, { creationId: 'creation', sessionId: 'session' }); now += 60000;
   assert.equal(g.lookup(p.grantId), null); assert.equal(g.lookup(c.grantId), null);
   const fresh = createCreationGrants({ hostInstanceId: g.hostInstanceId }); assert.equal(fresh.lookup(c.grantId), null); assert.throws(() => fresh.authorize(p.token, { hostInstanceId: p.hostInstanceId, clientId: p.clientId, action: 'createStatus' }), { code: 'UNAUTHORIZED' });
+});
+
+test('expired parents free quota, descendant identities and tokens exactly once even before a timer tick', () => {
+  let now = 100;
+  const g = createCreationGrants({ clock: () => now }), revoked = [];
+  g.onRevoke(id => revoked.push(id));
+  const retained = g.issue(owner(), { ...input(), expiresInMs: 120000 });
+  const expired = Array.from({ length: 99 }, () => g.issue(owner(), input()));
+  const child = g.derive(expired[0].grantId, { creationId: 'one', sessionId: 'session' });
+  assert.throws(() => g.issue(owner(), input()), { code: 'INVALID_GRANT' });
+  now += 60000;
+  const issued = g.issue(owner(), input());
+  assert.deepEqual(revoked, expired.map(p => p.grantId));
+  assert.deepEqual(g.list(owner()).map(p => p.grantId), [retained.grantId, issued.grantId]);
+  assert.equal(g.lookup(child.grantId), null);
+  assert.doesNotThrow(() => g.derive(issued.grantId, { creationId: 'two', sessionId: 'session' }));
+  now -= 60000;
+  assert.throws(() => g.authorize(expired[0].token, { hostInstanceId: g.hostInstanceId, clientId: expired[0].clientId, action: 'create' }), { code: 'UNAUTHORIZED' });
+  assert.equal(g.revoke(owner(), expired[0].grantId).revoked, false);
+  assert.equal(revoked.length, 99);
+  g.clear();
+});
+
+test('idle expiration fires the revoke hook and explicit retirement cancels later cleanup', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100 });
+  const g = createCreationGrants(), expired = g.issue(owner(), input()), revoked = g.issue(owner(), input());
+  const ids = []; g.onRevoke(id => ids.push(id));
+  g.retire(revoked.grantId);
+  t.mock.timers.tick(60000);
+  assert.deepEqual(ids, [revoked.grantId, expired.grantId]);
+  assert.deepEqual(g.list(owner()), []);
 });
 
 test('exact snapshot supports 528 tuples while legacy 32 routes and existing authority stay unchanged', () => {

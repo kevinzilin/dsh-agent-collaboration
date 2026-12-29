@@ -1,16 +1,26 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, readdir, rename, stat, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { bridgeError } from './grants.mjs';
-import { publicText } from '../../integrations/collab-core/projection.mjs';
+import { bridgeError } from './grants.mjs?bridge-cdx1';
+import { desktopReplyDetails, desktopResult } from '../../integrations/collab-core/desktop-result.mjs?bridge-cdx1';
+import { acquireOwnerLock } from '../../integrations/collab-core/owner-lock.mjs?bridge-cdx1';
+import { publicText } from '../../integrations/collab-core/projection.mjs?bridge-cdx1';
 
 // Local single-Host store, separate from collab-core's root. Root lock is exclusive
-// for this instance's lifetime. A crash-left lock is NOT stolen based on age/PID:
-// operator must verify the old writer is gone before removing jobs.lock. Journals
-// then recover pending jobs as unknown; no send replay or grant rebinding occurs.
+// for this instance's lifetime. Only a proved-dead local lock can be recovered.
+// Journals recover pending jobs as unknown; no send replay or grant rebinding.
 const MAX_FILE = 4 * 1024 * 1024, MAX_EVENTS = 2000, MAX_JOBS = 200;
 const states = new Set(['accepted', 'running', 'completed', 'failed', 'cancelled', 'unknown']);
-const final = state => ['completed', 'failed', 'cancelled', 'unknown'].includes(state);
+const resolved = state => ['completed', 'failed', 'cancelled'].includes(state);
+const final = state => resolved(state) || state === 'unknown';
+const attributable = job => job.attribution?.status === 'consumed' && job.attribution.turn !== null &&
+  !job.attribution.mixed && !job.attribution.gap && !job.gap;
+// Removing the exact queued request can settle cancellation only. It can
+// never establish ownership of assistant messages or another terminal state.
+const confirmed = (job, state) => attributable(job) || (state === 'cancelled' &&
+  job.attribution?.status === 'removed' && job.attribution.queuedSeq !== null &&
+  job.attribution.consumedSeq === null && job.attribution.turn === null &&
+  !job.attribution.mixed && !job.attribution.gap && !job.gap);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const obj = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value, keys) => obj(value) && Object.keys(value).every(k => keys.includes(k));
@@ -63,16 +73,17 @@ function validateStored(job) {
 }
 function view(job) {
   const { events, payloadHash, ...visible } = job;
-  return copy(visible);
+  return { ...copy(visible), ...desktopReplyDetails(job) };
 }
 
 /** async factory; injected adapter and projection only, no Host/model discovery. */
 export async function createDesktopJobs({ root, adapter, createProjection, grants } = {}) {
   if (typeof root !== 'string' || !isAbsolute(root) || typeof adapter?.invoke !== 'function' || typeof adapter?.consumeInternalFollow !== 'function' || typeof createProjection !== 'function' || typeof grants?.lookup !== 'function') fail('INVALID_ADAPTER', 'Explicit absolute root, adapter, projection and registry required.');
-  await mkdir(root, { recursive: true });
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  if (!(await lstat(root)).isDirectory()) fail('BRIDGE_FAILED', 'Unsafe desktop job root.');
   const lockPath = join(root, 'jobs.lock');
   let lock;
-  try { lock = await open(lockPath, 'wx', 0o600); } catch (e) { if (e.code === 'EEXIST') fail('SESSION_BUSY', 'Desktop job root is already owned or needs explicit crash-lock recovery.'); throw e; }
+  try { lock = await acquireOwnerLock(lockPath); } catch (e) { if (e.code === 'EEXIST') fail('SESSION_BUSY', 'Desktop job root is already owned or needs explicit crash-lock recovery.'); throw e; }
   const jobs = new Map(), active = new Map();
   let closed = false, chain = Promise.resolve();
   const serial = fn => { const result = chain.then(fn); chain = result.catch(() => {}); return result; };
@@ -97,7 +108,37 @@ export async function createDesktopJobs({ root, adapter, createProjection, grant
     await rename(temp, file(job.jobId));
     jobs.set(job.jobId, job);
   }
+  // Called only under serial, after replay/conflict and session checks. Release
+  // exactly one slot; a still-live grant must keep all its request identities.
+  async function archiveOne() {
+    const job = [...jobs.values()].find(j => resolved(j.state) && confirmed(j, j.state) && !grants.lookup(j.grantId));
+    if (!job) fail('SESSION_BUSY', 'Desktop job store is full.');
+    const source = file(job.jobId), archive = join(root, 'archive');
+    try {
+      await mkdir(archive, { recursive: true, mode: 0o700 });
+      if (!(await lstat(archive)).isDirectory()) throw new Error();
+      const before = await lstat(source, { bigint: true });
+      if (!before.isFile() || !before.ino || before.size > MAX_FILE ||
+          JSON.stringify(JSON.parse(await readFile(source, 'utf8'))) !== JSON.stringify(job)) throw new Error();
+      const sameFile = info => info.isFile() && info.ino === before.ino && info.dev === before.dev;
+      // link never replaces a file. After a crash between link and unlink, the
+      // original archive name may already point to this exact journal.
+      let target = join(archive, `${job.jobId}.json`);
+      try { await link(source, target); }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (!sameFile(await lstat(target, { bigint: true }))) {
+          target = join(archive, `${job.jobId}.${randomUUID()}.json`);
+          await link(source, target);
+        }
+      }
+      if (!sameFile(await lstat(target, { bigint: true })) || !sameFile(await lstat(source, { bigint: true }))) throw new Error();
+      await unlink(source);
+      jobs.delete(job.jobId);
+    } catch { fail('BRIDGE_FAILED', 'Cannot safely archive desktop job.'); }
+  }
   async function unknown(jobId, reason) {
+    if (closed && reason !== 'service-closed') return; // Late callbacks must not write past lock release.
     const job = jobs.get(jobId);
     if (job && !final(job.state)) {
       try { await save({ ...job, state: 'unknown', reason, gap: true, version: job.version + 1, updatedAt: stamp() }); }
@@ -105,19 +146,19 @@ export async function createDesktopJobs({ root, adapter, createProjection, grant
     }
   }
   try {
-    await lock.writeFile(JSON.stringify({ pid: process.pid, instance: randomUUID() }));
     const names = (await readdir(root)).filter(name => /^djob-[0-9a-f-]{36}\.json$/.test(name));
     if (names.length > MAX_JOBS) fail('SESSION_BUSY', 'Desktop job count exceeds supported cap.');
     for (const name of names) {
       const path = join(root, name);
-      if ((await stat(path)).size > MAX_FILE) fail('BRIDGE_FAILED', 'Oversized desktop job record.');
+      const info = await lstat(path);
+      if (!info.isFile() || info.size > MAX_FILE) fail('BRIDGE_FAILED', 'Invalid or oversized desktop job record.');
       let job;
       try { job = JSON.parse(await readFile(path, 'utf8')); } catch { fail('BRIDGE_FAILED', 'Unreadable desktop job record.'); }
       if (!validateStored(job) || name !== `${job.jobId}.json`) fail('BRIDGE_FAILED', 'Invalid desktop job record.');
       jobs.set(job.jobId, job);
       if (!final(job.state)) await unknown(job.jobId, 'restart-unresolved');
     }
-  } catch (e) { await lock.close(); await unlink(lockPath); throw e; }
+  } catch (e) { await lock.release(); throw e; }
 
   async function ingest(grant, jobId, projection, frame) {
     // Verify native session snapshot identity BEFORE passing raw input to projection.
@@ -130,22 +171,23 @@ export async function createDesktopJobs({ root, adapter, createProjection, grant
       const attr = attribution(projected?.attribution, old);
       if (!attr || !Array.isArray(projected.events)) { await unknown(jobId, 'projection-invalid'); return; }
       let job = { ...old, events: [...old.events], attribution: attr, cursor: Number.isSafeInteger(projected.cursor) ? projected.cursor : old.cursor, gap: old.gap || projected.gap === true || attr.gap, updatedAt: stamp() };
+      if (projected.gaps?.includes('window-limit')) job.reason = 'window-limit';
+      if (attr.status === 'removed' && old.attribution?.consumedSeq != null) job.gap = true;
       if (projected.reset === true) { job.events = []; job.baseSeq = job.nextSeq; job.snapshotVersion++; }
-      const attributable = attr.status === 'consumed' && attr.turn !== null && !attr.mixed && !attr.gap && !job.gap;
       const seen = new Set(job.events.map(e => e.id));
       for (const candidate of projected.events) {
         const e = publicEvent(candidate);
         if (!e) { job.gap = true; continue; }
-        if (!attributable && e.actor.role === 'assistant') continue;
-        if (e.kind.startsWith('job.') && e.kind !== 'job.unknown' && !attributable) continue;
+        if (!attributable(job) && e.actor.role === 'assistant') continue;
+        if (e.kind.startsWith('job.') && e.kind !== 'job.unknown' && !confirmed(job, e.payload.state)) continue;
         if (seen.has(e.id)) continue;
         if (job.events.length >= MAX_EVENTS || Buffer.byteLength(JSON.stringify(job)) + Buffer.byteLength(JSON.stringify(e)) > MAX_FILE - 4096) { job.gap = true; job.reason = 'window-limit'; break; }
         job.events.push({ ...e, seq: ++job.nextSeq }); seen.add(e.id);
       }
       if (projected.reset === true) job.state = 'accepted';
-      const reliable = attr.status === 'consumed' && attr.turn !== null && !attr.mixed && !attr.gap && !job.gap;
-      if (projected.state === 'running' && attr.status === 'consumed') job.state = 'running';
-      else if (['completed', 'failed', 'cancelled'].includes(projected.state)) job.state = reliable ? projected.state : 'unknown';
+      if (job.reason === 'window-limit') job.state = 'unknown';
+      else if (projected.state === 'running' && attr.status === 'consumed') job.state = 'running';
+      else if (resolved(projected.state)) job.state = confirmed(job, projected.state) ? projected.state : 'unknown';
       else if (projected.state === 'unknown' || attr.status === 'ambiguous') job.state = 'unknown';
       if (job.state !== old.state) job.version++;
       await save(job);
@@ -162,14 +204,14 @@ export async function createDesktopJobs({ root, adapter, createProjection, grant
     try {
       current(grant, 'send');
       if (grant.actions.includes('events')) {
-        const projection = createProjection({ requestId: jobs.get(jobId).nativeRequestId, grantId: grant.grantId });
+        const projection = createProjection({ requestId: jobs.get(jobId).nativeRequestId, grantId: grant.grantId, clientId: grant.clientId });
         follow = Promise.resolve().then(() => adapter.consumeInternalFollow(grant.grantId, frame => ingest(grant, jobId, projection, frame), { signal: control.signal }))
           .then(() => serial(() => unknown(jobId, 'follow-ended')), () => serial(() => unknown(jobId, 'observation-failed')));
         void follow.catch(() => { control.abort(); }); // Observe even while invoke is pending.
       }
       const receipt = await adapter.invoke({ grant, action: 'send', args, signal: control.signal });
       await serial(async () => {
-        if (closed) return;
+        if (closed || !jobs.has(jobId)) return; // A terminal job may already be archived.
         const job = jobs.get(jobId);
         if (receipt?.accepted !== true) { await unknown(jobId, 'admission-unconfirmed'); return; }
         await save({ ...job, accepted: true, updatedAt: stamp() });
@@ -190,8 +232,10 @@ export async function createDesktopJobs({ root, adapter, createProjection, grant
           const payloadHash = hash(args.prompt);
           const existing = [...jobs.values()].find(j => j.grantId === live.grantId && j.requestId === args.requestId);
           if (existing) { if (!sameScope(existing, live) || existing.payloadHash !== payloadHash) fail('REQUEST_CONFLICT', 'Request identity already has different payload or scope.'); return existing; }
-          if ([...jobs.values()].some(j => j.hostInstanceId === live.hostInstanceId && j.sessionId === live.sessionId && (!final(j.state) || j.state === 'unknown'))) fail('SESSION_BUSY', 'Session has an active or unresolved desktop job; this version does not queue or resubmit.');
-          if (jobs.size >= MAX_JOBS) fail('SESSION_BUSY', 'Desktop job store is full.');
+          // Session identity survives Host restarts and re-pairing. The busy
+          // verdict grants no read access to the earlier request or grant.
+          if ([...jobs.values()].some(j => j.sessionId === live.sessionId && !resolved(j.state))) fail('SESSION_BUSY', 'Session has an active or unresolved desktop job; this version does not queue or resubmit.');
+          if (jobs.size >= MAX_JOBS) { await archiveOne(); current(grant, 'send'); }
           const time = stamp();
           const job = { schemaVersion: 1, jobId: `djob-${randomUUID()}`, ...scopeOf(live), requestId: args.requestId,
             nativeRequestId: `collab-${hash(`${live.grantId}:${args.requestId}`)}`, payloadHash, state: 'accepted', accepted: false,
@@ -200,7 +244,7 @@ export async function createDesktopJobs({ root, adapter, createProjection, grant
         });
         if (created) {
           const control = new AbortController(); active.set(job.jobId, control);
-          void new Promise(resolve => setImmediate(resolve)).then(() => closed ? serial(() => unknown(job.jobId, 'service-closed')) : start(copy(grant), { ...args }, job.jobId, control)).catch(() => {});
+          void new Promise(resolve => setImmediate(resolve)).then(() => { if (!closed) return start(copy(grant), { ...args }, job.jobId, control); }).catch(() => {});
         }
         return view(job);
       }
@@ -208,7 +252,7 @@ export async function createDesktopJobs({ root, adapter, createProjection, grant
       return serial(() => {
         const job = authorizedJob(grant, action, args.jobId);
         if (action === 'status') return view(job);
-        if (action === 'result') return { jobId: job.jobId, state: job.state, accepted: job.accepted, attribution: copy(job.attribution), gap: job.gap, result: final(job.state) ? { answer: job.events.filter(e => e.actor.role === 'assistant' && e.kind === 'message.completed').map(e => e.payload.text).join('\n'), verified: false, limitations: ['Only request-attributed public observations; no independent verification.', 'Follow stops at a terminal outcome; later native history replacements are not reconciled.', ...(job.reason ? [job.reason] : [])] } : null };
+        if (action === 'result') return { jobId: job.jobId, state: job.state, accepted: job.accepted, attribution: copy(job.attribution), gap: job.gap, result: desktopResult(job) };
         const afterSeq = args.afterSeq ?? 0, limit = args.limit ?? 100;
         if (!integer(afterSeq) || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) fail('INVALID_BODY', 'Invalid cursor or limit.');
         const reset = (job.snapshotVersion > 0 && afterSeq <= job.baseSeq) || afterSeq > job.nextSeq;
@@ -224,8 +268,8 @@ export async function createDesktopJobs({ root, adapter, createProjection, grant
       if (closed) return;
       closed = true;
       for (const control of active.values()) control.abort();
-      await serial(async () => { for (const job of jobs.values()) if (!final(job.state)) await unknown(job.jobId, 'service-closed'); });
-      await lock.close(); await unlink(lockPath);
+      try { await serial(async () => { for (const job of jobs.values()) if (!final(job.state)) await unknown(job.jobId, 'service-closed'); }); }
+      finally { await lock.release(); }
     },
   };
 }

@@ -15,13 +15,15 @@ function harness({ fallback = false, missing = false } = {}) {
   const ctx = {
     on(name, fn, options) { const list = handlers.get(name) ?? []; options?.prepend ? list.unshift(fn) : list.push(fn); handlers.set(name, list); return () => { const i = list.indexOf(fn); if (i >= 0) list.splice(i, 1); }; },
     agents: { get: id => agents.get(id), list: () => [...agents.values()] },
-    agentPresets: { presetForSession: session => session.header.agentPreset, inspectCompositions: () => [{ id: grant.agentPreset, modules: [{ moduleName: '@deepseek-ai/dsh-tool-executor-native' }], leakedServices: [] }] },
+    agentPresets: { presetForSession: session => session.header.agentPreset, inspectCompositions: () => [{ id: grant.agentPreset, modules: [{ moduleName: '@deepseek-ai/dsh-tool-registry-native' }], leakedServices: [] }] },
     workspaceRegistry: { get: id => id === grant.workspaceId ? workspace : undefined },
     shell: { sandboxMode: 'danger-full-access' },
     sandboxPolicy: { resolve: ({ session }) => ({ mode: session.sandbox, workspaceRoot: session.header.cwd, additionalWritableRoots: session.extraRoots ?? [] }) },
     llm: { async resolveCallConfig() {} },
+    modelController: {
+      async catalog() { if (catalogWait) await catalogWait; return { groups: [{ id: 'fixture', models: [{ id: 'small' }, { id: 'other', reasoning: { efforts: [{ id: 'high' }] } }] }] }; },
+    },
     sessionController: {
-      async modelCatalog() { if (catalogWait) await catalogWait; return { groups: [{ id: 'fixture', models: [{ id: 'small' }, { id: 'other', reasoning: { efforts: [{ id: 'high' }] } }] }] }; },
       async create(request) {
         created++;
         const id = fallback ? 'native-minted-other' : request.sessionId;
@@ -35,7 +37,7 @@ function harness({ fallback = false, missing = false } = {}) {
     let selected; let maintenance = false;
     const session = { id, header: { cwd: grant.workspacePath, agentPreset: grant.agentPreset }, sandbox: 'danger-full-access', approval: 'never', append(type, data) { if (type === 'sandbox/mode') this.sandbox = data.mode; if (type === 'approval/policy') this.approval = data.policy; emit('session/event', session, { type, data }); } };
     const agent = { id, session, status: 'idle', guards: [], masks: [], ctx: { on: (name, fn, options) => ctx.on(name, (payload, next) => payload.agent === agent ? fn(payload, next) : next(), options), shell: { sandboxMode: 'danger-full-access' }, tools: {
-      setExecutor(executor) { if (agent.executor) throw new Error('Only one tool executor may be registered in each scope'); agent.executor = executor; return () => {}; },
+      setRoot(root) { if (agent.root) throw new Error('Only one tool root may be selected in each scope'); agent.root = root; return () => {}; },
       restrict(mask) { agent.masks.push(mask); return () => {}; },
       guard(fn) { agent.guards.push(fn); return () => {}; },
     } }, model: { current: () => selected, select(value) { selected = { ...value }; } }, async runMaintenance(task) {
@@ -45,7 +47,7 @@ function harness({ fallback = false, missing = false } = {}) {
     return agent;
   }
   if (missing) delete ctx.sandboxPolicy;
-  const adapter = () => createCreationAdapter({ ctx, createNativeExecutor: () => ({ describe() {}, execute() {} }), lookupCreation: id => records.get(id), clock: () => 1000, setSandboxMode: (s, mode) => s.append('sandbox/mode', { mode }), setApprovalPolicy: (s, policy) => s.append('approval/policy', { policy }) });
+  const adapter = () => createCreationAdapter({ ctx, createNativeRoot: () => ({ get() {}, getAll() { return []; } }), lookupCreation: id => records.get(id), clock: () => 1000, setSandboxMode: (s, mode) => s.append('sandbox/mode', { mode }), setApprovalPolicy: (s, policy) => s.append('approval/policy', { policy }) });
   async function pre(agent, selected = agent.model.current()) { const list = handlers.get('agent/pre-step') ?? []; const next = i => i === list.length ? Promise.resolve({ kind: 'enter', messages: [] }) : list[i]({ agent, modelSelection: selected }, () => next(i + 1)); return next(0); }
   return { ctx, grant, record, candidate, agents, records, workspace, adapter, makeAgent, pre, get created() { return created; }, setCatalogWait(value) { catalogWait = value; } };
 }
@@ -62,22 +64,22 @@ test('pins before publication, creates once, returns actual identity and never p
   await assert.rejects(provision(h, adapter), { code: 'CREATION_ALREADY_ATTEMPTED' });
   assert.equal(h.created, 1);
 });
-test('reload keeps inactive surviving Agents denied without registering a duplicate executor', async () => {
+test('reload keeps inactive surviving Agents denied without selecting a duplicate root', async () => {
   const h = harness(); const { adapter, agent } = await provision(h); h.record.state = 'ready';
-  const executor = agent.executor;
+  const root = agent.root;
   await adapter.dispose(); h.record.active = false;
   const reloaded = h.adapter();
-  assert.equal(agent.executor, executor);
+  assert.equal(agent.root, root);
   assert.equal((await h.pre(agent)).kind, 'reject');
   assert.equal(typeof agent.guards.at(-1)({ agent, name: 'read', arguments: {} }), 'string');
   assert.throws(() => reloaded.getModel({ grant: h.grant, sessionId: h.candidate }), { code: 'GRANT_SCOPE_MISMATCH' });
   await reloaded.dispose();
 });
-test('rehydrated inactive Agents receive deny guards without installing an executor', async () => {
+test('rehydrated inactive Agents receive deny guards without installing a root', async () => {
   const h = harness(); h.record.active = false; h.record.state = 'ready';
   const agent = h.makeAgent(h.candidate); h.agents.set(agent.id, agent);
   const adapter = h.adapter();
-  assert.equal(agent.executor, undefined); assert.equal((await h.pre(agent)).kind, 'reject');
+  assert.equal(agent.root, undefined); assert.equal((await h.pre(agent)).kind, 'reject');
   assert.equal(typeof agent.guards.at(-1)({ agent, name: 'read', arguments: {} }), 'string');
   await adapter.dispose();
 });
@@ -94,6 +96,13 @@ test('unknown policy, missing required capability and model allowlist fail befor
   const h = harness(); const a = h.adapter(); h.grant.allowedTools.push('plugin_manager');
   await assert.rejects(provision(h, a), { code: 'CREATION_POLICY_INVALID' }); assert.equal(h.created, 0);
   const j = harness(); await assert.rejects(j.adapter().provision({ operationId: 'op-a', candidateSessionId: j.candidate, grant: j.grant, model: { provider: 'fixture', model: 'not-granted' } }), { code: 'MODEL_NOT_ALLOWED' }); assert.equal(j.created, 0);
+});
+test('provision rechecks target registrations before native create and releases the revision', async () => {
+  const h = harness(), key = {}, reads = []; let disposed = 0;
+  h.ctx.agentPresets.acquireScope = async id => { assert.equal(id, 'standard'); return { key, async [Symbol.asyncDispose]() { disposed++; } }; };
+  h.ctx.tools = { getAll(scope) { reads.push(scope); return [{ name: 'read' }]; } };
+  await assert.rejects(provision(h), { code: 'CREATION_POLICY_CHANGED' });
+  assert.equal(reads.length, 1); assert.equal(reads[0], key); assert.equal(disposed, 1); assert.equal(h.created, 0);
 });
 test('controller fallback is quarantined before Agent publication', async () => {
   const h = harness({ fallback: true }); await assert.rejects(provision(h), { code: 'CREATION_ID_CHANGED' });
@@ -121,7 +130,7 @@ test('real adapter permits same-model low to high and a second model within exac
   const second = h.grant.models[1];
   h.grant.models = [baseModel, low, high, second]; h.record.model = low;
   const efforts = [{ id: 'low' }, { id: 'high' }];
-  h.ctx.sessionController.modelCatalog = async () => ({ groups: [{ id: 'fixture', models: [{ id: 'small', reasoning: { efforts } }, { id: 'other', reasoning: { efforts: [{ id: 'high' }] } }] }] });
+  h.ctx.modelController.catalog = async () => ({ groups: [{ id: 'fixture', models: [{ id: 'small', reasoning: { efforts } }, { id: 'other', reasoning: { efforts: [{ id: 'high' }] } }] }] });
   const adapter = h.adapter();
   await adapter.provision({ operationId: 'op-a', candidateSessionId: h.candidate, grant: h.grant, model: low });
   h.record.state = 'ready'; const agent = h.agents.get(h.candidate);
@@ -168,9 +177,9 @@ test('ledger disappearance, disposal, and revocation during downstream pre-step 
   h.record.active = true; h.records.clear(); assert.equal((await h.pre(agent)).kind, 'reject');
   h.records.set(h.candidate, h.record); await adapter.dispose(); assert.equal((await h.pre(agent)).kind, 'reject');
 });
-test('native preset compatibility rejects PTC/custom executor and revision drift', async () => {
+test('native preset compatibility rejects PTC/custom registry and revision drift', async () => {
   const h = harness(); assert.equal(isNativeCreationPreset(h.ctx, h.grant.agentPreset), true);
-  for (const names of [['@deepseek-ai/dsh-tool-executor-ptc'], ['@deepseek-ai/dsh-tool-executor-native', '@local/custom-executor']]) {
+  for (const names of [['@deepseek-ai/dsh-tool-registry-ptc'], ['@deepseek-ai/dsh-tool-registry-native', '@local/custom-executor']]) {
     h.ctx.agentPresets.inspectCompositions = () => [{ id: h.grant.agentPreset, modules: names.map(moduleName => ({ moduleName })), leakedServices: [] }];
     assert.equal(isNativeCreationPreset(h.ctx, h.grant.agentPreset), false);
     await assert.rejects(provision(h), { code: 'CREATION_EXECUTOR_UNSUPPORTED' });
@@ -180,11 +189,11 @@ test('native preset compatibility rejects PTC/custom executor and revision drift
   j.ctx.agentPresets.inspectCompositions = () => [];
   assert.equal((await j.pre(agent)).kind, 'reject');
 });
-test('standard-style preset without executor and workflow-ptc is pinned native per Agent', async () => {
+test('standard-style preset without registry and workflow-ptc is pinned native per Agent', async () => {
   const h = harness(); h.ctx.agentPresets.inspectCompositions = () => [{ id: h.grant.agentPreset, modules: [{ moduleName: '@deepseek-ai/dsh-workflow-ptc' }], leakedServices: [] }];
   assert.equal(isNativeCreationPreset(h.ctx, h.grant.agentPreset), true);
-  const { agent } = await provision(h); assert.equal(typeof agent.executor.execute, 'function');
-  assert.throws(() => agent.ctx.tools.setExecutor({}), /Only one tool executor/);
+  const { agent } = await provision(h); assert.equal(typeof agent.root.getAll, 'function');
+  assert.throws(() => agent.ctx.tools.setRoot({}), /Only one tool root/);
 });
 test('required trusted native factory is not optional', () => {
   const h = harness();

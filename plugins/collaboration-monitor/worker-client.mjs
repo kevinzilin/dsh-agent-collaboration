@@ -1,12 +1,13 @@
+import { launchEnvironment } from '../../integrations/collab-core/launch-environment.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { LIMITS, exact, fault, validateRead, validateRoots, frame, decoder, publicFailure } from './worker-protocol.mjs';
 
 /** Deliberately excludes PATH, NODE_OPTIONS, profile/model/API credentials and loader hooks. */
 export function workerEnvironment(source = process.env) {
-  const env = { ELECTRON_RUN_AS_NODE: '1' };
-  for (const name of ['SystemRoot', 'WINDIR']) if (typeof source[name] === 'string') env[name] = source[name];
-  return env;
+  const env = launchEnvironment(source, ['SystemRoot', 'WINDIR']);
+  for (const key of Object.keys(env)) if (typeof env[key] !== 'string') delete env[key];
+  return { ...env, ELECTRON_RUN_AS_NODE: '1' };
 }
 /** Options are trusted local test dependencies, never plugin config or wire fields. */
 export function createMonitorWorker(roots, { spawnWorker = spawn, limits = LIMITS } = {}) {

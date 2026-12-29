@@ -1,8 +1,15 @@
+import { launchOverrides } from '../../integrations/collab-core/launch-environment.mjs';
+import { modelOptions } from '../agent-collaboration/model-options.mjs';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isAbsolute, join } from 'node:path';
-import { openSession, selectSession, catalog, disposeClient } from './acp-client.js';
+import { bindRuntimeModule } from '../../integrations/collaboration-mcp-core/runtime-module.mjs';
+import { codexReviewInstructions, withReviewGuidance } from '../../integrations/collaboration-mcp-core/access.mjs';
+
+const clientModule = import('./acp-client.js');
+const taskClient = await bindRuntimeModule(clientModule, ['openSession', 'prepareTaskSession', 'disposeClient']);
+const catalogClient = await bindRuntimeModule(clientModule, ['openSession', 'selectSession', 'catalog', 'disposeClient']);
 
 export const name = 'external-agent-routing';
 export const inject = ['tools', 'subagents', 'subprocess', 'workingDirectory'];
@@ -15,6 +22,7 @@ export function resolveBackendSpecs(config) {
         !Array.isArray(spec.args) || !spec.args.every(arg => typeof arg === 'string' && !arg.includes('\0'))) {
       throw new Error(`Configure an absolute ${backend === 'codex' ? 'DSH_NODE_EXECUTABLE' : 'AGY_EXECUTABLE'} and an argv array for ${backend}; no PATH/global fallback is used`);
     }
+    if (spec.env) spec.env = launchOverrides(spec.env);
     if (backend === 'codex' && !spec.args.length) spec.args = [fileURLToPath(new URL('../../integrations/acpx/codex-launch.mjs', import.meta.url))];
   }
   return specs;
@@ -25,6 +33,10 @@ export async function apply(ctx, config) {
   const require = createRequire(join(config.runtimeDir, 'package.json'));
   const { defineTool } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-tools')).href);
   const { subprocessRunHandle } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-subagent')).href);
+  registerRouting(ctx, config, { defineTool, subprocessRunHandle });
+}
+
+export function registerRouting(ctx, config, { defineTool, subprocessRunHandle }) {
   const specs = resolveBackendSpecs(config);
   for (const backend of ['codex', 'antigravity']) {
     const spec = specs[backend];
@@ -38,18 +50,20 @@ export async function apply(ctx, config) {
         const options = request.agentOptions ?? {};
         if (Object.keys(options).some(k => !['model', 'reasoningEffort'].includes(k))) throw new Error('Only native model/reasoningEffort overrides are supported');
         let text = ''; let bytes = 0; let sessionId; let cancelled = false;
+        const { openSession, prepareTaskSession, disposeClient } = taskClient();
         const connection = await openSession(s => ctx.subprocess.spawn(s), spec, request.cwd, request.signal, params => {
-          if (params?.sessionId !== sessionId) return;
+          if (!sessionId || params?.sessionId !== sessionId) return;
           const update = params.update;
           if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
             bytes += Buffer.byteLength(update.content.text);
             if (bytes <= 2 * 1024 * 1024) text += update.content.text;
           }
         });
-        const { child, client, session } = connection; sessionId = session.sessionId;
+        const { child, client, session } = connection;
         let selected;
-        try { selected = await selectSession(client, session, { model: options.model, reasoning_effort: options.reasoningEffort }); request.signal.throwIfAborted(); }
+        try { selected = await prepareTaskSession(client, session, { backend, model: options.model, reasoning_effort: options.reasoningEffort, signal: request.signal }); }
         catch (error) { await disposeClient(child, client); throw error; }
+        sessionId = session.sessionId;
         const requestCancel = () => {
           cancelled = true;
           try { client.send({ method: 'session/cancel', params: { sessionId } }); } catch {}
@@ -61,7 +75,7 @@ export async function apply(ctx, config) {
         const result = (async () => {
           try {
             if (request.signal.aborted) { requestCancel(); return { stopReason: 'aborted', output: [] }; }
-            const reply = await client.rpc('session/prompt', { sessionId, prompt: request.prompt }, config.runTimeoutMs ?? 1800000);
+            const reply = await client.prompt(backend, sessionId, request.prompt, config.runTimeoutMs ?? 1800000);
             const reasons = { end_turn: 'completed', max_tokens: 'max-tokens', cancelled: 'aborted', refusal: 'refusal' };
             const stopReason = reasons[reply.stopReason] ?? 'error';
             if (bytes > 2 * 1024 * 1024) return { stopReason: 'error', output: output(), diagnostic: 'ACP output exceeded 2 MiB; partial response only.' };
@@ -79,7 +93,7 @@ export async function apply(ctx, config) {
       name: `subagent_${backend}`,
       description: `Delegate a standalone task to ${backend}; returns a managed child name immediately and delivers its final response later. No follow-up messages. Explicit model/effort selections are validated against the backend before any prompt; no fallback or automatic retry. Query list_external_agent_models for exact choices.`,
       parameters: {
-        prompt: { type: 'string', required: true, description: 'Self-contained task; the child does not inherit this conversation.' },
+        prompt: { type: 'string', required: true, description: 'Self-contained task; the child does not inherit this conversation.' + (backend === 'codex' ? ' ' + codexReviewInstructions : '') },
         description: { type: 'string', required: true, description: 'Short task label in the user’s language.' },
         name: { type: 'string', description: 'Optional unique child name, lowercase letters/digits/hyphens, max 32 characters.' },
         cwd: { type: 'string', description: 'Child working directory; omitted inherits the parent directory.' },
@@ -94,9 +108,10 @@ export async function apply(ctx, config) {
       isConcurrencySafe: () => true,
       async execute(args, exec) {
         if (!exec.agent) throw new Error('Requires a calling agent');
-        for (const key of ['prompt','description','model','reasoning_effort']) if (args[key] !== undefined && !args[key].trim()) throw new Error(`${key} cannot be blank`);
-        const options = { ...(args.model === undefined ? {} : { model: args.model }), ...(args.reasoning_effort === undefined ? {} : { reasoningEffort: args.reasoning_effort }) };
-        const started = await ctx.subagents.startActivation({ provider: providerName, parent: exec.agent, prompt: [{ type: 'text', text: args.prompt }], label: args.description, ...(args.cwd === undefined ? {} : { cwd: args.cwd }), ...(args.name === undefined ? {} : { name: args.name }), ...(Object.keys(options).length ? { agentOptions: options } : {}), signal: exec.signal, delivery: 'parent' });
+        for (const key of ['prompt','description']) if (args[key] !== undefined && !args[key].trim()) throw new Error(`${key} cannot be blank`);
+        const options = modelOptions(args);
+        const text = backend === 'codex' ? withReviewGuidance({ backend, permissions: 'approve-reads', prompt: args.prompt }).prompt : args.prompt;
+        const started = await ctx.subagents.startActivation({ provider: providerName, parent: exec.agent, prompt: [{ type: 'text', text }], label: args.description, ...(args.cwd === undefined ? {} : { cwd: args.cwd }), ...(args.name === undefined ? {} : { name: args.name }), ...(Object.keys(options).length ? { agentOptions: options } : {}), signal: exec.signal, delivery: 'parent' });
         return { kind: 'activation', name: started.name };
       },
     }));
@@ -112,13 +127,15 @@ export async function apply(ctx, config) {
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       if (!exec.agent) throw new Error('Requires a calling agent');
+      const { model } = modelOptions(args);
+      const { openSession, selectSession, catalog, disposeClient } = catalogClient();
       const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal);
       const { child, client, session } = await openSession(s => ctx.subprocess.spawn(s), specs[args.backend], cwd, exec.signal);
       try {
         let latest = session;
         const originalRpc = client.rpc.bind(client);
         client.rpc = async (...params) => { const value = await originalRpc(...params); if (value.configOptions) latest = { ...latest, configOptions: value.configOptions }; return value; };
-        const selected = await selectSession(client, session, { model: args.model });
+        const selected = await selectSession(client, session, { model });
         return { backend: args.backend, generationSent: false, selected, ...catalog(latest) };
       } finally { await disposeClient(child, client); }
     },

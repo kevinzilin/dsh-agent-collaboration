@@ -14,7 +14,7 @@ async function fixture(t, run) {
   t.after(() => rm(root, { recursive: true, force: true }));
   return { root, reader: createCollaborationReader({ root }),
     a: { action:'send', backend:'codex', cwd:root, session:'default', requestId:'activation-test', prompt:'public task', permissions:'deny-all', timeout:10 },
-    deps: { root, run, withSessionLock: (_a, fn) => fn() } };
+    deps: { root, run, withSessionLock: (_a, fn) => fn(), authorizeFullApproval: async () => {} } };
 }
 
 test('worker persists live public events before return, preserves raw return only in memory', async t => {
@@ -43,6 +43,7 @@ test('worker persists live public events before return, preserves raw return onl
 test('worker forwards batch callback and persists public events in batch order', async t => {
   const f = await fixture(t, async a => {
     assert.equal(typeof a.onEvents, 'function');
+    await a.onSelection({model:'observed'});
     await a.onEvents([
       {type:'text_delta',stream:'output',tag:'agent_message_chunk',text:'first'},
       {type:'text_delta',stream:'thought',tag:'agent_thought_chunk',text:'PRIVATE_BATCH'},
@@ -52,6 +53,7 @@ test('worker forwards batch callback and persists public events in batch order',
   });
   const result = await runCollaboration(f.a, f.deps);
   const page = await f.reader.events({jobId:result.jobId});
+  assert.deepEqual((await f.reader.status(result.jobId)).turnModels.reported, {model:'observed'});
   assert.deepEqual(page.events.filter(e=>e.kind==='message.delta').map(e=>e.payload.text), ['first','second']);
   assert.equal(JSON.stringify(page).includes('PRIVATE_BATCH'), false);
   assert.equal(result.jobState, 'completed');
@@ -70,6 +72,125 @@ test('same request replays public result without execution, changed request body
   const first=await runCollaboration(f.a,f.deps),second=await runCollaboration(f.a,f.deps);
   assert.equal(first.jobId,second.jobId);assert.equal(calls,1);assert.equal(second.replayed,true);assert.equal(second.publicResultOnly,true);assert.equal(second.nativeSessionId,undefined);
   await assert.rejects(runCollaboration({...f.a,prompt:'different'},f.deps),{code:'REQUEST_CONFLICT'});
+});
+test('end_turn without an answer rejects first delivery and replay with the same public failure', async t => {
+  let calls = 0;
+  const f = await fixture(t, async () => {
+    calls++;
+    return { ok: true, stopReason: 'end_turn', text: ' \n', taskFailure: 'PERMISSION_DENIED', raw: 'PRIVATE' };
+  });
+  const frames = [];
+  for (const replayed of [false, true]) {
+    const ok = await handleCollaborationRequest(JSON.stringify(f.a), {
+      write: frame => frames.push(frame), runCollaboration: a => runCollaboration(a, f.deps),
+    });
+    assert.equal(ok, false);
+    const frame = frames.at(-1);
+    assert.equal(frame.ok, false);
+    assert.equal(frame.code, 'PERMISSION_DENIED');
+    assert.equal(frame.details.jobState, 'failed');
+    assert.equal(frame.details.jobId, frames[0].details.jobId);
+    assert.equal(frame.details.replayed, replayed);
+    assert.doesNotMatch(JSON.stringify(frame), /PRIVATE|taskFailure/);
+  }
+  assert.equal(calls, 1);
+});
+for (const [code, causeCode, state, expected, permissions = 'deny-all'] of [
+  ['TURN_CANCELLED_AFTER_DENIAL', 'WINDOWS_PIPE_DENIED', 'failed', 'WINDOWS_PIPE_DENIED'],
+  ['TURN_CANCELLED_AFTER_DENIAL', 'WINDOWS_PIPE_DENIED', 'failed', undefined, 'approve-all'],
+  ['TURN_CANCELLED_AFTER_DENIAL', 'PRIVATE_CAUSE', 'failed', undefined],
+  ['SESSION_OUTCOME_UNKNOWN', 'MODEL_AT_CAPACITY', 'unknown', 'MODEL_AT_CAPACITY'],
+  ['SESSION_OUTCOME_UNKNOWN', 'WINDOWS_PIPE_DENIED', 'unknown', undefined],
+]) test(`worker returns only the public cause for ${code} / ${causeCode} (${permissions}) on first failure and replay`, async t => {
+  let calls = 0;
+  const f = await fixture(t, async () => {
+    calls++;
+    return { ok: false, status: 'failed', error: { code, message: 'PRIVATE', details: { causeCode, raw: 'PRIVATE' } } };
+  });
+  for (const replayed of [false, true]) {
+    let frame;
+    assert.equal(await handleCollaborationRequest(JSON.stringify({ ...f.a, permissions }), {
+      write: value => { frame = value; }, runCollaboration: a => runCollaboration(a, f.deps),
+    }), false);
+    assert.equal(frame.code, code);
+    assert.equal(frame.details.jobState, state);
+    assert.equal(frame.details.replayed, replayed);
+    assert.equal(frame.details.causeCode, expected);
+    assert.doesNotMatch(JSON.stringify(frame), /PRIVATE/);
+  }
+  assert.equal(calls, 1);
+});
+test('a thrown uncertain failure keeps parent-only details private on replay', async t => {
+  const f = await fixture(t, async () => {
+    throw Object.assign(Error('PRIVATE'), { code: 'SESSION_OUTCOME_UNKNOWN', details: { causeCode: 'AUTH_REQUIRED', raw: 'PRIVATE' } });
+  });
+  for (const replayed of [false, true]) {
+    await assert.rejects(runCollaboration(f.a, f.deps), error => {
+      assert.equal(error.code, 'SESSION_OUTCOME_UNKNOWN');
+      assert.equal(error.details.causeCode, 'AUTH_REQUIRED');
+      assert.equal(error.details.raw, replayed ? undefined : 'PRIVATE');
+      return true;
+    });
+  }
+});
+test('unknown monitoring outcome retains successful execution output with a warning', async t => {
+  const f = await fixture(t, async () => ({ ok: true, status: 'unknown', text: 'partial answer' }));
+  const receipt = await runCollaboration(f.a, f.deps);
+  assert.equal(receipt.jobState, 'unknown');
+  assert.equal(receipt.text, 'partial answer');
+  assert.match(receipt.monitorWarning, /unknown/);
+});
+test('full approval is checked under lock before execution; a refused grant does not block read-only review', async t => {
+  const calls = [];
+  const f = await fixture(t, async args => {
+    calls.push('execute');
+    assert.equal(args.permissions, 'approve-reads');
+    assert.match(args.prompt, /Collaboration policy:.*\n\npublic task$/);
+    return { ok: true, text: 'done' };
+  });
+  const deps = { ...f.deps,
+    withSessionLock: async (_, fn) => { calls.push('lock'); try { return await fn(); } finally { calls.push('release'); } },
+    authorizeFullApproval: async (cwd, backend) => {
+      calls.push('authorize'); assert.equal(cwd, f.root); assert.equal(backend, f.a.backend);
+      throw Object.assign(new Error('PRIVATE'), { code: 'PROJECT_ACCESS_DENIED' });
+    },
+  };
+  const a = { ...f.a, permissions: 'approve-all' };
+  await assert.rejects(runCollaboration(a, deps), { code: 'PROJECT_ACCESS_DENIED' });
+  await assert.rejects(runCollaboration(a, deps), e => e.code === 'PROJECT_ACCESS_DENIED' && e.details.replayed);
+  assert.deepEqual(calls, ['lock', 'authorize', 'release']);
+  const [failed] = (await f.reader.list()).jobs;
+  assert.equal(failed.state, 'failed');
+  assert.doesNotMatch(await readFile(join(f.root, 'jobs', failed.jobId + '.jsonl'), 'utf8'), /PRIVATE|public task/);
+  const review = await runCollaboration({ ...f.a, requestId: 'read', permissions: 'approve-reads' }, deps);
+  assert.equal(review.jobState, 'completed');
+  assert.deepEqual(calls.slice(3), ['lock', 'execute', 'release']);
+  const { events } = await f.reader.events({ jobId: review.jobId });
+  assert.equal(events.find(e => e.actor.role === 'user').payload.text, f.a.prompt);
+});
+test('develop approval is rechecked under the session lock for each new DSH turn', async t => {
+  let locked = false, granted = true, checks = 0, runs = 0;
+  const f = await fixture(t, async args => {
+    assert.equal(locked, true);
+    assert.equal(args.permissions, 'approve-writes');
+    runs++;
+    return { ok: true, text: 'done' };
+  });
+  const deps = { ...f.deps,
+    withSessionLock: async (_, fn) => { locked = true; try { return await fn(); } finally { locked = false; } },
+    projectAccess: async input => {
+      checks++;
+      assert.equal(locked, true);
+      assert.deepEqual(input, {sourceBackend:'dsh',backend:f.a.backend,cwd:f.root});
+      return {cwd:f.root, develop:granted};
+    },
+  };
+  const a = {...f.a,permissions:'approve-writes'};
+  assert.equal((await runCollaboration(a, deps)).jobState, 'completed');
+  granted = false;
+  await assert.rejects(runCollaboration({...a,requestId:'revoked'}, deps), {code:'PROJECT_ACCESS_DENIED'});
+  assert.equal(checks, 2);
+  assert.equal(runs, 1);
 });
 test('preabort performs no service admission or CLI execution',async()=>{
   const c=new AbortController();c.abort();
@@ -101,7 +222,7 @@ test('approve-all records only metadata, preserves approval and executes identic
   const f=await fixture(t,async input=>{
     calls++;
     assert.equal(input.permissions,'approve-all');assert.equal(input.prompt,'PRIVATE prompt');
-    assert.equal(input.onEvent,undefined);assert.equal(input.onEvents,undefined);
+    assert.equal(input.onEvent,undefined);assert.equal(input.onEvents,undefined);assert.equal(input.onSelection,undefined);
     return {ok:true,text:'PRIVATE answer',trace:[{text:'PRIVATE trace'}],warnings:['PRIVATE warning'],limitations:['PRIVATE limitation']};
   });
   const a={...f.a,permissions:'approve-all',prompt:'PRIVATE prompt'};
@@ -188,6 +309,27 @@ test('DSH provider selects worker once with stable activation requestId; control
   const task=g.tools.find(t=>t.name==='external_session').execute({backend:'codex',action:'status'},{agent:'test',signal:new AbortController().signal});
   await new Promise(resolve=>setImmediate(resolve));assert.ok(g.spawns[0].argv[1].endsWith('runner.mjs'));g.done.resolve({exitCode:0});await task;
 });
+test('DSH provider preserves unknown receipts without reporting task completion', async () => {
+  const receipt = {ok:true,text:'partial answer',jobState:'unknown',jobId:'job-original'};
+  const f = await pluginFixture(receipt);
+  const handle = await f.provider.start({agentOptions:{backend:'codex'},cwd:resolve('.'),prompt:[{type:'text',text:'offline'}],signal:new AbortController().signal});
+  f.done.resolve({exitCode:0});
+  const result = await handle.result;
+  assert.equal(result.stopReason, 'error');
+  assert.match(result.diagnostic, /unknown/);
+  assert.deepEqual(JSON.parse(result.output[0].text), receipt);
+});
+test('DSH exposes one permission field and rejects raw approval controls before activation', async () => {
+  const f = await pluginFixture();
+  const tool = f.tools.find(t=>t.name==='external_subagent_send');
+  assert.equal(tool.parameters.permissions, undefined);
+  assert.deepEqual(tool.parameters.access.enum, ['read','review','develop','full']);
+  for (const params of [{permissions:'deny-all',access:'read'}, {permissions:'approve-reads'}, {permissions:'approve-writes'}, {permissions:'approve-all'}, {permissionMode:'workspace-write'}]) {
+    await assert.rejects(tool.execute({backend:'codex',...params,prompt:'offline',description:'offline'},
+      {agent:'test',signal:new AbortController().signal}), /Use access only/);
+  }
+  assert.equal(f.spawns.length, 0);
+});
 test('DSH control entry rejects sends, root/approval injection and forwards only configure fields',async()=>{
   const f=await pluginFixture({ok:true,action:'configured'});
   const command=f.tools.find(t=>t.name==='external_session');
@@ -202,6 +344,24 @@ test('DSH control entry rejects sends, root/approval injection and forwards only
   assert.deepEqual(JSON.parse(f.inputs[0]),{...args,cwd:resolve('.'),timeout:60});
   f.done.resolve({exitCode:0});assert.equal((await pending).action,'configured');
 });
+test('DSH exposes the same bounded diagnostic for control and worker errors',async()=>{
+  const frame={ok:false,error:'PRIVATE',code:'CLEANUP_FAILED',details:{jobId:'job-test',jobState:'unknown',raw:'PRIVATE',cleanupErrors:['PRIVATE']}};
+  const f=await pluginFixture(frame);
+  const handle=await f.provider.start({agentOptions:{backend:'codex',session:'default',permissions:'deny-all'},cwd:resolve('.'),prompt:[{type:'text',text:'hello'}],signal:new AbortController().signal});
+  f.done.resolve({exitCode:1});
+  const output=await handle.result;
+  assert.equal(output.stopReason,'error');
+  assert.doesNotMatch(JSON.stringify(output),/PRIVATE/);
+  const failure=JSON.parse(output.output[0].text);
+  assert.equal(failure.code,frame.code);
+  assert.equal(failure.details.jobId,'job-test');
+  assert.equal(failure.details.jobState,'unknown');
+  const g=await pluginFixture({...frame,code:'PRIVATE_CODE',details:{raw:'PRIVATE'}});
+  const task=g.tools.find(t=>t.name==='external_session').execute({backend:'codex',action:'status'},{agent:'test',signal:new AbortController().signal});
+  g.done.resolve({exitCode:1});
+  await assert.rejects(task,e=>e.code==='SESSION_STATUS_UNKNOWN'&&!/PRIVATE/.test(e.message+JSON.stringify(e)));
+});
+
 test('DSH provider preabort spawns nothing and restores error.code across control exit',async()=>{
   const f=await pluginFixture();const c=new AbortController();c.abort();
   await assert.rejects(f.provider.start({signal:c.signal}),{name:'AbortError'});assert.equal(f.spawns.length,0);

@@ -8,6 +8,9 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "start:mcp": "node integrations/antigravity-codex-mcp/server.mjs",
+    "start:codex": "node integrations/codex-dsh-mcp/server.mjs --standalone",
+    "start:antigravity": "node integrations/antigravity-codex-mcp/server.mjs --standalone",
+    "test:standalone": "node integrations/codex-dsh-mcp/offline-smoke.mjs",
     "test": "node scripts/test.mjs"
   },
   "dependencies": {

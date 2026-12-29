@@ -1,5 +1,14 @@
 import { fault } from './errors.mjs';
 
+function validProbeResult(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (value.status === 'healthy') return Object.keys(value).length === 1;
+  return Object.keys(value).length === 2 && (
+    (value.status === 'permission-blocked' && value.code === 'WINDOWS_WORKSPACE_GRANT_DENIED') ||
+    (value.status === 'runtime-error' && value.code === 'WORKSPACE_PROBE_FAILED') ||
+    (value.status === 'unknown' && value.code === 'WORKSPACE_PROBE_UNKNOWN'));
+}
+
 /** Private inherited pipe; never shares ACP stdout or opens a network listener. */
 export function createControlClient(stream, { timeoutMs = 30000, onFatal = () => {} } = {}) {
   let dead = false, buffer = '', seq = 0, stopReason = null;
@@ -25,6 +34,8 @@ export function createControlClient(stream, { timeoutMs = 30000, onFatal = () =>
       if (response?.jsonrpc !== '2.0' || !Number.isSafeInteger(response.id) || Object.keys(response).some(k => !['jsonrpc', 'id', 'result', 'error'].includes(k))) return stop();
       const p = pending.get(response.id);
       if (!p) return stop();
+      if (p.method === 'probe' && Object.hasOwn(response, 'result') &&
+          (Object.hasOwn(response, 'error') || !validProbeResult(response.result))) return stop();
       pending.delete(response.id); clearTimeout(p.timer);
       if (response.error) {
         const allowed = new Set(['DSH_ACP_CONTROL_BUSY', 'DSH_ACP_CONTROL_DENIED', 'DSH_ACP_CONTROL_MISMATCH', 'DSH_ACP_CONTROL_INVALID', 'DSH_ACP_CONTROL_UNKNOWN']);
@@ -36,12 +47,15 @@ export function createControlClient(stream, { timeoutMs = 30000, onFatal = () =>
   return {
     diagnostics() { return { closed: dead, stopReason, bufferedBytes: Buffer.byteLength(buffer), pending: pending.size }; },
     request(method, params) {
-      if (!['bind', 'get', 'configure'].includes(method)) return Promise.reject(fault('DSH_ACP_INVALID_INPUT', 'Unsupported permission control operation.'));
+      if (!['bind', 'get', 'configure', 'probe'].includes(method)) return Promise.reject(fault('DSH_ACP_INVALID_INPUT', 'Unsupported permission control operation.'));
+      if (method === 'probe' && (!params || typeof params !== 'object' || Array.isArray(params) ||
+          Object.keys(params).length !== 2 || !Object.hasOwn(params, 'sessionId') || !Object.hasOwn(params, 'cwd') ||
+          typeof params.sessionId !== 'string' || typeof params.cwd !== 'string')) return Promise.reject(fault('DSH_ACP_INVALID_INPUT', 'Invalid workspace probe parameters.'));
       if (dead) return Promise.reject(fault('DSH_ACP_CONTROL_UNKNOWN', 'Permission control connection is closed.'));
       return new Promise((resolve, reject) => {
         const id = ++seq;
         const timer = setTimeout(() => stop('DSH_ACP_CONTROL_UNKNOWN', 'timeout'), timeoutMs);
-        pending.set(id, { resolve, reject, timer });
+        pending.set(id, { method, resolve, reject, timer });
         try { stream.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`); } catch { stop(); }
       });
     },

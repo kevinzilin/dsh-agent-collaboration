@@ -1,3 +1,4 @@
+import { launchEnvironment } from '../collab-core/launch-environment.mjs';
 import { readFileSync, statSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -20,21 +21,23 @@ function file(value, label) {
   throw fail('RUNTIME_PATH_INVALID', `${label} must name a regular file`);
 }
 function packageAt(directory, name, version) {
-  const manifestPath = file(join(directory, 'package.json'), name);
+  const manifestPath = file(join(directory, 'package.json'), name === '@openai/codex' ? 'Codex npm package (check DSH_CODEX_PACKAGE_DIR or CODEX_PATH)' : name);
   let manifest;
   try { manifest = JSON.parse(readFileSync(manifestPath, 'utf8')); }
   catch (cause) { throw fail('RUNTIME_PACKAGE_INVALID', `${name} package.json is invalid`, cause); }
-  if (manifest.name !== name) throw fail('RUNTIME_PACKAGE_INVALID', `Expected package ${name}`);
+  if (manifest?.name !== name) throw fail('RUNTIME_PACKAGE_INVALID', `Expected package ${name}`);
   if (version && manifest.version !== version) throw fail('RUNTIME_VERSION_UNSUPPORTED', `${name} ${version} is required; found ${manifest.version}`);
-  return { directory: dirname(manifestPath), manifestPath };
+  return { directory: dirname(manifestPath), manifestPath, manifest };
 }
-function selectedPackage(name, version, envKey, { env = process.env, root = repositoryRoot } = {}) {
+function selectedPackage(name, version, envKey, { env = process.env, root = repositoryRoot, platform } = {}) {
+  env = launchEnvironment(env, [envKey], platform);
   // Do not search cwd, PATH, npm global prefixes or ancestor projects. Symlinked
   // package-manager entries in this release's node_modules are supported.
   const directory = env[envKey] === undefined
     ? join(absolute(root, 'release root'), 'node_modules', ...name.split('/'))
     : absolute(env[envKey], envKey);
-  return packageAt(directory, name, version);
+  const { directory: resolved, manifestPath } = packageAt(directory, name, version);
+  return { directory: resolved, manifestPath };
 }
 function dependencyFile(anchor, specifier) {
   try { return file(createRequire(anchor).resolve(specifier), specifier); }
@@ -67,20 +70,25 @@ const targets = {
   'win32-x64': 'x86_64-pc-windows-msvc', 'win32-arm64': 'aarch64-pc-windows-msvc',
 };
 export function resolveCodexLaunchPaths(options = {}) {
-  const { env = process.env, platform = process.platform, arch = process.arch } = options;
+  const { platform = process.platform, arch = process.arch } = options;
+  const env = launchEnvironment(options.env ?? process.env, ['CODEX_PATH','DSH_CODEX_PACKAGE_DIR','APPDATA'], platform);
   const adapter = selectedPackage('@agentclientprotocol/codex-acp', CODEX_ACP_VERSION, 'DSH_CODEX_ACP_PACKAGE_DIR', options);
   const adapterUrl = pathToFileURL(file(join(adapter.directory, 'dist/index.js'), 'codex-acp adapter')).href;
   if (env.CODEX_PATH !== undefined) return { adapterUrl, codexPath: file(absolute(env.CODEX_PATH, 'CODEX_PATH'), 'CODEX_PATH') };
   const target = targets[`${platform}-${arch}`];
   if (!target) throw fail('RUNTIME_PLATFORM_UNSUPPORTED', `No packaged Codex binary for ${platform}/${arch}; set CODEX_PATH explicitly`);
-  const codexManifest = dependencyFile(adapter.manifestPath, '@openai/codex/package.json');
-  let vendor;
-  try { vendor = join(dirname(dependencyFile(codexManifest, `@openai/codex-${platform}-${arch}/package.json`)), 'vendor'); }
-  catch (error) {
-    // Older Codex packages ship vendor in the package itself. This is a local
-    // package layout fallback, never a global executable or PATH fallback.
-    if (error.code !== 'DEPENDENCY_MISSING') throw error;
-    vendor = join(dirname(codexManifest), 'vendor');
-  }
-  return { adapterUrl, codexPath: file(join(vendor, target, 'bin', platform === 'win32' ? 'codex.exe' : 'codex'), 'Codex platform binary (install optional dependencies or set CODEX_PATH)') };
+  // Resolve only the operator's install. Node module lookup can escape into a
+  // parent project or the adapter's build-time dependencies.
+  const root = env.DSH_CODEX_PACKAGE_DIR ?? (platform === 'win32' && env.APPDATA
+    ? join(absolute(env.APPDATA, 'APPDATA'), 'npm/node_modules/@openai/codex') : undefined);
+  if (root === undefined) throw fail('DEPENDENCY_MISSING', 'Set CODEX_PATH or DSH_CODEX_PACKAGE_DIR to the installed Codex CLI');
+  const pkg = packageAt(absolute(root, 'DSH_CODEX_PACKAGE_DIR'), '@openai/codex');
+  const platformName = '@openai/codex-' + platform + '-' + arch;
+  // npm installs the platform binary as an alias of @openai/codex.
+  // Older packages contain vendor directly.
+  const binary = pkg.manifest.optionalDependencies?.[platformName]
+    ? packageAt(join(pkg.directory, 'node_modules', platformName), '@openai/codex')
+    : pkg;
+  const codexPath = file(join(binary.directory, 'vendor', target, 'bin', platform === 'win32' ? 'codex.exe' : 'codex'), 'Installed Codex CLI (check DSH_CODEX_PACKAGE_DIR or CODEX_PATH)');
+  return { adapterUrl, codexPath, codexVersion: binary.manifest.version };
 }

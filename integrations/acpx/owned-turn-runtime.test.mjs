@@ -24,7 +24,7 @@ test('verified native namespace imports without starting any agent; repeated loa
   const two = await loadOwnedTurnRuntime(runtimeURL);
   assert.equal(one, two);
   assert.equal(one.J, two.J);
-  assert.deepEqual(Object.keys(one).sort(), ['$', 'J', 'O', 'R', 'createSessionRecordWithClient', 'et', 'j', 'mt', 'q', 'runOwnedSessionPrompt', 's'].sort());
+  assert.deepEqual(Object.keys(one).sort(), ['$', 'J', 'O', 'R', 'connectAndLoadSession', 'sessionOptionsFromRecord', 'createSessionRecordWithClient', 'et', 'j', 'mt', 'q', 'runOwnedSessionPrompt', 's'].sort());
 });
 
 test('creation requires a preallocated identity and rejects configuration before observer', async () => {
@@ -108,7 +108,7 @@ test('exact native identity/dead client fails before prompt persistence or conne
   const opts = { sessionRecordId: 'record', client, strictResume: true, requiredLoadedSessionId: 'native' };
   const run = gateHarness(source)(async () => record, () => {}, async (_name, work) => work());
   assert.equal(await run(opts), 'admitted');
-  for (const override of [{ strictResume: false }, { requiredLoadedSessionId: undefined }, { requiredLoadedSessionId: 'other' }, { sessionRecordId: 'other' }, { client: undefined }, { client: { ...client, hasReusableSession: () => false } }]) {
+  for (const override of [{ strictResume: false }, { requiredLoadedSessionId: undefined }, { requiredLoadedSessionId: 'other' }, { requiredAgentSessionId:'other' }, { sessionRecordId: 'other' }, { client: undefined }, { client: { ...client, hasReusableSession: () => false } }]) {
     await assert.rejects(run({ ...opts, ...override }), { code: 'SESSION_MISMATCH' });
   }
   record.closed = true;
@@ -117,6 +117,17 @@ test('exact native identity/dead client fails before prompt persistence or conne
   const signal = AbortSignal.abort(Object.assign(new Error('cancelled'), { code: 'ABORTED' }));
   await assert.rejects(run({ ...opts, waitSignal: signal }), { code: 'ABORTED' });
   assert.deepEqual([starts, loads, news], [0, 0, 0]);
+});
+
+test('native close cannot discard a child when termination did not settle',async()=>{
+  const {J:Client}=await loadOwnedTurnRuntime(runtimeURL);
+  const client=new Client({agentCommand:'offline',cwd:process.cwd()});
+  const child=Object.assign(new (await import('node:events')).EventEmitter(),{pid:42,exitCode:null,signalCode:null});
+  client.agent=child;
+  client.signalAgentAndDescendants=async()=>false;
+  client.detachAgentHandles=()=>{};
+  await assert.rejects(client.close(),e=>e.cause?.code==='CLEANUP_FAILED');
+  assert.equal(client.agent,child);
 });
 
 test('pre-connect gate blocks reconnect even if client becomes unavailable during reuse check', async () => {

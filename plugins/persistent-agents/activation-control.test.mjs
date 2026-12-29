@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { withActivationAdmission } from './activation-control.mjs';
-import { handleRequest } from './runner.mjs';
+import { handleRequest, run } from './runner.mjs';
 import { createCollaborationService } from '../../integrations/collab-core/index.mjs';
 
 async function fixture(t, execute) {
@@ -21,17 +21,51 @@ async function fixture(t, execute) {
   return {root, id, a, service, send, configure};
 }
 
-for(const backend of ['codex','antigravity']) test(`DSH ${backend} configure wire rejects an unresolved channel before touching the runner lock`, async t=>{
+for(const backend of ['codex','antigravity']) test(`DSH ${backend} controls reject unresolved jobs and pending controls before touching the runner lock`, async t=>{
   const f=await fixture(t,async()=>{throw Object.assign(new Error('not confirmed'),{code:'SESSION_OUTCOME_UNKNOWN'});});
   const job=await f.send({backend});
   assert.equal((await f.service.wait(job.jobId,3000)).job.state,'unknown');
+  const pending={...f.id,backend,session:'pending'};
+  await f.service.withIdleChannel(pending,()=>({state:'unknown'}));
+  for (const id of [{...f.id,backend},pending]) for (const action of ['ensure','configure','close']) {
+    const frames=[];
+    const ok=await handleRequest(JSON.stringify({...id,action,...(action==='configure' && {model:'native'})}),{
+      withActivationAdmission:(a,fn)=>withActivationAdmission(a,fn,{root:f.root}),
+      withSessionLock:()=>assert.fail('lock before admission'),run:()=>assert.fail('mutated unresolved session'),
+      write:v=>frames.push(v),
+    });
+    assert.equal(ok,false);assert.equal(frames[0].code,'CHANNEL_BUSY');
+  }
+});
+
+test('DSH close reserves across the runner lock and retains an unconfirmed close after runner exit',async t=>{
+  const f=await fixture(t,()=>assert.fail('unexpected generation'));
   const frames=[];
-  const ok=await handleRequest(JSON.stringify({...f.a,backend}),{
+  const close=run=>handleRequest(JSON.stringify({...f.id,action:'close'}),{
     withActivationAdmission:(a,fn)=>withActivationAdmission(a,fn,{root:f.root}),
-    withSessionLock:()=>assert.fail('lock before admission'),run:()=>assert.fail('configured unresolved session'),
-    write:v=>frames.push(v),
+    withSessionLock:async(_a,fn)=>{
+      await assert.rejects(f.send(),{code:'CHANNEL_BUSY'});
+      try { return await fn(); }
+      finally { await assert.rejects(f.configure(()=>assert.fail('duplicate control')),{code:'CHANNEL_BUSY'}); }
+    },
+    run,write:v=>frames.push(v),
   });
-  assert.equal(ok,false);assert.equal(frames[0].code,'CHANNEL_BUSY');
+  assert.equal(await close(async()=>({ok:true})),true);
+  assert.equal(await close(async()=>{throw Object.assign(Error('lost acknowledgement'),{code:'TIMEOUT'});}),false);
+  assert.equal(frames.at(-1).code,'TIMEOUT');
+  await assert.rejects(f.send(),{code:'CHANNEL_BUSY'});
+});
+
+test('cancellation while awaiting close admission leaves no pending control',async t=>{
+  const f=await fixture(t,()=>assert.fail('unexpected generation'));
+  const controller=new AbortController();
+  const a={...f.id,action:'close',signal:controller.signal};
+  const service={withIdleChannel:(id,fn)=>f.service.withIdleChannel(id,()=>{
+    controller.abort();
+    return fn();
+  })};
+  await assert.rejects(withActivationAdmission(a,()=>assert.fail('no dispatch'),{service}),{name:'AbortError'});
+  assert.equal(await f.configure(()=>true),true);
 });
 
 test('configuration reserves only its own channel for the full native operation',async t=>{
@@ -65,4 +99,16 @@ test('control admission rejects non-control, pre-abort, and missing durable guar
   let closed=false;
   await assert.rejects(withActivationAdmission(a,forbidden,{createService:()=>({close:async()=>{closed=true;}})}));
   assert.equal(closed,true);
+});
+
+test('a cancelled read-only close lookup releases only this control reservation',async t=>{
+  const f=await fixture(t,()=>assert.fail());
+  const controller=new AbortController();
+  const a={...f.id,action:'close',signal:controller.signal};
+  await assert.rejects(withActivationAdmission(a,()=>run(a,async argv=>{
+    assert.ok(argv.includes('show'));
+    controller.abort();
+    return {rows:[{schema:'acpx.session.v1',name:a.session,cwd:a.cwd,acpxRecordId:'r',acpSessionId:'id',agents:{codex:{argv:['mock']}}}]};
+  }),{service:f.service}),{code:'ABORTED'});
+  assert.equal(await f.configure(()=>true),true);
 });

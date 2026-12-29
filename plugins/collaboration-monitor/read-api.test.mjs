@@ -34,6 +34,42 @@ test('list/events/conversation carry bounded safe details without result calls o
   assert.doesNotMatch(JSON.stringify(reasonOnly), /PRIVATE_SENTINEL/);
 });
 
+test('failure details survive all observer routes without copying arbitrary error, command or activity fields', async () => {
+  for (const failureCode of ['PERMISSION_CANCELLED', 'RUNTIME_MODULE_MISMATCH', 'EXECUTION_FAILED', 'CONFIGURATION_OUTCOME_UNKNOWN', 'PRIVATE_SENTINEL', ['PERMISSION_CANCELLED']]) {
+    const config = failureCode === 'CONFIGURATION_OUTCOME_UNKNOWN';
+    const observationDetails = { schemaVersion: 1, failureCode, failurePhase: 'configure_model', failureCauseCode: -32602, message: 'PRIVATE_SENTINEL', command: 'PRIVATE_SENTINEL' };
+    const payload = { reason: 'PRIVATE_SENTINEL', text: 'PRIVATE_SENTINEL', command: 'PRIVATE_SENTINEL', status: 'PRIVATE_SENTINEL', toolKind: 'PRIVATE_SENTINEL', state: 'failed' };
+    const reader = { ...stream([event(1, 'job.failed', '', { payload }), event(2, 'tool.failed', '', { payload })], { observationDetails }),
+      list: async () => ({ jobs: [{ jobId, state: config ? 'unknown' : 'failed', observationDetails }], hasMore: false }) };
+    for (const endpoint of ['list', 'conversation', 'events']) {
+      const response = await readAPI(reader, endpoint, endpoint === 'list' ? {} : { jobId });
+      const details = endpoint === 'list' ? response.value.jobs[0].observationDetails : response.value.observationDetails;
+      assert.equal(details.failureCode, typeof failureCode === 'string' && failureCode !== 'PRIVATE_SENTINEL' ? failureCode : undefined);
+      assert.equal(details.failurePhase, config ? 'configure_model' : undefined);
+      assert.equal(details.failureCauseCode, config ? -32602 : undefined);
+      assert.equal(details.sourceGap, false); assert.doesNotMatch(JSON.stringify(response), /PRIVATE_SENTINEL/);
+    }
+    assert.equal((await readAPI(reader, 'text', { jobId, seq: 2 })).ok, false);
+  }
+});
+
+test('worker list cannot flag a running job or add configuration details to metadata-only records', async () => {
+  const observationDetails = { schemaVersion: 1, failureCode: 'CONFIGURATION_FAILED', failurePhase: 'verify', failureCauseCode: 'EIO' };
+  const jobs = [{ state: 'running', observationDetails }, { state: 'failed', metadataOnly: true, observationDetails }];
+  const { value } = await readAPI({ list: async () => ({ jobs, hasMore: false }) }, 'list', {});
+  assert.equal(value.jobs[0].observationDetails.failureCode, undefined);
+  assert.equal(value.jobs[1].observationDetails.failureCode, 'CONFIGURATION_FAILED');
+  assert.doesNotMatch(JSON.stringify(value), /failurePhase|failureCauseCode/);
+});
+
+test('event preview projects bounded batch sizes only for tool.updated', async () => {
+  const counts = [2, 256, 1, 257, 0, -3, 2.5, '5', null, { private: true }];
+  const events = counts.map((updateCount, i) => event(i + 1, 'tool.updated', '', { payload: { updateCount, private: true } }));
+  events.push(event(events.length + 1, 'tool.completed', '', { payload: { updateCount: 7 } }));
+  const response = await readAPI(stream(events), 'events', { jobId });
+  assert.deepEqual(response.value.events.map(row => row.payload), [{ updateCount: 2 }, { updateCount: 256 }, ...Array(events.length - 2).fill({})]);
+});
+
 test('strict five-endpoint whitelist and new input bounds fail before reading', async () => {
   assert.deepEqual(READ_ENDPOINTS, ['list', 'events', 'text', 'conversation', 'result']);
   assert.deepEqual(validateRead('conversation', { jobId }), { jobId, afterSeq: 0, limit: 50 });
@@ -63,6 +99,8 @@ test('conversation scans tool-only pages and stops at last consumed message with
   const reader = stream(events);
   const first = await conversation(reader);
   assert.equal(first.ok, true); assert.equal(first.value.events.length, 50);
+  assert.equal(first.value.tools.length,450);
+  assert.deepEqual(first.value.tools[0],{jobId,seq:1,kind:'tool.updated',visibility:'public',payload:{}});
   assert.equal(first.value.nextSeq, 500); assert.equal(first.value.scanned, 500); assert.equal(first.value.hasMore, true); assert.equal(first.value.scanLimited, false);
   assert.deepEqual(reader.calls.map(x => x.afterSeq), [0, 200, 400]); assert.ok(reader.calls.every(x => x.limit <= 200));
   const second = await conversation(reader, { afterSeq: first.value.nextSeq });
@@ -84,6 +122,8 @@ test('small message limit retains raw cursor and reports unread tool tail', asyn
 test('scan cap returns continuation rather than false end of stream', async () => {
   const reader = stream(Array.from({ length: 10001 }, (_, i) => event(i + 1, i === 10000 ? 'message.completed' : 'tool.updated')));
   const first = (await conversation(reader)).value;
+  assert.equal(first.tools.length,500);
+  assert.equal(first.tools[0].seq,first.nextSeq-499);
   assert.equal(reader.calls.length, 50); assert.equal(first.scanned, 10000); assert.equal(first.nextSeq, 10000);
   assert.equal(first.scanLimited, true); assert.equal(first.hasMore, true); assert.deepEqual(first.events, []);
   const next = (await conversation(reader, { afterSeq: first.nextSeq })).value;
@@ -113,11 +153,12 @@ test('gap is sticky and reset drops all accumulated messages from prior epoch', 
   let reads = 0;
   const page = (await conversation({ async events() {
     return ++reads === 1
-      ? { events: [event(1, 'message.completed', 'old epoch')], nextSeq: 1, hasMore: true, gap: true, snapshotVersion: 1, observationGap: true }
+      ? { events: [event(1, 'message.completed', 'old epoch'),event(2,'tool.started')], nextSeq: 2, hasMore: true, gap: true, snapshotVersion: 1, observationGap: true }
       : { events: [event(101, 'message.completed', 'new epoch')], nextSeq: 101, hasMore: false, gap: false, snapshotVersion: 2, reset: true, observationGap: false };
   } })).value;
   assert.deepEqual(page.events.map(e => e.payload.text), ['new epoch']); assert.equal(page.reset, true); assert.equal(page.snapshotVersion, 2);
-  assert.equal(page.nextSeq, 101); assert.equal(page.scanned, 2); assert.equal(page.gap, true); assert.equal(page.observationGap, true);
+  assert.equal(page.tools,undefined);
+  assert.equal(page.nextSeq, 101); assert.equal(page.scanned, 3); assert.equal(page.gap, true); assert.equal(page.observationGap, true);
 });
 
 test('version changes without reset restart the new epoch before returning any messages', async () => {
@@ -173,17 +214,13 @@ test('native final result uses authoritative completed answer only, paginates lo
   assert.equal(end.text, ''); assert.equal(end.available, true); assert.equal(end.hasMore, false);
 });
 
-test('pending, failure, missing and desktop final answers stay unavailable without guessing', async () => {
+test('pending, failed and missing final answers stay unavailable and inbound desktop IDs are rejected', async () => {
   for (const state of ['accepted', 'running', 'failed', 'cancelled', 'unknown']) {
     const page = (await readAPI({ result: async () => ({ jobId, state, result: { answer: 'not final', truncated: true } }) }, 'result', { jobId })).value;
     assert.equal(page.available, false); assert.equal(page.text, ''); assert.equal(page.state, state); assert.equal(page.sourceTruncated, null);
   }
-  for (const result of [null, {}, { answer: '' }]) assert.equal((await readAPI({ result: async () => ({ jobId, state: 'completed', result }) }, 'result', { jobId })).value.available, false);
-  const desktop = await readAPI({ status: async () => ({ jobId: desktopId, state: 'completed' }), result() { throw Error('legacy desktop guessing must never run'); }, events() { throw Error('must never run'); } }, 'result', { jobId: desktopId });
-  assert.equal(desktop.ok, true); assert.equal(desktop.value.reason, 'unsupported'); assert.equal(desktop.value.available, false); assert.equal(desktop.value.state, 'completed');
-  for (const reader of [{}, { result() { throw Object.assign(Error('private'), { code: 'UNSUPPORTED_READ' }); } }]) {
-    const response = await readAPI(reader, 'result', { jobId }); assert.equal(response.ok, true); assert.equal(response.value.reason, 'unsupported'); assert.equal(response.value.state, 'unknown');
-  }
+  for (const result of [null, {}, { answer: '' }, { answer: ' \t\r\n\u3000' }]) assert.equal((await readAPI({ result: async () => ({ jobId, state: 'completed', result }) }, 'result', { jobId })).value.available, false);
+  assert.equal((await readAPI({}, 'result', { jobId: desktopId })).error.code, 'monitor/invalid-input');
   const mismatch = await readAPI({ result: async () => ({ jobId: desktopId, state: 'completed', result: { answer: 'wrong job' } }) }, 'result', { jobId });
   assert.equal(mismatch.error.code, 'monitor/store-corrupt');
 });

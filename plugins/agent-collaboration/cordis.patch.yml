@@ -1,0 +1,9 @@
+- insert:
+    - id: agent-collaboration
+      name: '@local/agent-collaboration'
+    - id: agent-collaboration-routing
+      name: '@local/agent-collaboration/routing'
+    - id: agent-collaboration-persistent
+      name: '@local/agent-collaboration/persistent'
+    - id: agent-collaboration-bridge
+      name: '@local/agent-collaboration/bridge'

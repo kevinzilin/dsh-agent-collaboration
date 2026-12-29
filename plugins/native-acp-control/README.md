@@ -8,6 +8,8 @@
 
 - `DSH_ACP_CONTROL_FD=3`
 - `DSH_ACP_ALLOWED_PERMISSION_MODES=["read-only","workspace-write"]`：必填 JSON 允许列表，不默认授予完全访问。
+- 仅从 Codex 发起的独立子进程设置 `DSH_ACP_TOOL_GUARD=codex`。每次 `bind`（含 resume 后的新 Agent）在该 Agent 作用域限制委派入口，并用同步 `tools.guard` 拒绝不在常用文件、搜索、shell、Web、技能和作业查询等白名单内的工具，含动态 MCP、子代理、工作流、定时委派和显式沙箱提权。仅该模式的成功响应附带 `toolGuard: 'codex'`；缺少回执时父端拒绝继续。此为工具层保护，不隔离 shell 内任意命令、网络或受信任插件本身。
+- 工具可省略 `sandbox_permissions`。显式值必须在启动授权内，且与会话当前预设、计入父调用限制后的原生有效模式一致。文件访问仍由 DSH 原生沙箱裁决。
 - Windows 的 `spawn` 必须使用 `stdio[3]='overlapped'`；其他系统使用 `'pipe'`。实测 Windows 普通 pipe 的同句柄双向读写会阻塞响应，不能只凭握手最终退出时收到数据判断成功。
 
 仅接受 `profileContext.name === 'acp'`。启动补丁让原生 ACP 等待控制服务准备完成。不要把此补丁安装到 Desktop；它不写 Desktop 的配置。正常 DSH CLI 启动本身仍可能物化/重写其 ACP profile，所以测试必须用独立临时 home。
@@ -75,7 +77,9 @@ UTF-8 NDJSON，每帧最多 16 KiB，最多排队 64 帧，没有 ready 消息�
 
 - `node --test plugins/native-acp-control/runtime.test.mjs`：隔离 fixture 测试，包括越权、busy、子/后台任务、对象替换、持久化未知和回读。
 - `node plugins/native-acp-control/installed-smoke.mjs <Electron exe> <已安装 CLI 目录>`：显式 opt-in。独立临时 DSH_HOME/DSH_AGENTS_HOME/HOME/USERPROFILE/APPDATA，不读取真实凭据，不发送 session/prompt。
-- 真实 0.2.2-rc.5 + Electron 44.7.0 控制面 smoke 已验证同 ID 下 read-only → workspace-write → read-only、未授权完全访问被拒、close/进程重启/resume 恢复原权限、已有历史再配置。此项不等于文件/进程执行攻击面测试，也不等于生产 profile 已挂载。
+- `node plugins/native-acp-control/installed-tools-smoke.mjs` 在临时目录加载安装版 DSH 原生工具和文件沙箱，验证同一会话只读 → 开发 → 只读的实际读写、同级声明、越界和提权拒绝。无需模型或桌面进程。
+- 追加 `--codex` 时还检查原生 guard 的首次绑定和重启恢复回执，不会运行模型或命令工具。
+- 真实 0.3.0-rc.1 + Electron 44.7.0 控制面 smoke 已验证同 ID 下 read-only → workspace-write → read-only、未授权完全访问被拒、close/进程重启/resume 恢复原权限、已有历史再配置。此项不等于文件/进程执行攻击面测试，也不等于生产 profile 已挂载。
 
 ## 安装版源码依据
 

@@ -10,7 +10,7 @@ test('native DSH entry admits persistent job without desktop or model settings i
   const call = createNativeDshTools({ native: async () => ({}), service: async () => ({ send: async input => { calls.push(input); return { jobId: 'job-test' }; } }) });
   assert.equal((await call('delegate_to_dsh', { cwd, prompt: 'Review', requestId: 'r1' })).jobId, 'job-test');
   assert.deepEqual(calls[0], { backend: 'dsh', cwd, session: 'agy-default', requestId: 'r1', prompt: 'Review', permissions: 'deny-all', timeout: 180 });
-  for (const extra of [{ policy: {} }, { namespace: 'other' }, { model: 'm' }, { permissions: 'approve-all' }, { cwd: 'relative' }, { session: '../bad' }]) {
+  for (const extra of [{ policy: {} }, { namespace: 'other' }, { model: '' }, { permissions: 'approve-all' }, { cwd: 'relative' }, { session: '../bad' }]) {
     await assert.rejects(call('delegate_to_dsh', { cwd, prompt: 'Review', requestId: 'r2', ...extra }), { code: 'INVALID_INPUT' });
   }
   assert.equal(calls.length, 1);
@@ -55,8 +55,11 @@ test('operator policy loader is bounded, does not expose its data on parse error
     const result = await loadNativeDshService({ root, configPath, factory: input => { supplied = input; return { status: async () => ({ ok: true }), dispose: async () => { disposed = true; } }; } });
     assert.deepEqual(supplied, { root, trustedConfig: { marker: 'trusted' } });
     assert.deepEqual(await result.status(), { ok: true });
+    for (const op of ['ensure','configure','getConfig','execute']) await assert.rejects(result[op]({}), { code:'PROJECT_ACCESS_UNSUPPORTED' });
     await writeFile(configPath, JSON.stringify({ marker: 'changed' }));
     await assert.rejects(result.status(), { code: 'CONFIGURATION_MISMATCH' });
+    await rm(configPath);
+    await assert.rejects(result.authorize(), { code: 'CONFIGURATION_MISMATCH' });
     await result.dispose(); assert.equal(disposed, true);
     await writeFile(configPath, ' '.repeat(128 * 1024 + 1));
     await assert.rejects(loadNativeDshService({ root, configPath }), { code: 'DSH_ACP_CONFIG_REQUIRED' });

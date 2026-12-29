@@ -1,7 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createCollaborationReader } from '../../integrations/collab-core/index.mjs';
-import { createCompositeReader, createDesktopOwnerReader } from '../../integrations/collab-monitor-reader/index.mjs';
 import { readAPI } from './worker-api.mjs';
 import { LIMITS, exact, fault, validateRead, validateRoots, decoder, frame, publicFailure } from './worker-protocol.mjs';
 
@@ -24,7 +23,13 @@ export function serveMonitorWorker() {
     if (!reader) {
       if (!exact(message, ['v', 'type', 'roots']) || message.v !== 1 || message.type !== 'init') throw fault();
       const roots = validateRoots(message.roots);
-      reader = createCompositeReader({ local: createCollaborationReader({ root: roots.root }), desktop: createDesktopOwnerReader({ root: roots.desktopJobsRoot }) });
+      // The shared reader applies this scope before pagination and on every direct read.
+      reader = createCollaborationReader({
+        root: roots.root,
+        sourceBackend: 'dsh',
+        canAccess: job => job.sourceBackend === 'dsh' && job.transport === 'acp' &&
+          (job.backend === 'codex' || job.backend === 'antigravity'),
+      });
       clearTimeout(startup);
       send({ v: 1, type: 'ready' });
       return;

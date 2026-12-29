@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDesktopAdapter, PRINCIPAL_KIND } from './desktop-adapter.mjs';
+import { createDesktopAdapter, PRINCIPAL_KIND, registerCodexGuard } from './desktop-adapter.mjs';
 
 function fixture() {
   let now = 1000, policy, removed = false; const calls = [], peers = [], timers = new Map(); let tid = 0;
@@ -28,17 +28,46 @@ function fixture() {
 
 test('verified created child binding stays nonowner and cannot bind its parent or foreign child', async () => {
   const h = fixture();
-  const parent = { grantId: 'parent1', kind: 'workspace-create', hostInstanceId: 'host1', expiresAt: 61000 };
+  const parent = { grantId: 'parent1', kind: 'workspace-create', clientId: h.grant.clientId, hostInstanceId: 'host1', expiresAt: 61000 };
   const child = { ...h.grant, kind: 'created-session', parentGrantId: parent.grantId };
   h.records.set(parent.grantId, parent); h.records.set(child.grantId, child);
   h.grants.lookupChild = (id, parentId) => id === child.grantId && parentId === parent.grantId ? child : undefined;
   assert.throws(() => h.adapter.bindCreated(parent.grantId, parent.grantId), { code: 'GRANT_SCOPE_MISMATCH' });
   assert.throws(() => h.adapter.bindCreated('foreign', child.grantId), { code: 'GRANT_SCOPE_MISMATCH' });
+  h.records.set(parent.grantId, { ...parent, clientId: 'codex' });
+  assert.throws(() => h.adapter.bindCreated(parent.grantId, child.grantId), { code: 'GRANT_SCOPE_MISMATCH' });
+  h.records.set(parent.grantId, parent);
   h.adapter.bindCreated(parent.grantId, child.grantId);
   await h.adapter.invoke({ grant: child, action: 'send', args: { requestId: 'created-turn', prompt: 'hello' } });
   assert.equal(h.calls[0].peer.principal.kind, 'collab-bridge');
   assert.equal(h.calls[0].args.request.sessionId, child.sessionId);
   await h.adapter.dispose();
+});
+
+test('direct Codex delegation is denied only in a turn consuming a Codex bridge message, including replay', async () => {
+  const start = { type: 'turn/start' }, end = { type: 'turn/end' };
+  const message = (clientId, kind = PRINCIPAL_KIND) => ({ type: 'user/message', data: { source: { kind: 'user', principal: { kind, clientId } } } });
+  const owner = message('codex', 'owner'), codex = message('codex');
+  const ordinary = { session: [start, owner] }, agent = { session: [start, message('antigravity')] };
+  let guard;
+  await registerCodexGuard({
+    sessionProjections: { async register(unit) { return { stateOf: session => session.reduce(unit.apply, unit.init()) }; } },
+    tools: { guard(fn) { guard = fn; } },
+  }, {});
+  const invoke = (name, backend = 'codex', target = agent) => guard({ agent: target, name, arguments: { backend } });
+  agent.session.push({ type: 'agent/inbox/spliced', data: { inserted: [codex.data] } });
+  assert.equal(invoke('subagent_codex'), undefined);
+  agent.session.push(end, start, codex, owner, { type: 'step/end' });
+  for (const name of ['subagent_codex', 'external_session', 'external_subagent_send']) {
+    assert.match(invoke(name), /cannot delegate/);
+    assert.equal(invoke(name, 'codex', ordinary), undefined);
+    if (name !== 'subagent_codex') assert.equal(invoke(name, 'antigravity'), undefined);
+  }
+  assert.equal(invoke('read'), undefined);
+  agent.session.push(end);
+  assert.equal(invoke('subagent_codex'), undefined);
+  agent.session.push(start, owner);
+  assert.equal(invoke('external_subagent_send'), undefined);
 });
 
 test('no Host lookup fails closed; owner-only bind cannot be agent-authorized', async () => {

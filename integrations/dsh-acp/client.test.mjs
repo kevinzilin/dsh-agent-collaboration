@@ -14,4 +14,10 @@ test('NDJSON handshake/config state and deny-once permission response', async t 
 });
 test('missing resume capability fails rather than using load', async t => { const c = client(t, 'missing-resume'); await assert.rejects(c.initialize(), { code: 'DSH_ACP_CAPABILITY_MISSING' }); });
 test('non-protocol stdout fails closed without raw leakage', async t => { const c = client(t, 'noise'); await assert.rejects(c.initialize(), e => e.code === 'DSH_ACP_PROTOCOL_ERROR' && !e.message.includes('SENTINEL')); });
-test('post-submit disconnect rejects without repeat', async t => { const c = client(t, 'disconnect'); await c.initialize(); await assert.rejects(c.request('session/prompt', { sessionId: 'native-fixture' }), { code: 'DSH_ACP_DISCONNECTED' }); });
+test('post-submit disconnect rejects without repeat and invalidates the live provider', async t => {
+  const c = client(t, 'disconnect');
+  await c.initialize();
+  assert.equal(c.closed, false);
+  await assert.rejects(c.request('session/prompt', { sessionId: 'native-fixture' }), { code: 'DSH_ACP_DISCONNECTED' });
+  assert.equal(c.closed, true);
+});

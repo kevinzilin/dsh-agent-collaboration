@@ -36,6 +36,7 @@ const ADMISSION = `function assertRequiredLoadedSession(options, record) {
 	if (typeof options.requiredLoadedSessionId !== "string" || !options.requiredLoadedSessionId.trim() ||
 		options.strictResume !== true || !options.client || record.closed ||
 		record.acpSessionId !== options.requiredLoadedSessionId ||
+		record.agentSessionId !== options.requiredAgentSessionId ||
 		(options.sessionRecordId !== undefined && record.acpxRecordId !== options.sessionRecordId) ||
 		!options.client.hasReusableSession(options.requiredLoadedSessionId)) {
 		throw Object.assign(new Error("The exact initially loaded native session is no longer available; reconnect and replacement are forbidden"), { code: "SESSION_MISMATCH" });
@@ -57,7 +58,37 @@ export function transformOwnedTurnSource(source, engineURL, imports) {
   out = replaceOnce(out, '\toptions.ownedSignal?.throwIfAborted();\n\tconst { conversation, promptMessageId } = preparePromptConversation(record, options);',
     '\tassertRequiredLoadedSession(options, record);\n\toptions.ownedSignal?.throwIfAborted();\n\tconst { conversation, promptMessageId } = preparePromptConversation(record, options);', 'pre-journal admission');
   out = replaceOnce(out, '\t\t\t\treturn await connectAndLoadSession({\n\t\t\t\t\tclient,\n\t\t\t\t\trecord,',
-    '\t\t\t\tassertRequiredLoadedSession(options, record);\n\t\t\t\treturn await connectAndLoadSession({\n\t\t\t\t\tstrictResume: true,\n\t\t\t\t\trequiredLoadedSessionId: options.requiredLoadedSessionId,\n\t\t\t\t\tclient,\n\t\t\t\t\trecord,', 'pre-connect admission');
+    '\t\t\t\tassertRequiredLoadedSession(options, record);\n\t\t\t\treturn await connectAndLoadSession({\n\t\t\t\t\tstrictResume: true,\n\t\t\t\t\trequiredLoadedSessionId: options.requiredLoadedSessionId,\n\t\t\t\t\trequiredAgentSessionId: options.requiredAgentSessionId,\n\t\t\t\t\tclient,\n\t\t\t\t\trecord,', 'pre-connect admission');
+  // Publish pending configuration only after startup, before the first
+  // native create/resume RPC. Both hooks run under the caller's turn guard.
+  for(const anchor of ['const createdState = options.resumeSessionId ?', 'const loadState = await loadOrCreateRuntimeSession({'])
+    out=replaceOnce(out,anchor,'await options.beforeSession?.();\n\t'+anchor,'pre-session admission');
+  // ACPX otherwise drops the last child reference even when the final wait
+  // timed out. Propagate that result through its existing close failure path.
+  const lastWait='await this.signalAgentAndDescendants(child, "SIGKILL", AGENT_CLOSE_KILL_GRACE_MS, deadline)';
+  out=replaceOnce(out,lastWait+';', 'if (!('+lastWait+')) throw Object.assign(new Error("Native process retirement unconfirmed"), {code:"CLEANUP_FAILED"});','native termination');
+  // The pinned client drops snapshot status and combines both exit witnesses.
+  // Observe the existing operations only. No additional probes or waits.
+  const capture='if (descendants) await descendants.capture(Math.max(1, deadline - performance.now()));';
+  out=replaceOnce(out,capture,
+    'if (descendants) { const snapshot = await descendants.capture(Math.max(1, deadline - performance.now())); this.options.observeRetirement?.("snapshot", {pid:child.pid, snapshot}); }','snapshot evidence');
+  const exit='return exited && descendantsExited;';
+  out=replaceOnce(out,exit,
+    'this.options.observeRetirement?.("wait", {pid:child.pid, signal, exited, descendantsExited, exitCode:child.exitCode}); '+exit,'exit evidence');
+  // Pass the original exception before journal finalization can supersede it.
+  out=out.replaceAll('options.onClientCloseFailure?.();','options.onClientCloseFailure?.(error);');
+  // Reject a replacement before replaying saved model or effort controls.
+  const loaded = 'const { resumed, loadError, sessionId, createdFreshSession, pendingAgentSessionId, sessionModels } = loadState;';
+  out = replaceOnce(out, loaded, loaded +
+    '\n\tif (sessionId !== originalSessionId || pendingAgentSessionId !== originalAgentSessionId) throw Object.assign(new Error("Native identity changed on resume"), { code: "SESSION_MISMATCH" });', 'resume identity');
+  // ACPX fills missing setter replies with the requested value in its record.
+  // Expose the last native snapshot separately, including an absent reply.
+  out = replaceOnce(out, 'configOptionsPresent: loadResult.configOptionsPresent,',
+    'configOptions: loadResult.configOptions,\n\t\t\tconfigOptionsPresent: loadResult.configOptionsPresent,', 'loaded options');
+  out = replaceOnce(out, 'replayed: true,\n\t\t\t\tmodels: advertisedModelState(params.record.acpx)',
+    'replayed: true,\n\t\t\t\tconfigOptions: response?.configOptions,\n\t\t\t\tmodels: advertisedModelState(params.record.acpx)', 'replayed options');
+  out = replaceOnce(out, 'options.onSessionIdResolved?.(sessionId);\n\treturn {',
+    'options.onSessionIdResolved?.(sessionId);\n\treturn {\n\t\tnativeConfigOptions: preferenceReplay.configReplay.replayed ? preferenceReplay.configReplay.configOptions : preferenceReplay.modelReplay.replayed ? preferenceReplay.modelReplay.configOptions : loadState.configOptions,', 'native option evidence');
   out = replaceOnce(out, '\tconst reusingLoadedSession = client.hasReusableSession(record.acpSessionId);',
     '\tif (options.requiredLoadedSessionId !== undefined) assertRequiredLoadedSession(options, record);\n\tconst reusingLoadedSession = client.hasReusableSession(record.acpSessionId);\n\tif (options.requiredLoadedSessionId !== undefined && !reusingLoadedSession) throw Object.assign(new Error("Initial native connection became unavailable"), { code: "SESSION_MISMATCH" });', 'no reconnect admission');
   // Caller already holds the guard for this preallocated recordId. This observer
@@ -76,7 +107,7 @@ export function transformOwnedTurnSource(source, engineURL, imports) {
   if (seen.size !== 18 || Object.keys(imports).some(key => !seen.has(key))) throw incompatible('import surface');
   const exportLine = out.match(/^export \{[^\n]+\};$/gm);
   if (exportLine?.length !== 1) throw incompatible('export surface');
-  out = replaceOnce(out, exportLine[0], 'export { AcpClient as J, advertisedModelState as q, applyModelSelection as j, applyConfigOptionSelection as O, resolveRequestedModelId as et, resolveRequestedConfigOption as $, applyLifecycleSnapshotToRecord as R, DISCARD_OUTPUT_FORMATTER as s, withTimeout as mt, createSessionRecordWithClient, runOwnedSessionPrompt };', 'narrow exports');
+  out = replaceOnce(out, exportLine[0], 'export { AcpClient as J, advertisedModelState as q, applyModelSelection as j, applyConfigOptionSelection as O, resolveRequestedModelId as et, resolveRequestedConfigOption as $, applyLifecycleSnapshotToRecord as R, DISCARD_OUTPUT_FORMATTER as s, withTimeout as mt, connectAndLoadSession, sessionOptionsFromRecord, createSessionRecordWithClient, runOwnedSessionPrompt };', 'narrow exports');
   return out;
 }
 

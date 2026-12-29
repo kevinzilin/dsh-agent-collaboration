@@ -4,6 +4,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createDesktopClient } from './desktop-client.mjs';
+import { desktopTools, desktopAction } from './desktop-tools.mjs';
 const pairingId = '11111111-2222-4333-8444-555555555555';
 async function fixture(t, patch = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-pair-client-'));
@@ -22,6 +23,34 @@ test('client reads only owner pairing and forwards fixed local scope without exp
   assert.deepEqual(JSON.parse(calls[0].options.body), { hostInstanceId: 'host1', clientId: 'antigravity', requestId: 'r1', prompt: 'read only' });
   for (const args of [{ pairingId: '../secret' }, { pairingId, jobId: 'j1', url: 'http://evil' }, { pairingId, jobId: 'j1', token: 'x' }]) await assert.rejects(client('status', args), { code: 'INVALID_INPUT' });
   assert.equal(calls.length, 1);
+});
+test('only the MCP constructor selects the desktop caller; v1 and v2 pairings never cross clients', async t => {
+  for (const clientId of ['other', 'Codex', null]) assert.throws(() => createDesktopClient({ clientId }), { code: 'INVALID_INPUT' });
+  for (const clientId of ['codex', 'antigravity']) {
+    const other = clientId === 'codex' ? 'antigravity' : 'codex';
+    for (const creation of [false, true]) {
+      const { root } = await fixture(t, { clientId, ...(creation ? { schemaVersion: 2, kind: 'workspace-create' } : {}) });
+      const calls = [];
+      const fetchImpl = async (_, options) => {
+        calls.push(JSON.parse(options.body));
+        return { ok: true, text: async () => JSON.stringify({ clientId }) };
+      };
+      const ag = createDesktopClient({ root, fetchImpl }), codex = createDesktopClient({ root, fetchImpl, clientId: 'codex' });
+      const [client, wrong] = clientId === 'codex' ? [codex, ag] : [ag, codex];
+      const action = creation ? 'create' : 'send', args = { pairingId, requestId: 'r1', ...(!creation && { prompt: 'fixture' }) };
+      await assert.rejects(wrong(action, args), { code: 'PAIRING_UNAVAILABLE' });
+      for (const tool of desktopTools) {
+        assert.equal(tool.inputSchema.additionalProperties, false);
+        assert.equal(Object.hasOwn(tool.inputSchema.properties, 'clientId'), false);
+        await assert.rejects(client(desktopAction(tool.name), { pairingId, clientId: other }), { code: 'INVALID_INPUT' });
+      }
+      assert.equal(calls.length, 0);
+      await client(action, args);
+      assert.equal(calls.length, 1); assert.equal(calls[0].clientId, clientId);
+      const mismatched = createDesktopClient({ root, clientId, fetchImpl: async () => ({ ok: true, text: async () => JSON.stringify({ clientId: other }) }) });
+      await assert.rejects(mismatched(action, args), { code: 'GRANT_SCOPE_MISMATCH' });
+    }
+  }
 });
 test('expired or remote pairing never causes network access', async t => {
   for (const patch of [{ url: 'http://evil.example:12345' }, { url: 'http://127.0.0.1:12345/secret' }, { expiresAt: 1 }, { clientId: 'other' }, { token: 'invalid' }]) {

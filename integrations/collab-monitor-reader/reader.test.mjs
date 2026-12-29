@@ -24,6 +24,33 @@ function bridge(job, controls = {}) {
     assert.fail(`unexpected action ${action}`);
   };
 }
+test('composite native views expose only recorded public diagnostics without changing historical journals', async t => {
+  const { root, jobs, owner } = await setup(t);
+  const reader = createCompositeReader({ local: createCollaborationReader({ root }), desktop: owner });
+  const jobId = `job-${uuid}`, path = join(jobs, `${jobId}.jsonl`);
+  const stamp = '2026-12-11T00:00:00.000Z';
+  for (const [state, code] of [['failed', 'PROJECT_ACCESS_DENIED'], ['failed', 'EXECUTION_FAILED'], ['failed', 'PRIVATE_SENTINEL'],
+    ['unknown', 'CONFIGURATION_OUTCOME_UNKNOWN'], ['unknown'], ['completed']]) {
+    const job = { schemaVersion: 1, jobId, channelId: 'ch-fixture', requestId: 'req-1', backend: 'codex', sourceBackend: 'antigravity', transport: 'acp', cwd: root, session: 'fixture', state, version: 1, createdAt: stamp, updatedAt: stamp, owner: { pid: 1, host: 'fixture', token: 'PRIVATE_SENTINEL' }, payloadHash: 'a'.repeat(64) };
+    const details = code === 'CONFIGURATION_OUTCOME_UNKNOWN' ? { phase: 'resume', causeCode: 'SESSION_LOCKED', acknowledged: [] } : undefined;
+    const result = { answer: ' \n\t', limitations: [], ...(code && { error: { code, message: 'PRIVATE_SENTINEL', details } }) };
+    const bytes = JSON.stringify({ schemaVersion: 1, job, result, events: [] }) + '\n';
+    await writeFile(path, bytes);
+    const view = await reader.status(jobId), listing = await reader.list(), page = await reader.events({ jobId });
+    assert.equal(view.state, state); assert.equal(page.gap, false); assert.deepEqual(listing.jobs.find(item => item.jobId === jobId), view);
+    assert.deepEqual(page.observationDetails, view.observationDetails);
+    assert.equal(view.observationDetails.failureCode, code === 'PRIVATE_SENTINEL' ? undefined : code);
+    assert.equal(view.observationDetails.failurePhase, details?.phase);
+    assert.equal(view.observationDetails.failureCauseCode, details?.causeCode);
+    assert.equal(view.observationDetails.final.availability, 'unavailable');
+    const saved = await reader.result(jobId);
+    assert.doesNotMatch(JSON.stringify([view, listing, page, saved]), /PRIVATE_SENTINEL/);
+    assert.equal(saved.result.answer, result.answer);
+    assert.equal(saved.result.error?.code, code === 'PRIVATE_SENTINEL' ? 'EXECUTION_FAILED' : code);
+    assert.equal(await readFile(path, 'utf8'), bytes);
+  }
+});
+
 test('owner reads complete public desktop schema without changing any old file/state/lock', async t => {
   const { jobs, owner, job } = await setup(t); await writeFile(join(jobs, 'jobs.lock'), 'owner lock');
   const path = join(jobs, `${job.jobId}.json`), before = await readFile(path);
@@ -82,6 +109,28 @@ test('durable routes survive reader restart and reproduce owner projection; each
   controls.revoked = true; const denied = await external.list(); assert.equal(denied.jobs.length, 0); assert.equal(denied.unavailableCount, 1); assert.equal(JSON.stringify(denied).includes(job.sessionId), false);
   await assert.rejects(external.events({ jobId: job.jobId }), { code: 'UNAUTHORIZED' });
 });
+test('owner projects Codex desktop identity but AG cannot register or reopen a Codex route', async t => {
+  const { root, owner, save, job } = await setup(t);
+  const codex = { ...job, clientId: 'codex', sessionId: 'agy-not-an-identity', events: [{ ...job.events[0], actor: { role: 'user' } }] };
+  await save(codex);
+  const [view] = (await owner.list()).jobs;
+  assert.equal(view.sourceBackend, 'codex'); assert.equal(view.backend, 'dsh'); assert.equal(view.transport, 'desktop-bridge');
+  assert.equal(Object.hasOwn(view, 'clientId'), false);
+  assert.deepEqual((await owner.events({ jobId: job.jobId })).events[0].actor, { role: 'user', backend: 'codex' });
+  const calls = [], client = bridge(codex, { calls }), routes = join(root, 'routes');
+  const registry = createDesktopRouteRegistry({ root: routes, client });
+  const input = { pairingId: uuid, childHandle: 'child-1', jobId: job.jobId };
+  await assert.rejects(registry.register(input), { code: 'GRANT_SCOPE_MISMATCH' });
+  assert.deepEqual((await registry.list()).routes, []);
+  await mkdir(routes, { recursive: true });
+  const binding = Object.fromEntries(['jobId', 'grantId', 'hostInstanceId', 'sessionId', 'clientId'].map(key => [key, codex[key]]));
+  await writeFile(join(routes, `${job.jobId}.json`), JSON.stringify({ schemaVersion: 1, pairingId: uuid, childHandle: 'child-1', binding }));
+  const external = createDesktopExternalReader({ registry, client });
+  assert.deepEqual(await external.list(), { jobs: [], hasMore: false, partial: true, unavailableCount: 1 });
+  await assert.rejects(external.status(job.jobId), { code: 'STORE_CORRUPT' });
+  await assert.rejects(external.events({ jobId: job.jobId }), { code: 'STORE_CORRUPT' });
+  assert.equal(calls.length, 1, 'invalid route rejected before contacting the desktop client');
+});
 test('registry rejects unauthorized discovery/rebinding and external revalidates changed scope', async t => {
   const { root, job } = await setup(t); const controls = {}, client = bridge(job, controls);
   const registry = createDesktopRouteRegistry({ root: join(root, 'routes'), client });
@@ -97,14 +146,15 @@ test('external old reset gap is corrected only with same freshly authorized snap
   const registry = createDesktopRouteRegistry({ root: join(root, 'routes'), client }); await registry.register({ pairingId: uuid, childHandle: 'child-1', jobId: job.jobId });
   const page = await createDesktopExternalReader({ registry, client }).events({ jobId: job.jobId }); assert.equal(page.reset, true); assert.equal(page.gap, false);
 });
-test('native DSH persistent trusted context and composite routing/offset use real filesystem only', async t => {
+for (const sourceBackend of ['antigravity', 'codex']) test(`${sourceBackend} native DSH persistent trusted context and composite routing/offset use real filesystem only`, async t => {
   const { root, owner, job } = await setup(t); const coreRoot = join(root, 'core');
-  const service = createCollaborationService({ root: coreRoot, trustedContext: { sourceBackend: 'antigravity', transport: 'acp' }, execute: async () => ({ status: 'completed', text: 'native public answer' }) }); t.after(() => service.close());
+  const service = createCollaborationService({ root: coreRoot, trustedContext: { sourceBackend, transport: 'acp' }, execute: async () => ({ status: 'completed', text: 'native public answer' }) }); t.after(() => service.close());
   const input = { backend: 'dsh', cwd: root, session: 'fixture', requestId: 'native-1', prompt: 'public request' };
   await assert.rejects(service.send({ ...input, sourceBackend: 'dsh' }), { code: 'INVALID_INPUT' });
   const native = await service.send(input); await service.wait(native.jobId, 3000);
   const local = createCollaborationReader({ root: coreRoot }), reader = createCompositeReader({ local, desktop: owner });
-  assert.equal((await local.status(native.jobId)).sourceBackend, 'antigravity'); assert.equal((await local.status(native.jobId)).transport, 'acp');
+  assert.equal((await local.status(native.jobId)).sourceBackend, sourceBackend); assert.equal((await local.status(native.jobId)).transport, 'acp');
+  assert.equal((await reader.list()).jobs.find(j => j.jobId === native.jobId).sourceBackend, sourceBackend);
   assert.equal((await reader.list()).jobs.length, 2); const first = await reader.list({ limit: 1 }), second = await reader.list({ limit: 1, offset: 1 });
   assert.equal(first.hasMore, true); assert.equal(second.hasMore, false); assert.notEqual(first.jobs[0].jobId, second.jobs[0].jobId);
   assert.equal((await reader.events({ jobId: job.jobId })).events[0].payload.text, 'public answer');

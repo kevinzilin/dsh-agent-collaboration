@@ -1,6 +1,6 @@
-import { bridgeError } from './grants.mjs';
+import { bridgeError } from './grants.mjs?bridge-cdx1';
 
-// Host-only adapter for installed DSH 0.2.2-rc.5. No import from ASAR in Node tests.
+// Host-only adapter for installed DSH 0.3.0-rc.1. No import from ASAR in Node tests.
 // Canonical setters are injected by the Host bundle, never supplied by callers.
 // Sources: session-controller/src/agent.ts:229-233,332-450 (blank reuse is NOT
 // strict idempotency); agent/runtime-types.ts:223-232 (true-idle maintenance),
@@ -13,7 +13,7 @@ export const CREATION_TOOL_CEILING = Object.freeze(['read', 'read_image', 'glob'
 const ceiling = new Set(CREATION_TOOL_CEILING);
 /** Compatibility gate: can this preset be provisioned with a pinned native
  * executor? This does NOT infer its current executor. Registry's public retained-
- * revision inventory: 0.2.2-rc.5 index.ts180-187. No preset executor is fine,
+ * revision inventory: 0.3.0-rc.1 index.ts180-187. No preset executor is fine,
  * because install pins official native in the closer Agent scope. Explicit PTC
  * or custom executor modules are unsupported; workflow-ptc is NOT an executor.
  * Omitted agentContext checks ALL retained revisions; otherwise the joined one.
@@ -25,10 +25,26 @@ export function isNativeCreationPreset(ctx, id, agentContext) {
     return rows.length > 0 && rows.every(row => {
       if (row.broken || row.leakedServices?.length || !Array.isArray(row.modules)) return false;
       const names = row.modules.map(module => module.moduleName);
-      return !names.some(name => typeof name !== 'string' || /executor/i.test(name) && name !== '@deepseek-ai/dsh-tool-executor-native');
+      return !names.some(name => typeof name !== 'string' || /(?:executor|registry)/i.test(name) && name !== '@deepseek-ai/dsh-tool-registry-native');
     });
   } catch { return false; }
 }
+// acquireScope leases the current revision's registration key: the parent of
+// the Agent scope that mount() will bind. A source Agent can instead be on an
+// older revision, have its own tools, or belong to a different preset entirely.
+export async function creationPresetTools(ctx, id) {
+  if (!identity(id) || !isNativeCreationPreset(ctx, id)) return [];
+  try {
+    const lease = await ctx.agentPresets.acquireScope(id);
+    if (typeof lease?.[Symbol.asyncDispose] !== 'function') return [];
+    try {
+      if (!plain(lease.key) || !isNativeCreationPreset(ctx, id)) return [];
+      const names = new Set(ctx.tools.getAll(lease.key).map(tool => tool.name));
+      return CREATION_TOOL_CEILING.filter(name => names.has(name) && shellSupported(ctx, name));
+    } finally { await lease[Symbol.asyncDispose](); }
+  } catch { return []; } // No source, unscoped, or module-name guesses.
+}
+const shellSupported = (ctx, name) => !['pwsh', 'bash'].includes(name) || ['read-only', 'workspace-write', 'danger-full-access'].includes(ctx.shell?.sandboxMode);
 const fail = (code, message = code) => bridgeError(code, message);
 const identity = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(value);
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -37,14 +53,14 @@ const route = value => {
   return { provider: value.provider, model: value.model, ...(value.reasoningEffort === undefined ? {} : { reasoningEffort: value.reasoningEffort }) };
 };
 const sameModel = (a, b) => a?.provider === b?.provider && a?.model === b?.model && a?.reasoningEffort === b?.reasoningEffort;
-const samePolicy = (a, b) => ['grantId', 'hostInstanceId', 'workspaceId', 'workspacePath', 'agentPreset', 'sandboxMode', 'approvalPolicy', 'expiresAt'].every(k => a?.[k] === b?.[k]) && JSON.stringify(a?.allowedTools) === JSON.stringify(b?.allowedTools) && JSON.stringify(a?.models) === JSON.stringify(b?.models);
+const samePolicy = (a, b) => ['grantId', 'hostInstanceId', 'clientId', 'workspaceId', 'workspacePath', 'agentPreset', 'sandboxMode', 'approvalPolicy', 'expiresAt'].every(k => a?.[k] === b?.[k]) && JSON.stringify(a?.allowedTools) === JSON.stringify(b?.allowedTools) && JSON.stringify(a?.models) === JSON.stringify(b?.models);
 
 /** lookupCreation is a synchronous, Host-owned durable-ledger mirror. It keeps
  * policy snapshots after revoke/restart; unknown operations NEVER recreate.
  * Provision expects an already persisted invoking record, before native create.
  */
-export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, setApprovalPolicy, createNativeExecutor, clock = Date.now }) {
-  const required = [ctx?.on, ctx?.sessionController?.create, ctx?.sessionController?.modelCatalog, ctx?.agents?.get, ctx?.agents?.list, ctx?.agentPresets?.presetForSession, ctx?.agentPresets?.inspectCompositions, ctx?.workspaceRegistry?.get, ctx?.sandboxPolicy?.resolve, ctx?.llm?.resolveCallConfig, lookupCreation, setSandboxMode, setApprovalPolicy, createNativeExecutor];
+export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, setApprovalPolicy, createNativeRoot, clock = Date.now }) {
+  const required = [ctx?.on, ctx?.sessionController?.create, ctx?.modelController?.catalog, ctx?.agents?.get, ctx?.agents?.list, ctx?.agentPresets?.presetForSession, ctx?.agentPresets?.inspectCompositions, ctx?.workspaceRegistry?.get, ctx?.sandboxPolicy?.resolve, ctx?.llm?.resolveCallConfig, lookupCreation, setSandboxMode, setApprovalPolicy, createNativeRoot];
   if (required.some(fn => typeof fn !== 'function')) throw fail('CREATION_UNAVAILABLE', 'Required safe creation services are unavailable.');
   const initialized = new WeakMap(), operations = new Set(), locks = new Map(), inNativeCreate = new Map(), quarantined = new Set();
   let disposed = false;
@@ -109,17 +125,17 @@ export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, set
       state.disposers.push(agent.ctx.tools.guard(() => 'Desktop collaboration authorization is inactive.'));
       return;
     }
-    if (!agent.ctx?.on || !agent.ctx?.tools?.setExecutor || !agent.ctx?.tools?.restrict || !agent.ctx?.tools?.guard || !agent.model?.select || !agent.model?.current || !agent.runMaintenance) throw fail('CREATION_UNAVAILABLE');
-    if (record.grant.allowedTools.some(name => name === 'pwsh' || name === 'bash') && !['read-only', 'workspace-write', 'danger-full-access'].includes(ctx.shell?.sandboxMode)) throw fail('CREATION_UNCONFINED_SHELL');
+    if (!agent.ctx?.on || !agent.ctx?.tools?.setRoot || !agent.ctx?.tools?.restrict || !agent.ctx?.tools?.guard || !agent.model?.select || !agent.model?.current || !agent.runMaintenance) throw fail('CREATION_UNAVAILABLE');
+    if (!record.grant.allowedTools.every(name => shellSupported(ctx, name))) throw fail('CREATION_UNCONFINED_SHELL');
     const state = { grant: structuredClone(record.grant), invalid: false, disposers: [] };
     initialized.set(agent, state);
     try {
-      // Public exact-scope registration overrides any inherited Host/preset
-      // executor. A duplicate in this Agent scope throws rather than replacing.
-      // The factory comes only from the Host's installed official native module.
-      const executor = createNativeExecutor(agent.ctx);
-      if (!executor || typeof executor.execute !== 'function' || typeof executor.describe !== 'function') throw fail('CREATION_EXECUTOR_UNSUPPORTED');
-      state.disposers.push(agent.ctx.tools.setExecutor(executor));
+      // Public exact-scope root selection overrides any inherited Host/preset
+      // registry. A duplicate in this Agent scope throws rather than replacing.
+      // The root comes only from the Host's installed official native module.
+      const root = createNativeRoot(agent.ctx);
+      if (!root || typeof root.get !== 'function' || typeof root.getAll !== 'function') throw fail('CREATION_EXECUTOR_UNSUPPORTED');
+      state.disposers.push(agent.ctx.tools.setRoot(root));
       // Global allow names must exist in the restrictable registry. A scoped
       // or missing name fails closed rather than silently widening the mask.
       state.disposers.push(agent.ctx.on('agent/pre-step', async ({ agent: current, modelSelection }, next) => {
@@ -159,7 +175,7 @@ export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, set
   async function validateModel(grant, selection) {
     const selected = route(selection);
     if (!grant.models.some(choice => sameModel(choice, selected))) throw fail('MODEL_NOT_ALLOWED');
-    const catalog = await ctx.sessionController.modelCatalog();
+    const catalog = await ctx.modelController.catalog();
     const model = catalog.groups?.find(group => group.id === selected.provider)?.models?.find(item => item.id === selected.model);
     if (!model || (selected.reasoningEffort !== undefined && !model.reasoning?.efforts?.some(e => e.id === selected.reasoningEffort))) throw fail('MODEL_UNAVAILABLE');
     await ctx.llm.resolveCallConfig(selected);
@@ -181,6 +197,12 @@ export function createCreationAdapter({ ctx, lookupCreation, setSandboxMode, set
       if (record.operationId !== operationId || record.state !== 'invoking' || operations.has(operationId) || ctx.agents.get(candidateSessionId)) throw fail('CREATION_ALREADY_ATTEMPTED');
       operations.add(operationId);
       const selected = await validateModel(grant, model);
+      // Recheck for drift before the irreversible create. Older Hosts without
+      // leases still enforce the actual Agent's native root, mask and guards.
+      if (typeof ctx.agentPresets.acquireScope === 'function') {
+        const tools = await creationPresetTools(ctx, grant.agentPreset);
+        if (!grant.allowedTools.every(name => tools.includes(name))) throw fail('CREATION_POLICY_CHANGED');
+      }
       checkSignal(signal); validRecord(candidateSessionId, grant, { ready: false });
       const workspace = ctx.workspaceRegistry.get(grant.workspaceId);
       if (!workspace || workspace.path !== grant.workspacePath) throw fail('CREATION_POLICY_CHANGED');

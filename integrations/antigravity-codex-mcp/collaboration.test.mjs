@@ -41,24 +41,58 @@ test('poll and wait are passive, cursor and version pass through exactly', async
   assert.deepEqual(collaborationTools.find(t => t.name === 'collab_app_events')._meta.ui.visibility, ['app']);
 });
 
+test('project picker is a separate app-only catalog query without job or page arguments', async () => {
+  const calls = [];
+  const call = createCollaborationTools({ service: { list: async args => { calls.push(args); return { projects: [] }; } } });
+  assert.deepEqual(await call('collab_app_snapshot', { projectsOnly: true }), { projects: [] });
+  for (const args of [{ projectsOnly: 'true' }, { projectsOnly: true, limit: 1 }, { projectsOnly: true, jobId: 'x' }, { projectsOnly: true, cwd: resolve('.') }]) {
+    await assert.rejects(call('collab_app_snapshot', args), { code: 'INVALID_INPUT' });
+  }
+  await assert.rejects(call('collab_open_monitor', { projectsOnly: true }), { code: 'INVALID_INPUT' });
+  assert.deepEqual(calls, [{ projectsOnly: true }]);
+});
+
 test('executor delegates through shared runner lock and forwards signal and event sink', async () => {
   const signal = new AbortController().signal;
   const onEvent = () => {};
   const onEvents = () => {};
+  const onSelection = () => {};
   const calls = [];
   const execute = createRunnerExecutor({ withSessionLock: async (a, f) => { calls.push(['lock', a]); return f(); }, run: async a => { calls.push(['run', a]); return { text: 'done' }; } });
-  assert.deepEqual(await execute({ backend: 'codex', cwd: resolve('.'), session: 'agy-default', prompt: 'hello' }, { signal, onEvent, onEvents }), { text: 'done' });
+  assert.deepEqual(await execute({ backend: 'codex', cwd: resolve('.'), session: 'agy-default', prompt: 'hello' }, { signal, onEvent, onEvents, onSelection }), { text: 'done' });
   assert.equal(calls[1][1].signal, signal);
   assert.equal(calls[1][1].onEvent, onEvent);
-  assert.equal(calls[2][1].onEvents, onEvents, 'send forwards durable batch sink');
-  assert.equal(calls[1][1].action, 'ensure');
-  assert.equal(calls[2][1].action, 'send');
-  assert.equal(calls[2][1].autoEnsure, false);
+  assert.equal(calls[1][1].onEvents, onEvents, 'send forwards durable batch sink');
+  assert.equal(calls[1][1].onSelection, onSelection);
+  assert.deepEqual(calls.map(([kind, input]) => kind === 'run' ? input.action : kind), ['lock', 'send']);
+  assert.equal(Object.hasOwn(calls[1][1], 'autoEnsure'), false);
   const c = new AbortController(); c.abort();
   await assert.rejects(execute({}, { signal: c.signal, onEvent }));
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
   calls.length = 0;
   await execute({ backend: 'codex', cwd: resolve('.'), session: 'agy-default', prompt: 'next', executionConfig: { model: 'native-m', reasoningEffort: 'high' } }, { signal, onEvent });
   assert.deepEqual(calls.map(([kind, input]) => kind === 'run' ? input.action : kind), ['lock', 'send']);
   assert.deepEqual(calls[1][1].executionConfig,{model:'native-m',reasoningEffort:'high'});
+  assert.equal(Object.hasOwn(calls[1][1], 'autoEnsure'), false);
+});
+
+test('develop rechecks the grant inside the lock and cancellation after authorization stops the send', async () => {
+  for (const executionConfig of [undefined, { model:'native-m' }]) {
+    for (const outcome of ['revoked','cancelled','allowed']) {
+      const calls = [], controller = new AbortController();
+      const execute = createRunnerExecutor({
+        withSessionLock: async (a, fn) => { calls.push('lock'); return fn(); },
+        projectAccess: async () => {
+          calls.push('grant');
+          if (outcome === 'cancelled') controller.abort();
+          return { develop:outcome !== 'revoked' };
+        },
+        run: async a => calls.push(a.action),
+      });
+      const sent = execute({ cwd:process.cwd(), session:'agy-f', backend:'codex', permissions:'approve-writes', executionConfig }, { signal:controller.signal });
+      if (outcome === 'allowed') await sent;
+      else await assert.rejects(sent, outcome === 'cancelled' ? { name:'AbortError' } : { code:'PROJECT_ACCESS_DENIED' });
+      assert.deepEqual(calls, outcome === 'allowed' ? ['lock','grant','send'] : ['lock','grant']);
+    }
+  }
 });

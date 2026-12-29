@@ -35,6 +35,20 @@ async function setup(t, flags = {}) {
 }
 
 test('missing policy refuses before launch', () => assert.throws(() => createDshAcpService(), { code: 'DSH_ACP_CONFIG_REQUIRED' }));
+test('v1 permits exact per-turn model and effort without accepting permission overrides', async t => {
+  const x = await setup(t);
+  const task = { ...x.identity, backend: 'dsh', requestId: 'one', prompt: 'hello', executionConfig: { reasoningEffort: 'high' } };
+  const first = await x.service.execute(task);
+  assert.equal(first.status, 'completed');
+  assert.deepEqual(first.reportedSelection, { model: 'opaque-A', reasoningEffort: 'high' });
+  assert.deepEqual((await x.service.status(x.identity)).selection, { model: 'opaque-A', reasoningEffort: 'high' });
+  const next = { ...task, requestId: 'two', executionConfig: { model: 'opaque-B' } };
+  assert.equal((await x.service.execute(next)).status, 'completed');
+  assert.deepEqual((await x.service.status(x.identity)).selection, { model: 'opaque-B' });
+  await assert.rejects(x.service.execute({ ...next, executionConfig: { model: 'opaque-B', permissionMode: 'read-only' } }), { code: 'DSH_ACP_INVALID_INPUT' });
+  assert.equal((await x.service.execute(task)).status, 'unknown');
+  assert.equal(x.calls.filter(([m]) => m === 'session/prompt').length, 2);
+});
 test('three turns, idle effort/model changes, restart resumes exact identity not load', async t => {
   const x = await setup(t); await x.service.ensure(x.identity);
   assert.equal((await x.send('r1')).status, 'completed');
@@ -63,7 +77,9 @@ test('public collector drops thoughts raw tool input and think updates; awaits s
   for (const file of files) assert.doesNotMatch(await readFile(join(x.root, 'ledger', file), 'utf8'), /PRIVATE_REASONING_SENTINEL|SECRET_TOOL_SENTINEL|Public answer/);
 });
 test('disconnect leaves unknown, blocks resend and resume', async t => {
-  const x = await setup(t, { disconnect: true }); assert.equal((await x.send('r1')).status, 'unknown');
+  const x = await setup(t, { disconnect: true }), result = await x.send('r1');
+  assert.equal(result.status, 'unknown');
+  assert.deepEqual(result.reportedSelection, { model: 'opaque-A', reasoningEffort: 'low' });
   await assert.rejects(x.send('r2'), { code: 'DSH_ACP_OUTCOME_UNKNOWN' });
   assert.equal((await x.service.status(x.identity)).state, 'unknown');
   assert.equal(x.calls.filter(([m]) => m === 'session/prompt').length, 1);
@@ -73,14 +89,18 @@ test('caller wait timeout does not become native execution deadline', async t =>
   assert.equal(x.calls.find(([m]) => m === 'session/prompt')[2].deadlineMs, 0);
 });
 test('duplicate request never resends', async t => {
-  const x = await setup(t); await x.send('r1'); assert.equal((await x.send('r1')).status, 'unknown');
+  const x = await setup(t); await x.send('r1'); const duplicate = await x.send('r1');
+  assert.equal(duplicate.status, 'unknown');
+  assert.equal(duplicate.reportedSelection, undefined);
   assert.equal(x.calls.filter(([m]) => m === 'session/prompt').length, 1);
 });
 test('concurrent session configuration rejected and abort awaits native cancellation', async t => {
   const x = await setup(t, { hold: true }); await x.service.ensure(x.identity);
   const controller = new AbortController();
-  const pending = x.service.execute({ ...x.identity, backend: 'dsh', requestId: 'r1', prompt: 'hi' }, { signal: controller.signal });
+  const selections = [];
+  const pending = x.service.execute({ ...x.identity, backend: 'dsh', requestId: 'r1', prompt: 'hi' }, { signal: controller.signal, onSelection: value => selections.push(value) });
   while (!x.calls.some(([m]) => m === 'session/prompt')) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(selections, [{model:'opaque-A', reasoningEffort:'low'}]);
   await assert.rejects(x.service.configure({ ...x.identity, reasoningEffort: 'high' }), { code: 'DSH_ACP_SESSION_BUSY' });
   controller.abort(); const result = await pending; assert.equal(result.status, 'cancelled'); assert.equal(result.cancellationConfirmed, true);
 });

@@ -6,6 +6,7 @@ test('only explicit owner issues grants; scope, expiry and revocation fail close
   let now = 1000;
   const r = createGrantRegistry({ hostInstanceId: 'host-test', clock: () => now });
   const input = { sessionId: 'session-test', clientId: 'antigravity', confirmed: true, expiresInMs: 60000 };
+  for (const clientId of ['agy', 'Codex', 'other', '', null, undefined, ['codex']]) assert.throws(() => r.issue(owner, { ...input, clientId }), { code: 'INVALID_GRANT' });
   assert.throws(() => r.issue({ owner: false }, input), { code: 'OWNER_REQUIRED' });
   assert.throws(() => r.issue(owner, { ...input, confirmed: false }), { code: 'INVALID_GRANT' });
   assert.throws(() => r.issue(owner, { ...input, actions: ['approve'] }), { code: 'INVALID_GRANT' });

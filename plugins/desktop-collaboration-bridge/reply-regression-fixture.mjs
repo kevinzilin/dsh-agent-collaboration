@@ -1,8 +1,8 @@
 // Sanitized structural fixture from the 2026-12-11 completed-turn failure.
 // Contains no original credentials, prompts, context, title request or reasoning.
-export function completedReplyFrames({ requestId, grantId }) {
+export function completedReplyFrames({ requestId, grantId, clientId = 'antigravity' }) {
   const ev = (seq, type, data, surface = false) => ({ type: 'event', event: { seq, time: 1000 + seq, type, data, ...(surface ? { surfaceOp: 'append' } : {}) } });
-  const input = { id: 'fixture-message', role: 'user', source: { kind: 'user', rpcId: requestId, principal: { kind: 'collab-bridge', grantId } }, content: [{ type: 'text', text: 'connection test' }] };
+  const input = { id: 'fixture-message', role: 'user', source: { kind: 'user', rpcId: requestId, principal: { kind: 'collab-bridge', grantId, clientId } }, content: [{ type: 'text', text: 'connection test' }] };
   const context = (seq, kind) => ev(seq, 'user/message', { id: `context-${seq}`, role: 'user', source: { kind }, content: [{ type: 'text', text: 'PRIVATE_CONTEXT' }] }, true);
   return [
     ev(0, 'sandbox/mode', { mode: 'workspace-write' }),

@@ -1,24 +1,34 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { resolve, join } from 'node:path';
 import { readdir, readFile } from 'node:fs/promises';
-import { confirmCodexOption, loadConfigureRuntime, sharedSend } from './shared-send.mjs';
+import { acpxApprovals } from './approval-mode.mjs';
+export { antigravitySelection, strictConfigure, confirmCodexPersistence, selectionFor } from './shared-send.mjs';
+import { startupFailure, selectionFor, antigravitySelection, assertConfigIdentity, assertConfigurationReady, assertSavedOptions, readSettledSession, clearCodexModePreference,
+  connectBoundSession, settleClient, configureCodex, confirmCodexPersistence,
+  confirmAntigravityPersistence, configureAntigravity, confirmCodexOption, loadConfigureRuntime, sharedSend, strictConfigure } from './shared-send.mjs';
+import { loadRuntimeDependency } from '../../integrations/collaboration-mcp-core/runtime-module.mjs';
+import { isPrivateUpdate } from '../../integrations/acpx/public-update.mjs';
+import { confirmCodexMode } from '../../integrations/acpx/codex-mode.mjs';
+import { ownedPromptWindow } from './permission-evidence.mjs';
+import { createWindowsEvidence } from './windows-evidence.mjs';
 import { resolveAcpxPaths } from '../../integrations/acpx/runtime-paths.mjs';
+import { turnCause } from '../../integrations/collab-core/error-codes.mjs';
 import { normalizeConfigurationFailure } from './configuration-error.mjs';
-import { loadOwnedTurnRuntime } from '../../integrations/acpx/owned-turn-runtime.mjs';
+import { diagnose, processDiagnostics } from '../../integrations/collab-core/diagnostic.mjs';
+import { PINNED_ACPX_VERSION, loadOwnedTurnRuntime } from '../../integrations/acpx/owned-turn-runtime.mjs';
 
 const fail=(code,message,details)=>Object.assign(new Error(message),{code,...(details?{details}:{})});
 function check(signal) { if(signal?.aborted)throw fail('ABORTED','Configured first turn aborted'); }
-function confirm(record,request) {
-  const options=record.acpx?.config_options??[];
-  if(request.model!==undefined && record.acpx?.current_model_id!==request.model && !options.some(o=>o.category==='model'&&o.currentValue===request.model))throw fail('CONFIGURATION_MISMATCH','Requested model was not confirmed');
-  if(request.reasoningEffort!==undefined && !options.some(o=>o.category==='thought_level'&&o.currentValue===request.reasoningEffort))throw fail('CONFIGURATION_MISMATCH','Requested effort was not confirmed');
-}
-function identity(current,expected) {
-  if(!current || current.closed || current.acpxRecordId!==expected.acpxRecordId || current.acpSessionId!==expected.acpSessionId || current.agentSessionId!==expected.agentSessionId || current.cwd!==expected.cwd || current.name!==expected.name)throw fail('SESSION_MISMATCH','First-turn session identity changed');
-}
+
 function publicNativeEvent(message) {
-  if(message?.method!=='session/update')return null;
-  const u=message.params?.update;
+  const u=message.params.update;
+  // Inspect wire visibility before discarding metadata. Keep just an opaque
+  // tool marker so a later kind-less update cannot reveal a hidden call.
+  if (isPrivateUpdate(message)) {
+    if (['tool_call','tool_call_update'].includes(u?.sessionUpdate) && typeof u.toolCallId==='string')
+      return {type:'tool_call',kind:'think',toolCallId:u.toolCallId};
+    return null;
+  }
   if(u?.sessionUpdate==='agent_message_chunk' && u.content?.type==='text')return {type:'text_delta',stream:'output',tag:'agent_message_chunk',text:u.content.text};
   if(['tool_call','tool_call_update'].includes(u?.sessionUpdate))return {type:'tool_call',tag:u.sessionUpdate,status:u.status,toolCallId:u.toolCallId,kind:u.kind};
   if(['current_mode_update','config_option_update','plan'].includes(u?.sessionUpdate))return {type:'status',tag:u.sessionUpdate};
@@ -43,23 +53,28 @@ export async function strictFindExact(storage,scope) {
   if(records.length>1)throw fail('SESSION_STATUS_UNKNOWN','Multiple records occupy the exact session scope');
   return records[0];
 }
-async function productionDependencies() {
+export async function prepareTurnRuntime() {
+  if(process.env.NODE_TEST_CONTEXT)throw fail('OFFLINE_TEST','Native turns in offline tests require an injected runtime');
   const RUNTIME_URL=resolveAcpxPaths().runtimeUrl;
-  const engine=await loadOwnedTurnRuntime(RUNTIME_URL);
-  const api=await loadConfigureRuntime();
-  const [storage,registry]=await Promise.all([import(new URL('./ipc-CyhxsuDZ.js',RUNTIME_URL)),import(new URL('./agent-registry-CxpAF3nI.js',RUNTIME_URL))]);
+  const engine=await loadRuntimeDependency(loadOwnedTurnRuntime(RUNTIME_URL));
+  const api=await loadConfigureRuntime(engine);
+  const [storage,registry]=await Promise.all([
+    loadRuntimeDependency(import(new URL('./ipc-CyhxsuDZ.js',RUNTIME_URL)),['U','H']),
+    loadRuntimeDependency(import(new URL('./agent-registry-CxpAF3nI.js',RUNTIME_URL)),['S']),
+  ]);
   return {engine,api,normalizeArgv:registry.S,canonical:storage.U,
     findExact:scope=>strictFindExact(storage,scope),send:sharedSend};
 }
 const uncertain = () => fail('CONFIGURATION_OUTCOME_UNKNOWN','First-turn identity or settlement could not be proven; no retry is allowed');
 const rejected = details => fail('CONFIGURATION_FAILED','The initial option was rejected before any prompt; explicitly send a corrected selection with a new request ID',details);
 function rejectedOption(error,phase) {
+  if(phase==='configure_mode' && error?.code==='CODEX_MODE_UNCONFIRMED')return error.code;
   if(!['configure_model','configure_effort'].includes(phase))return;
   if(error?.code===-32602 || error?.acp?.code===-32602)return -32602;
   if(phase==='configure_model' && ['ACP_MODEL_UNSUPPORTED','REQUESTED_MODEL_UNSUPPORTED'].includes(error?.code))return error.code;
 }
 async function proveEmpty(api,record,expected,argv) {
-  identity(record,expected);
+  assertConfigIdentity(record,expected);
   const tail=await api.readTail(record);
   if(record.schema!=='acpx.session.v1' || record.acpx?.session_origin!=='new' || record.importedFrom ||
      !record.acpSessionId || record.pid!=null || record.lastRequestId!=null || record.lastPromptAt!=null ||
@@ -73,63 +88,249 @@ async function validateCorrection(api,found,prior,a) {
   const current=await api.readRecord(found.acpxRecordId);
   await proveEmpty(api,current,found,a.argv);
   const marker=await api.readConfigState(current);
+  const mode=prior.phase==='configure_mode';
   const field=prior.phase==='configure_model'?'model':'reasoningEffort';
+  // Only mode runs after model/effort acknowledgement. Both witnesses must
+  // reflect the exact controls that completed before the rejection.
+  const acknowledged=[];
+  if(mode && prior.requested?.model!==undefined)acknowledged.push('model');
+  if(mode && prior.requested?.reasoningEffort!==undefined)acknowledged.push('reasoning_effort');
   for(const witness of [prior,marker]) {
     if(witness?.state!=='failed' || witness.firstTurnRejected!==true ||
        witness.rejectedRecordId!==current.acpxRecordId || witness.rejectedNativeSessionId!==current.acpSessionId ||
        witness.rejectedAgentSessionId!==current.agentSessionId || witness.requestId!==prior.requestId || !witness.requestId ||
        witness.phase!==prior.phase || witness.causeCode!==prior.causeCode ||
        rejectedOption({code:witness.causeCode},witness.phase)===undefined ||
-       !Array.isArray(witness.acknowledged) || witness.acknowledged.length || !witness.requested?.[field] ||
+       JSON.stringify(witness.acknowledged)!==JSON.stringify(acknowledged) || (!mode && !witness.requested?.[field]) ||
        JSON.stringify(witness.requested)!==JSON.stringify(prior.requested))throw uncertain();
   }
-  const value=a.executionConfig[field];
+  if(mode){
+    if(!a.requestId || a.requestId===prior.requestId)
+      throw fail('CODEX_MODE_UNCONFIRMED','This first request was not sent. Verify permissions and use a new request ID.');
+    return {previousNativeSessionId:current.acpSessionId,initializationReason:'explicit-first-turn-correction'};
+  }
+  const value=a.executionConfig?.[field];
   if(!a.requestId || a.requestId===prior.requestId || value===undefined || value===prior.requested[field])
     throw rejected(normalizeConfigurationFailure({code:prior.causeCode},prior.phase,[]));
   return {previousNativeSessionId:current.acpSessionId,initializationReason:'explicit-first-turn-correction'};
 }
-/** Internal configured-send admission. Caller holds the shared DSH session lock.
+async function bindCodexMode(a,record,client,authority,control,expected) {
+  const response=await confirmCodexMode({permissions:a.permissions,signal:a.signal,
+    setMode:value=>control(client.setSessionConfigOption(record.acpSessionId,'mode',value,undefined,authority))});
+  // Codex returns the entire selection. A mode switch must not silently reset
+  // a saved model or reasoning choice. Do not persist mode as a replay preference.
+  const {model,reasoningEffort}=selectionFor(expected);
+  if(model!==undefined)confirmCodexOption(response,'model',model);
+  if(reasoningEffort!==undefined)confirmCodexOption(response,'reasoning_effort',reasoningEffort);
+  confirmCodexPersistence(record,{model,reasoningEffort});
+  const mode=response.configOptions.find(option=>option.id==='mode');
+  record.acpx??={};
+  record.acpx.current_mode_id=mode.currentValue;
+  record.acpx.config_options=[...(record.acpx.config_options??[]).filter(o=>o.id!=='mode'),mode];
+}
+
+function confirmedRefusal(error,a,expected) {
+  return ['MODEL_UNSUPPORTED','MODEL_AT_CAPACITY'].includes(error?.code) &&
+    error.details?.confirmedBackendRejection===true && !error.details.cleanupErrors?.length &&
+    !a.signal?.aborted && a.requestId && error.details.recordId===expected.acpxRecordId &&
+    error.details.nativeSessionId===expected.acpSessionId;
+}
+
+// Only these fields on the exception and ACPX's normalized envelope are
+// diagnostic. Native messages, arbitrary codes, causes and IDs stay private.
+function nativeCodes(error) {
+  const normalized=error?.normalizedOutputError;
+  return [error?.detailCode,normalized?.detailCode,error?.code,error?.outputCode,normalized?.code];
+}
+const resumeCodes=new Set(['ABORTED','TIMEOUT','SESSION_LOCKED','SESSION_STATUS_UNKNOWN','SESSION_OUTCOME_UNKNOWN',
+  'SESSION_MISMATCH','CONFIGURATION_FAILED','CONFIGURATION_MISMATCH','CONFIGURATION_OUTCOME_UNKNOWN',
+  'CODEX_MODE_UNCONFIRMED','AGENT_DISCONNECTED','AGENT_STARTUP_FAILED','AGENT_SPAWN_ENOENT',
+  'AUTH_REQUIRED','AUTHENTICATION_FAILED','SESSION_RESUME_REQUIRED','SESSION_ROLLOUT_MISSING']);
+function resumeFailure(error) {
+  const codes=nativeCodes(error);
+  const replay=codes.find(code=>code==='SESSION_MODEL_REPLAY_FAILED'||code==='SESSION_CONFIG_OPTION_REPLAY_FAILED');
+  if(replay)return fail('CONFIGURATION_OUTCOME_UNKNOWN','Saved configuration could not be restored. No prompt was sent.',
+    normalizeConfigurationFailure({code:replay},'resume',[]));
+  return fail(codes.find(code=>resumeCodes.has(code))??'SESSION_STATUS_UNKNOWN',
+    'The existing session could not be verified. No prompt was sent.');
+}
+
+// Configuration has already been verified. Preserve execution evidence without
+// treating an interrupted prompt or journal error as a rejected setting.
+const interruptions=new Set(['TURN_INCOMPLETE','ABORTED','EXECUTION_TIMEOUT','AGENT_DISCONNECTED','CLEANUP_TIMEOUT','CLEANUP_FAILED']);
+function unsettledTurn(error) {
+  const codes=nativeCodes(error);
+  const code=error?.details?.cleanupErrors?.length ? 'CLEANUP_FAILED' :
+    codes.find(value=>interruptions.has(value))??'SESSION_OUTCOME_UNKNOWN';
+  const details={};
+  const cause=codes.find(value=>turnCause(code,value));
+  if(cause)details.causeCode=cause;
+  for(const key of ['recordId','nativeSessionId','partialText','traceAvailable','trace','summary','eventWarning','eventGap'])
+    if(error?.details?.[key]!==undefined)details[key]=error.details[key];
+  if(error?.details?.cleanupErrors?.length)details.cleanupErrors=error.details.cleanupErrors.map(e=>({code:normalizeConfigurationFailure(e,'persist',[]).causeCode,message:'Native cleanup was not confirmed'}));
+  return fail(code,'Turn outcome is unconfirmed; inspect without retrying',details);
+}
+
+// A queue owner can reconnect after a disk-only identity check. Hold the
+// original native turn and lease guards through load, dispatch and cleanup.
+export async function resumeBoundTurn(a,binding,dependencies) {
+  const d=dependencies??await prepareTurnRuntime();
+  const {api,engine}=d, expected=a.record;
+  let release,releaseLease,client,runtime,record,prior,stopped;
+  const controls=new Set();
+  const authority={signal:a.signal,assertActive:()=>check(a.signal)};
+  const timeoutMs=(a.timeout??180)*1000;
+  try {
+    release=await api.acquire(expected,a.signal);
+    releaseLease=await api.guardAbsentOwner(expected,a.signal);
+    check(a.signal);
+    prior=await assertConfigurationReady(expected,api);
+    const {record:current}=await readSettledSession(api,expected,prior,a.signal);
+    check(a.signal);
+    if(a.backend==='codex')clearCodexModePreference(current);
+    client=api.createClient(a,current);
+    record=current;
+    const loaded=await connectBoundSession({api,client,record,expected,authority,timeoutMs});
+    if(a.backend==='codex')await bindCodexMode(a,record,client,authority,promise=>{
+      controls.add(promise);
+      return engine.mt(promise,timeoutMs);
+    },expected);
+    else {
+      // Only the final native response can attest to the effective choice.
+      // The local record may already contain ACPX's optimistic replay values.
+      const options=loaded.nativeConfigOptions;
+      if(expected.acpx?.current_model_id || expected.acpx?.session_options?.model)
+        antigravitySelection({...expected.acpx,config_options:options});
+      assertSavedOptions(record.acpx?.current_model_id,options,expected);
+    }
+    check(a.signal);
+    await api.writeRecord(record);
+    runtime=ownedRuntime({a,engine,api,client,record,expected});
+    const result=await d.send({...a,record},{...binding,runtime});
+    if(result.stopReason==='cancelled')stopped=result.requestId;
+    return result;
+  } catch(error) {
+    if(!runtime)throw resumeFailure(error);
+    if(confirmedRefusal(error,a,expected))throw error;
+    await api.writeConfigState(record,{state:'unknown'}).catch(()=>{});
+    throw unsettledTurn(error);
+  } finally {
+    try {
+      await settleClient({task:a,runtime,client,controls,api,record:runtime && record,expected});
+      if(stopped)await api.writeConfigState(record,{...prior,state:'confirmed',cancelledRequestId:stopped});
+    }
+    catch {throw fail('CLEANUP_FAILED','Native cleanup is unconfirmed; ownership remains blocked');}
+    if(!runtime?.unsettled)try {try {await releaseLease?.();} finally {await release?.();}}
+    catch {throw fail('CLEANUP_FAILED','Native ownership release is unconfirmed');}
+  }
+}
+
+function controlResult(record,action,created){
+  return {ok:true,exitCode:0,rows:[{action,created,acpxRecordId:record.acpxRecordId,
+    acpxSessionId:record.acpSessionId,agentSessionId:record.agentSessionId,name:record.name}]};
+}
+function boundScope(record) {
+  return {state:'confirmed',boundRecordId:record.acpxRecordId,boundNativeSessionId:record.acpSessionId,
+    boundAgentSessionId:record.agentSessionId};
+}
+
+// Standalone configuration must use the same scope binding as send. Inline
+// selection already runs under that guard and goes directly to strictConfigure.
+export async function configureBoundSession(a,dependencies) {
+  return configuredFirstTurn({...a,action:'configure',autoEnsure:false},(_,runtime)=>strictConfigure(a,runtime),dependencies);
+}
+
+/** Internal session admission. Caller holds the shared DSH session lock.
  * Only exact absence or a proved, explicitly corrected pre-prompt rejection
  * permits creation. Scope and record native guards never reclaim ownership.
  */
 export async function configuredFirstTurn(a, existing, dependencies) {
   a={...a,cwd:resolve(a.cwd)};
-  const d=dependencies??await productionDependencies();
-  const {engine,api}=d,request=a.executionConfig;
+  const d=dependencies??await prepareTurnRuntime();
+  const {engine,api}=d;
+  let request=a.executionConfig??{};
+  const antigravity=a.backend==='antigravity';
+  let selected,expectedCodex;
+  const confirmSelection=current=>{
+    if(antigravity && selected)confirmAntigravityPersistence(current.acpx,selected,request);
+    else if(!antigravity)confirmCodexPersistence(current,expectedCodex);
+  };
   check(a.signal);
   const launch=d.normalizeArgv(a.argv),scope={agentCommand:launch.agentCommand,cwd:a.cwd,name:a.session};
   const scopeId='ensure:'+createHash('sha256').update(JSON.stringify([d.canonical(scope.agentCommand),scope.cwd,scope.name])).digest('hex');
   const scopeRecord={acpxRecordId:scopeId};
   const releaseScope=await api.acquire(scopeRecord,a.signal);
   let releaseNative,releaseLease,client,record,expected,runtime,phase='initialization',acknowledged=[],configured=false,initializing=false,succeeded=false;
-  let rejection,backendRejection,correction={};
+  let rejection,backendRejection,stopped,correction={},closing=false;
   const controls=new Set();
   const control=promise=>{controls.add(promise);promise.finally(()=>controls.delete(promise)).catch(()=>{});return engine.mt(promise,(a.timeout??180)*1000);};
   try {
     check(a.signal);
     const prior=await api.readConfigState(scopeRecord);
     const correcting=prior?.state==='failed' && prior.firstTurnRejected===true;
+    if(['ensure','close','configure'].includes(a.action) && correcting)throw fail('CONFIGURATION_FAILED','An unsent first turn requires a new corrected send request');
+    if(antigravity && correcting)throw fail('CONFIGURATION_FAILED','The rejected empty Antigravity session cannot be replaced');
     if(prior && prior.state!=='confirmed' && !correcting)throw uncertain();
     const found=await d.findExact(scope);
-    if(found && !correcting)return await existing(found);
+    if(found && (found.closed || found.name!==scope.name || found.cwd!==scope.cwd || !found.acpSessionId ||
+       JSON.stringify(found.agentArgv)!==JSON.stringify(a.argv) ||
+       (prior?.boundRecordId && (prior.boundRecordId!==found.acpxRecordId || prior.boundNativeSessionId!==found.acpSessionId ||
+        prior.boundAgentSessionId!==found.agentSessionId))))
+      throw fail('SESSION_MISMATCH','Session identity changed; no replacement is allowed');
+    if(!['ensure','close'].includes(a.action) && antigravity && found?.acpx?.session_origin==='new' && !found.importedFrom && !found.messages?.length)
+      throw fail('SESSION_MISMATCH','Cannot guarantee strict resume of an empty Antigravity session');
+    if(!found && (a.autoEnsure===false || prior))throw fail('SESSION_MISMATCH','Expected session is missing; no replacement is allowed');
+    if(found && !correcting){
+      if(a.action==='configure' || a.action==='close')assertConfigIdentity(found,a.record);
+      // A session may already exist before this route first uses it. Pin the
+      // observed identity under the same scope guard as new sessions.
+      if(!prior?.boundRecordId)await api.writeConfigState(scopeRecord,boundScope(found));
+      check(a.signal);
+      if(a.action==='ensure'||a.action==='close'){
+        releaseNative=await api.acquire(found,a.signal);
+        releaseLease=await api.guardAbsentOwner(found,a.signal);
+        const state=await assertConfigurationReady(found,api);
+        const {record:current}=await readSettledSession(api,found,state,a.signal);
+        check(a.signal);
+        if(a.action==='ensure')return controlResult(current,'session_ensured',false);
+        // ACPX close-by-name may terminate an owner before it acquires the
+        // turn. Retire only this idle, locked record using its native writer.
+        try {
+          closing=true;
+          await api.writeRecord({...current,closed:true,closedAt:new Date().toISOString()});
+          const saved=await api.readRecord(current.acpxRecordId);
+          assertConfigIdentity(saved,current,true);
+          if(saved.pid!=null || saved.lastRequestId!==current.lastRequestId || saved.lastSeq!==current.lastSeq)throw uncertain();
+          closing=false;
+          return controlResult(saved,'session_closed');
+        } catch {
+          throw fail('SESSION_OUTCOME_UNKNOWN','Session retirement was not confirmed');
+        }
+      }
+      return await existing(found,d);
+    }
     if(correcting && (!found || found.closed || found.name!==a.session || found.cwd!==a.cwd ||
        found.acpxRecordId!==prior.rejectedRecordId || found.acpSessionId!==prior.rejectedNativeSessionId))throw uncertain();
     const recordId=correcting?found.acpxRecordId:randomUUID();
     releaseNative=await api.acquire({acpxRecordId:recordId},a.signal);
     releaseLease=await api.guardAbsentOwner({acpxRecordId:recordId},a.signal);
     check(a.signal);
-    if(correcting)correction=await validateCorrection(api,found,prior,a);
-    check(a.signal);
-    initializing=true;
-    await api.writeConfigState(scopeRecord,{state:'pending',phase:'initialization',acknowledged:[],...correction});
     if(correcting){
-      await api.writeConfigState(found,{state:'pending',phase:'initialization',acknowledged:[],...correction});
+      correction=await validateCorrection(api,found,prior,a);
+      if(prior.phase==='configure_mode')request={...prior.requested,...request};
     }
     check(a.signal);
-    client=new engine.J({...launch,cwd:a.cwd,permissionMode:a.permissions??'approve-reads',nonInteractivePermissions:a.cliConfig?.nonInteractivePermissions??'deny',authPolicy:a.cliConfig?.authPolicy});
+    const beforeSession=async()=>{
+      check(a.signal);
+      initializing=true;
+      await api.writeConfigState(scopeRecord,{state:'pending',phase:'initialization',acknowledged:[],...correction});
+      if(correcting)await api.writeConfigState(found,{state:'pending',phase:'initialization',acknowledged:[],...correction});
+      check(a.signal);
+    };
+    client=new engine.J({...launch,...processDiagnostics(a),cwd:a.cwd,...acpxApprovals(a),authPolicy:a.cliConfig?.authPolicy});
     // No initial model shortcut: it can warn and continue. Native controls below
     // require exact acknowledgement before any user prompt is written.
-    record=await engine.createSessionRecordWithClient(client,{...launch,cwd:a.cwd,name:a.session,signal:a.signal,timeoutMs:(a.timeout??180)*1000,onCreatedRecord:async r=>{
+    record=await engine.createSessionRecordWithClient(client,{...launch,cwd:a.cwd,name:a.session,signal:a.signal,beforeSession,timeoutMs:(a.timeout??180)*1000,onCreatedRecord:async r=>{
       if(!r.acpSessionId || r.acpxRecordId!==recordId || r.acpSessionId===correction.previousNativeSessionId ||
         r.name!==a.session || r.cwd!==a.cwd)throw uncertain();
       record=r;
@@ -137,87 +338,77 @@ export async function configuredFirstTurn(a, existing, dependencies) {
       await api.writeRecord(r);
     }},recordId);
     expected=structuredClone(record);
+    if(!antigravity)expectedCodex=selectionFor(record,request);
+    if(a.action==='ensure'){
+      succeeded=true;
+      return controlResult(record,'session_ensured',true);
+    }
     phase='persist';await api.writeConfigState(record,{state:'pending',requested:request,...correction});
     const authority={signal:a.signal,assertActive:()=>check(a.signal)};
-    if(request.model!==undefined){
-      phase='configure_model';check(a.signal);
-      const models=engine.q(record.acpx),resolved=engine.et({requestedModel:request.model,models,agentCommand:record.agentCommand});
-      const response=await control(client.setSessionModel(record.acpSessionId,request.model,models,authority));
-      phase='verify';confirmCodexOption(response,models?.configId??'model',request.model);
-      record.acpx=engine.j(record.acpx,request.model,response,resolved);
-      phase='verify';check(a.signal);confirm(record,{model:request.model});
-      phase='persist';await api.writeRecord(record);acknowledged.push('model');
+    if(!antigravity || a.executionConfig){
+      const configure=antigravity?configureAntigravity:configureCodex;
+      selected=await configure({api,client,record,request,authority,acknowledged,
+        control:task=>control(task()),setPhase:value=>{phase=value;}});
     }
-    if(request.reasoningEffort!==undefined){
-      phase='configure_effort';check(a.signal);
-      const key='reasoning_effort',models=engine.q(record.acpx);
-      const {modelConfigId,resolvedValue}=engine.$({configId:key,value:request.reasoningEffort,models,agentCommand:record.agentCommand});
-      const response=await control(client.setSessionConfigOption(record.acpSessionId,key,request.reasoningEffort,models,authority));
-      phase='verify';confirmCodexOption(response,key,request.reasoningEffort);
-      if(request.model!==undefined)confirmCodexOption(response,modelConfigId??'model',request.model);
-      record.acpx=engine.O(record.acpx,key,request.reasoningEffort,response,modelConfigId,resolvedValue);
-      phase='verify';check(a.signal);confirm(record,request);
-      phase='persist';await api.writeRecord(record);acknowledged.push('reasoning_effort');
+    if(!antigravity){
+      phase='configure_mode';
+      await bindCodexMode(a,record,client,authority,control,record);
+      phase='persist';await api.writeRecord(record);
     }
-    phase='verify';check(a.signal);identity(await api.readRecord(recordId),expected);confirm(await api.readRecord(recordId),request);
+    phase='verify';check(a.signal);
+    const saved=await api.readRecord(recordId);assertConfigIdentity(saved,expected);confirmSelection(saved);
     configured=true;
     runtime=ownedRuntime({a,engine,api,client,record,expected});
-    const result=await d.send({...a,record}, {assertConfigurationReady:async()=>{},strictInitialIdentity:true,createRuntime:async()=>runtime});
+    const result=await d.send({...a,record}, {runtime,
+      ...(selected?{expectedSelection:selected}:{})});
+    if(result.stopReason==='cancelled')stopped=result.requestId;
     succeeded=true;
     return correction.previousNativeSessionId ? {...result,firstTurnInitialized:true,...correction} : result;
   } catch(error) {
+    if(!configured)diagnose(a, 'setup.' + phase, {}, error);
     // Native creation can have succeeded before persistence/transport failed.
     // Preserve its identity and a blocker wherever available; never retry.
     if(record && !configured) {
       const code=rejectedOption(error,phase);
-      if(code!==undefined && !acknowledged.length && !controls.size && a.requestId && !a.signal?.aborted) {
+      if(code!==undefined && (!acknowledged.length || phase==='configure_mode') && !controls.size && a.requestId && !a.signal?.aborted) {
         // Tentative until finally proves the original record never received a
         // prompt, the native process exited and both rejection witnesses persist.
+        if(phase==='configure_mode'){
+          rejection={causeCode:code,phase,acknowledged};
+          throw error;
+        }
         rejection=normalizeConfigurationFailure({code},phase,[]);
+        if(antigravity)throw fail('CONFIGURATION_FAILED','Antigravity rejected the initial selection; no prompt or replacement was attempted',rejection);
         throw rejected(rejection);
       }
       const details=normalizeConfigurationFailure(error,phase,acknowledged);
       try{await api.writeConfigState(record,{state:'unknown',...details,...correction});await api.writeRecord(record);}catch{}
+      if(error.code==='CODEX_MODE_UNCONFIRMED')throw error;
       throw fail('CONFIGURATION_OUTCOME_UNKNOWN','Configured first-turn outcome is unknown; inspect without retrying',details);
     }
     if(configured){
-      if(['MODEL_UNSUPPORTED','MODEL_AT_CAPACITY'].includes(error?.code) && error.details?.confirmedBackendRejection===true &&
-        !error.details.cleanupErrors?.length && !a.signal?.aborted && a.requestId &&
-        error.details.recordId===expected.acpxRecordId && error.details.nativeSessionId===expected.acpSessionId) {
+      if(confirmedRefusal(error,a,expected)) {
         backendRejection=true;
-        throw fail(error.code,'The backend explicitly rejected this turn; no automatic retry was attempted',{
+        const refusal=fail(error.code,'The backend explicitly rejected this turn; no automatic retry was attempted',{
           confirmedBackendRejection:true,recordId:record.acpxRecordId,nativeSessionId:record.acpSessionId,...correction,
           ...(error.details.eventGap?{eventGap:error.details.eventGap}:{}),
         });
+        refusal.reportedSelection=error.reportedSelection;
+        throw refusal;
       }
-      const details=normalizeConfigurationFailure(error,'verify',acknowledged);
-      await api.writeConfigState(record,{state:'unknown',...details,...correction}).catch(()=>{});
-      const publicDetails={};
-      for(const key of ['recordId','nativeSessionId','partialText','traceAvailable','trace','summary','eventWarning','eventGap'])if(error.details?.[key]!==undefined)publicDetails[key]=error.details[key];
-      if(error.details?.cleanupErrors?.length)publicDetails.cleanupErrors=error.details.cleanupErrors.map(e=>({code:normalizeConfigurationFailure(e,'persist',[]).causeCode,message:'Native cleanup was not confirmed'}));
-      throw fail('CONFIGURATION_OUTCOME_UNKNOWN','First-turn settlement is unconfirmed; inspect without retrying',{...publicDetails,...details});
+      await api.writeConfigState(record,{state:'unknown',...correction}).catch(()=>{});
+      throw unsettledTurn(error);
     }
+    if(client && !initializing)throw startupFailure(error,a.signal);
     if(initializing)throw fail('CONFIGURATION_OUTCOME_UNKNOWN','Initial native connection is unconfirmed; inspect without retrying',normalizeConfigurationFailure(error,phase,acknowledged));
     throw error;
   } finally {
     // The public sink has bounded cleanup, but ownership must outlive the actual
     // native task. Never unlock while a timed-out promise can still checkpoint.
     try {
-      await runtime?.settled();if(client)await client.close();
-      await Promise.allSettled([...controls]);
-      if(record){
-        const current=await api.readRecord(record.acpxRecordId);
-        if(current){
-          identity(current,expected??record);
-          const snapshot=client.getAgentLifecycleSnapshot();
-          if(snapshot?.running!==false || client.hasActivePrompt() || client.hasUnresolvedPrompt())throw uncertain();
-          engine.R(current,snapshot);
-          await api.writeRecord(current);
-        }
-      }
+      const current=await settleClient({task:a,runtime,client,controls,api,record,expected});
       if(rejection){
         check(a.signal);
-        const current=await api.readRecord(record.acpxRecordId);
         await proveEmpty(api,current,expected,a.argv);
         const witness={state:'failed',firstTurnRejected:true,requestId:a.requestId,requested:request,
           rejectedRecordId:current.acpxRecordId,rejectedNativeSessionId:current.acpSessionId,
@@ -225,44 +416,80 @@ export async function configuredFirstTurn(a, existing, dependencies) {
         await api.writeConfigState(current,witness);
         await api.writeConfigState(scopeRecord,witness);
       } else if(succeeded || backendRejection){
-        const current=await api.readRecord(record.acpxRecordId);identity(current,expected);confirm(current,request);
-        if(backendRejection){
-          const tail=await api.readTail(current);
-          if(current.lastRequestId!==a.requestId || !tail?.activeAnchored || tail.activePartial || tail.requestId!==null ||
-             tail.messageSequence!==current.lastSeq || !await api.verifyRetiredTurn(current,tail,a.signal))throw uncertain();
-        }
-        await api.writeConfigState(record,{state:'confirmed',requested:request,...correction});
-        await api.writeConfigState(scopeRecord,{state:'confirmed',...correction});
+        confirmSelection(current);
+        if(!runtime)await proveEmpty(api,current,expected,a.argv);
+        await api.writeConfigState(record,{state:'confirmed',requested:request,...correction,...(stopped&&{cancelledRequestId:stopped})});
+        await api.writeConfigState(scopeRecord,{...boundScope(current),...correction});
+        diagnose(a,'binding.confirmed');
       }
     } catch(error) {
       const details=normalizeConfigurationFailure(error,'persist',acknowledged);
       if(record)await api.writeConfigState(record,{state:'unknown',...details,...correction}).catch(()=>{});
       // A live/unknown client may still write. Deliberately retain both guards;
       // explicit operator inspection is required, never automatic reclamation.
+      if(configured)throw fail('CLEANUP_FAILED','Native cleanup is unconfirmed; ownership remains blocked');
       throw fail('CONFIGURATION_OUTCOME_UNKNOWN','Native cleanup is unconfirmed; ownership remains blocked',details);
     }
-    try{try{await releaseLease?.();}finally{await releaseNative?.();}}finally{await releaseScope();}
+    try{
+      if(!closing && !runtime?.unsettled)try{await releaseLease?.();}finally{await releaseNative?.();}
+    }finally{await releaseScope();}
   }
 }
 function ownedRuntime({a,engine,api,client,record,expected}) {
-  let active,closed=false;
+  diagnose(a,'configured',()=>({nativeId:record.acpSessionId, acpx:PINNED_ACPX_VERSION,
+    agentVersion:client.initializeResult?.agentInfo?.version, optionCount:record.acpx?.config_options?.length}));
+  let active,closed=false,confirmedCancellation=false,requestId,terminal;
   const handle={acpxRecordId:record.acpxRecordId,backendSessionId:record.acpSessionId,agentSessionId:record.agentSessionId,cwd:record.cwd};
   return {
-    async findSession(){return handle;},
-    async getStatus(){const current=await api.readRecord(record.acpxRecordId);identity(current,expected);if(active){const tail=await api.readTail(current);if(current.lastRequestId!==a.requestId&&a.requestId!==undefined||!tail?.activeAnchored||tail.requestId!==null||tail.activePartial)throw fail('SESSION_OUTCOME_UNKNOWN','Native journal has not settled');}return {...handle,models:{currentModelId:current.acpx?.current_model_id},details:{cwd:current.cwd,closed:current.closed,configOptions:current.acpx?.config_options??[]}};},
+    get terminal(){return terminal;},
+    get unsettled(){return !!active && !terminal;},
+    async getStatus(){
+      const current=await api.readRecord(record.acpxRecordId);
+      assertConfigIdentity(current,expected);
+      if(active){
+        const tail=await api.readTail(current);
+        if(current.lastRequestId!==requestId || !tail?.activeAnchored || tail.requestId!==null || tail.activePartial)
+          throw fail('SESSION_OUTCOME_UNKNOWN','Native journal has not settled');
+        if(confirmedCancellation && (tail.messageSequence!==current.lastSeq || !await api.verifyRetiredTurn(current,tail,a.signal,'cancelled')))
+          throw fail('SESSION_OUTCOME_UNKNOWN','Native terminal request could not be verified');
+        terminal={requestId,...(confirmedCancellation && {cancelledRequestId:requestId})};
+      }
+      return {...handle,models:{currentModelId:current.acpx?.current_model_id},details:{cwd:current.cwd,closed:current.closed,configOptions:current.acpx?.config_options??[]}};
+    },
     startTurn(input){
       if(active||closed)throw fail('SESSION_BUSY','Owned first turn already admitted');
       const events=eventQueue(),controller=new AbortController();let startedResolve,startedReject;
       const promptStarted=new Promise((r,j)=>{startedResolve=r;startedReject=j;});promptStarted.catch(()=>{});
       const abort=()=>controller.abort(fail('ABORTED','Owned first turn cancelled'));
       input.signal?.addEventListener('abort',abort,{once:true});if(input.signal?.aborted)abort();
-      const result=engine.runOwnedSessionPrompt({sessionRecordId:record.acpxRecordId,requestId:input.requestId,prompt:input.text,client,
-        requiredLoadedSessionId:record.acpSessionId,strictResume:true,resumePolicy:'same-session-only',skipConfigurationForLoadedSession:true,
-        permissionMode:a.permissions??'approve-reads',nonInteractivePermissions:a.cliConfig?.nonInteractivePermissions??'deny',
+      const window=ownedPromptWindow(record.acpSessionId);
+      const evidence=a.backend==='codex' ? createWindowsEvidence() : undefined;
+      requestId=input.requestId;
+      let closeFailed=false;
+      const result=engine.runOwnedSessionPrompt({onClientCloseFailure:error=>{closeFailed=true;diagnose(a,'client.close',{},error);},sessionRecordId:record.acpxRecordId,requestId:input.requestId,prompt:input.text,client,
+        requiredLoadedSessionId:record.acpSessionId,requiredAgentSessionId:record.agentSessionId,strictResume:true,resumePolicy:'same-session-only',skipConfigurationForLoadedSession:true,
+        ...acpxApprovals(a),
         timeoutMs:input.timeoutMs,promptRetries:0,ownedSignal:controller.signal,waitSignal:controller.signal,handleProcessInterrupts:false,
-        onPromptRequestWritten:startedResolve,
-        outputFormatter:{...engine.s,onAcpMessage:message=>events.push(publicNativeEvent(message))},
-      }).then(r=>{if(events.error)throw events.error;return {status:r.stopReason==='cancelled'?'cancelled':'completed',stopReason:r.stopReason};}).finally(()=>{startedReject(fail('TURN_INCOMPLETE','Turn settled before prompt admission'));input.signal?.removeEventListener('abort',abort);events.close();});
+        onPromptRequestWritten:()=>{window.written();startedResolve();diagnose(a,'prompt.written');},
+        outputFormatter:{...engine.s,onAcpMessage:(message,direction)=>{
+          if(window.observe(message,direction)){
+            evidence?.observe(message);
+            events.push(publicNativeEvent(message));
+          } else if(direction==='inbound' && message?.result &&
+            ['end_turn','cancelled'].includes(message.result.stopReason) && window.confirmed(message.result.stopReason))
+            diagnose(a,'prompt.'+message.result.stopReason);
+        }},
+      }).then(r=>{
+        if(events.error)throw events.error;
+        confirmedCancellation=r.stopReason==='cancelled' && !controller.signal.aborted && window.confirmed('cancelled');
+        return {status:r.stopReason==='cancelled'?'cancelled':'completed',stopReason:r.stopReason,
+          ...(confirmedCancellation&&evidence?{windowsCause:evidence.cause()}:{}),
+          confirmedCancellation,permissionStats:window.scopedStats(r.permissionStats,r.stopReason)};
+      },error=>{
+        if(!closeFailed)diagnose(a,'turn.rejected',{},error);
+        if(closeFailed)throw fail('CLEANUP_FAILED','Native client cleanup failed');
+        throw error;
+      }).finally(()=>{startedReject(fail('TURN_INCOMPLETE','Turn settled before prompt admission'));input.signal?.removeEventListener('abort',abort);events.close();});
       active=result;result.catch(()=>{});
       return {promptStarted,events:events.iterate(),result,async cancel(){abort();await client.cancelActivePrompt(2500);}};
     },

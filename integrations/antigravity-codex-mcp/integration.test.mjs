@@ -15,7 +15,8 @@ test('three public rounds share a channel, emit before completion, replay withou
   const execute = createRunnerExecutor({
     withSessionLock: async (_args, fn) => fn(),
     run: async args => {
-      if (args.action !== 'send') return { ok: true };
+      assert.equal(args.action, 'send');
+      assert.equal(Object.hasOwn(args, 'autoEnsure'), false);
       const n = count++;
       await args.onEvent({ type: 'text_delta', stream: 'output', tag: 'agent_message_chunk', text: `公开进展 ${n + 1}` });
       await args.onEvent({ type: 'text_delta', stream: 'thought', tag: 'agent_thought_chunk', text: 'PRIVATE_FIXTURE_NOT_TO_STORE' });

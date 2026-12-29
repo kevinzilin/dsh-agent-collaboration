@@ -1,3 +1,4 @@
+import { launchEnvironment, systemKeys } from '../collab-core/launch-environment.mjs';
 import { execFile as nodeExecFile } from 'node:child_process';
 import * as nodeFs from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
@@ -35,20 +36,11 @@ try {
 } catch { process.exitCode = 1; }
 `;
 
-function probeEnvironment(env) {
-  const result = { ELECTRON_RUN_AS_NODE: '1' };
-  // Deliberately exclude NODE_OPTIONS, NODE_PATH and all profile/provider vars.
-  for (const key of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP']) {
-    if (typeof env[key] === 'string' && !env[key].includes('\0')) result[key] = env[key];
-  }
-  return result;
-}
-
 async function probeAsarInstallation({ executable, installDir, env, execFile }) {
   const stdout = await new Promise((resolve, reject) => {
     try {
       execFile(executable, ['-e', ASAR_PROBE, '--', installDir], {
-        env: probeEnvironment(env), timeout: PROBE_TIMEOUT_MS, maxBuffer: MAX_PROBE_BYTES,
+        env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, timeout: PROBE_TIMEOUT_MS, maxBuffer: MAX_PROBE_BYTES,
         encoding: 'utf8', windowsHide: true, shell: false,
       }, (error, output) => error ? reject(fail('PROBE_FAILED', 'Installed runtime verification failed; no DSH process was started.')) : resolve(output));
     } catch { reject(fail('PROBE_FAILED', 'Installed runtime verification could not start.')); }
@@ -87,16 +79,17 @@ async function readManifest(fs, file) {
  */
 export async function discoverInstalledRuntime({ env = process.env, platform = process.platform, probeAsar = false, fs = nodeFs, execFile = nodeExecFile } = {}) {
   if (!env || typeof env !== 'object' || Array.isArray(env) || typeof probeAsar !== 'boolean' || typeof platform !== 'string') throw fail('INVALID_CONFIG', 'Invalid runtime discovery configuration.');
+  const pathsEnv = launchEnvironment(env, ['DSH_NODE_EXECUTABLE','DSH_INSTALL_DIR','LOCALAPPDATA'], platform);
   const paths = platform === 'win32' ? win32 : posix;
   const validPath = value => typeof value === 'string' && value.length <= 32768 && !value.includes('\0') && paths.isAbsolute(value);
   let executable, installDir;
-  const explicit = env.DSH_NODE_EXECUTABLE !== undefined || env.DSH_INSTALL_DIR !== undefined;
+  const explicit = pathsEnv.DSH_NODE_EXECUTABLE !== undefined || pathsEnv.DSH_INSTALL_DIR !== undefined;
   if (explicit) {
-    if (!validPath(env.DSH_NODE_EXECUTABLE) || !validPath(env.DSH_INSTALL_DIR)) throw fail('INVALID_CONFIG', 'Both trusted DSH runtime paths must be absolute.');
-    executable = paths.normalize(env.DSH_NODE_EXECUTABLE); installDir = paths.normalize(env.DSH_INSTALL_DIR);
+    if (!validPath(pathsEnv.DSH_NODE_EXECUTABLE) || !validPath(pathsEnv.DSH_INSTALL_DIR)) throw fail('INVALID_CONFIG', 'Both trusted DSH runtime paths must be absolute.');
+    executable = paths.normalize(pathsEnv.DSH_NODE_EXECUTABLE); installDir = paths.normalize(pathsEnv.DSH_INSTALL_DIR);
   } else {
-    if (platform !== 'win32' || !validPath(env.LOCALAPPDATA)) throw fail('NOT_FOUND', 'Supply trusted DSH_NODE_EXECUTABLE and DSH_INSTALL_DIR; no installation search was attempted.');
-    const base = paths.join(env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness');
+    if (platform !== 'win32' || !validPath(pathsEnv.LOCALAPPDATA)) throw fail('NOT_FOUND', 'Supply trusted DSH_NODE_EXECUTABLE and DSH_INSTALL_DIR; no installation search was attempted.');
+    const base = paths.join(pathsEnv.LOCALAPPDATA, 'Programs', 'DeepSeek Harness');
     executable = paths.join(base, 'DeepSeek Harness.exe');
     installDir = paths.join(base, 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
   }
@@ -107,7 +100,9 @@ export async function discoverInstalledRuntime({ env = process.env, platform = p
   let metadata, cliPath = paths.join(installDir, 'lib', 'bin.js');
   if (asarPath(installDir)) {
     if (!probeAsar) throw fail('PROBE_REQUIRED', 'ASAR installation requires explicit probeAsar:true for bounded metadata verification.');
-    metadata = await probeAsarInstallation({ executable, installDir, env, execFile });
+    const probe = launchEnvironment(env, systemKeys, platform);
+    for (const key of Object.keys(probe)) if (typeof probe[key] !== 'string' || probe[key].includes('\0')) delete probe[key];
+    metadata = await probeAsarInstallation({ executable, installDir, env:probe, execFile });
   } else {
     try {
       installDir = await fs.realpath(installDir);

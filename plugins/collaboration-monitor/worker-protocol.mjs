@@ -1,23 +1,31 @@
 import { isAbsolute } from 'node:path';
+import { monitorPath } from '../../integrations/collab-core/monitor-project.mjs';
 
 export const LIMITS = Object.freeze({ requestBytes: 4096, initBytes: 32768, responseBytes: 4 * 1024 * 1024, pending: 16, requestMs: 15000, stopMs: 500, killMs: 3000 });
 export const READ_ENDPOINTS = Object.freeze(['list', 'events', 'text', 'conversation', 'result']);
 // Leave transport/serialization headroom below the independent worker timeout.
-export const CONVERSATION_LIMITS = Object.freeze({ pageSize: 200, pages: 50, events: 10000, milliseconds: 7500, resets: 3 });
+export const CONVERSATION_LIMITS = Object.freeze({ pageSize: 200, pages: 50, events: 10000, tools: 500, milliseconds: 7500, resets: 3 });
 export const fault = (code = 'INVALID_INPUT') => Object.assign(new Error(`Monitor read unavailable (${code}).`), { code });
 export const exact = (value, allowed) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(k => allowed.includes(k));
 const integer = (value, min, max) => { if (!Number.isSafeInteger(value) || value < min || value > max) throw fault(); return value; };
-const jobId = value => { if (typeof value !== 'string' || !/^(?:job|djob)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)) throw fault(); return value; };
+const jobId = value => { if (typeof value !== 'string' || !/^job-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)) throw fault(); return value; };
 export function validateRead(endpoint, input) {
-  if (endpoint === 'list' && exact(input, ['limit', 'offset'])) return { limit: integer(input.limit ?? 50, 1, 100), offset: integer(input.offset ?? 0, 0, 10000) };
+  if (endpoint === 'list' && exact(input, ['projectsOnly']) && input.projectsOnly === true) return { projectsOnly: true };
+  if (endpoint === 'list' && exact(input, ['limit', 'offset', 'cwd', 'hostSessionId'])) {
+    const cwd = monitorPath(input.cwd);
+    const { hostSessionId } = input;
+    if (input.cwd !== undefined && !cwd) throw fault();
+    if (hostSessionId !== undefined && (typeof hostSessionId !== 'string' || !hostSessionId.trim())) throw fault();
+    return { limit: integer(input.limit ?? 50, 1, 100), offset: integer(input.offset ?? 0, 0, 10000), ...(cwd && { cwd }), ...(hostSessionId && { hostSessionId }) };
+  }
   if (['events', 'conversation'].includes(endpoint) && exact(input, ['jobId', 'afterSeq', 'limit'])) return { jobId: jobId(input.jobId), afterSeq: integer(input.afterSeq ?? 0, 0, Number.MAX_SAFE_INTEGER), limit: integer(input.limit ?? 50, 1, 50) };
   if (endpoint === 'text' && exact(input, ['jobId', 'seq', 'offset', 'limit'])) return { jobId: jobId(input.jobId), seq: integer(input.seq, 1, Number.MAX_SAFE_INTEGER), offset: integer(input.offset ?? 0, 0, 16 * 1024 * 1024), limit: integer(input.limit ?? 32768, 1, 32768) };
   if (endpoint === 'result' && exact(input, ['jobId', 'offset', 'limit'])) return { jobId: jobId(input.jobId), offset: integer(input.offset ?? 0, 0, 16 * 1024 * 1024), limit: integer(input.limit ?? 32768, 1, 32768) };
   throw fault();
 }
 export function validateRoots(value) {
-  if (!exact(value, ['root', 'desktopJobsRoot']) || !['root', 'desktopJobsRoot'].every(k => typeof value[k] === 'string' && value[k].length <= 8192 && isAbsolute(value[k]) && !value[k].includes('\0'))) throw fault();
-  return { root: value.root, desktopJobsRoot: value.desktopJobsRoot };
+  if (!exact(value, ['root']) || typeof value.root !== 'string' || value.root.length > 8192 || !isAbsolute(value.root) || value.root.includes('\0')) throw fault();
+  return { root: value.root };
 }
 export function frame(value, max) {
   const bytes = Buffer.from(JSON.stringify(value) + '\n');

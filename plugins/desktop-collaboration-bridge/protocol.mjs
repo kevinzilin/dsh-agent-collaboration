@@ -1,5 +1,14 @@
 // Shared wire contract; no credentials, native arbitrary RPC or sessionId input.
 export const PROTOCOL_VERSION = 2;
+
+export const isDesktopClient = value => value === 'antigravity' || value === 'codex';
+// Only omitted owner fields use the legacy default. Wire requests must identify
+// their client explicitly; never coerce null, empty or unknown values.
+export function ownerClient(input) {
+  if (!Object.hasOwn(input, 'clientId')) return 'antigravity';
+  if (!isDesktopClient(input.clientId)) throw Object.assign(new Error('Invalid desktop client (INVALID_INPUT).'), { code: 'INVALID_INPUT' });
+  return input.clientId;
+}
 export const CREATION_ACTIONS = Object.freeze(['create', 'createStatus', 'listCreated', 'getModel', 'setModel']);
 export const ACTION_FIELDS = Object.freeze({
   send: ['requestId', 'prompt', 'childHandle'],

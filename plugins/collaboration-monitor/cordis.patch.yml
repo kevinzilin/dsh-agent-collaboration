@@ -1,4 +1,0 @@
-- insert:
-    - id: local-collaboration-monitor
-      name: '@local/collaboration-monitor'
-      config: {}

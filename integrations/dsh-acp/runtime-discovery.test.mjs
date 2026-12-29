@@ -56,7 +56,7 @@ test('unsupported platform does not search PATH and default ASAR does not spawn'
 
 test('explicit ASAR probe is fixed, bounded and strips all ambient credential/config injection', async () => {
   let calls = 0;
-  const result = await discoverInstalledRuntime({ env: { ...env, SystemRoot: 'C:\\Windows', NODE_OPTIONS: '--require evil', NODE_PATH: 'evil', DSH_HOME: 'SECRET', API_KEY: 'SECRET', PATH: 'evil' }, platform: 'win32', fs, probeAsar: true,
+  const result = await discoverInstalledRuntime({ env: { dsh_node_executable:executable, dsh_install_dir:installDir, SYSTEMROOT: 'C:\\Windows', NODE_OPTIONS: '--require evil', NODE_PATH: 'evil', DSH_HOME: 'SECRET', API_KEY: 'SECRET', PATH: 'evil' }, platform: 'win32', fs, probeAsar: true,
     execFile: (file, args, options, cb) => {
       calls++;
       assert.equal(file, executable);

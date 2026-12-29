@@ -6,11 +6,21 @@ Native DSH ACP is implemented as a separate opt-in route (`delegate_to_dsh` / `d
 
 ## Everyday use
 
+For direct delegation without a DSH installation or policy, see [standalone setup](../../docs/standalone.md). Persistent Codex requests can use `access:"develop"` with an explicit project grant for this direction. One-shot execution remains read-only or deny-all.
+
+`collab_access` is observational. `collab_check_workspace` checks Codex launch prerequisites only, or rechecks an existing authorized idle DSH write session. The latter can provision persistent Windows sandbox permissions; it does not submit a model prompt. See [workspace health](../../docs/workspace-health.md). Do not automatically resend blocked or uncertain turns.
+
+See [project permissions and migration](../../docs/project-access.md). Use `collab_access` for this caller, target and absolute project, then `collab_inspect` only with a review grant. Use `access:"review"` for persistent reviews, including follow-ups after development. Codex confirms native `read-only` on the prompt connection and may run local read-only commands such as `rg` and `git --no-pager diff --no-ext-diff --no-textconv`. The same sandbox check applies to `codex_exec`. DSH uses its built-in readers. Report gaps when evidence is unavailable. `inspection:false` concerns the separate metadata tool only. Neither `codex_exec` nor persistent tools allow unrestricted approvals. A new native DSH session prefers read-only. Native workspace writes require effective development access for this direction and the v2 policy. A failed empty reply is not success or an automatic retry instruction.
+
+Use `codex_models` with the absolute project `cwd` and optional native `model` to inspect the current effort catalog in a temporary, non-generating session. Discovery requires the protected global Codex launcher and no project override. Send `model` and/or `reasoning_effort` on `delegate_to_codex` or `codex_send`; use `codex_configure` to change an idle conversation without sending a turn. For DSH use `dsh_session config` for approved pairs, `delegate_to_dsh` with `model` and `reasoningEffort`, or `dsh_session configure` when idle. Both targets retain existing history and reject unconfirmed changes.
+
 Users can simply say “使用 Codex 审查当前项目” or “使用 DSH 修改登录功能”. The calling agent manages tool names, session labels and request/job/child handles internally. It reuses the related persistent conversation for follow-ups and chooses a new persistent conversation for genuinely independent work. Persistence is automatic; users need not ask for it or name a session. Busy/unknown/timeouts never justify silently starting a replacement.
 
 Ordinary DSH delegation uses ACP under an explicit operator policy; missing setup is reported without automatic desktop fallback. Only explicitly requested desktop conversations require a human-issued pairing/creation grant. If its reference is missing, request it rather than inventing permission or reading bearer credentials. This is not automatic discovery of every DSH session. The MCP initialize response includes these instructions; reconnect MCP to load them.
 
-Both monitors read the shared local collaboration store, so Antigravity → Codex work can appear in DSH. The `agy-` namespace separates conversation identity, not monitor visibility; it is not an authenticated origin claim.
+The Antigravity monitor reads only jobs issued by Antigravity. ACP project discovery, catalog pages, direct links and events use the recorded source and transport. The regular integration includes Codex and DSH targets. Standalone mode includes Codex only. Session names and prefixes do not establish origin. Desktop routes retain their own grant checks. Shared job controls outside the monitor keep their existing scope.
+
+`collab_open_monitor` and the app-only `collab_app_snapshot` accept an optional `jobId` in both regular and standalone mode. With it, the response contains just that authorized job, even beyond the first 100 entries. Without it, the ordinary catalog limits apply. Desktop reads revalidate the original route. Missing or revoked jobs yield `JOB_NOT_FOUND` and temporary read failures yield `MONITOR_UNAVAILABLE`. Both error codes are available in `structuredContent` and the JSON text block.
 
 ### Load monitor fixes without invalidating desktop grants
 
@@ -26,12 +36,14 @@ call creates the record and later calls resume it. The server prefixes labels
 with `agy-`, so Antigravity's records do not accidentally share DSH's named
 sessions. A different cwd is a different conversation.
 
-`codex_exec` is the explicit one-shot exception and never updates a persistent
-conversation.
+`codex_exec` runs in a temporary session. Slash-prefixed tasks are passed as
+literal text. A successful call returns the complete public reply up to 16 MiB
+of UTF-8 text. Larger replies fail with `OUTPUT_LIMIT` and an empty or entirely
+private reply fails with `EMPTY_RESPONSE`.
 
 Model and reasoning effort may change in the same confirmed-idle session even with history. Use `codex_configure` or include configuration with the next delegated job. Busy/unknown sessions are rejected; a healthy owner may need its ~30s TTL to expire because alive alone cannot prove idle. Native strict resume never falls back to creating a replacement. Partial/uncertain configuration is recorded and blocks send. The default approval policy is `approve-reads`, not an OS sandbox; these asynchronous tools do not accept unrestricted approvals.
 
-`delegate_to_codex`/`codex_send` now return a durable job immediately, not a completed answer. Use `collab_wait`/status/events/result; a 180s observation hint is not an execution deadline. Only explicit cancellation or a separately specified execution budget requests termination. MCP process shutdown still interrupts owned execution: there is no independent daemon guarantee. Reconnect only after current work settles or after an explicitly requested cancellation is confirmed.
+`delegate_to_codex` and `codex_send` share one asynchronous submission path. Both return a durable job receipt immediately. Use `collab_wait`, `collab_status`, `collab_events` or `collab_result` to follow the original job. The default 180s hint only bounds observation. MCP process shutdown can interrupt owned execution. Reconnect only after current work settles or after an explicitly requested cancellation is confirmed.
 
 ## Tools
 
@@ -42,7 +54,7 @@ Model and reasoning effort may change in the same confirmed-idle session even wi
 - `codex_status`: inspect a session
 - `codex_history`: inspect recent turns
 - `codex_trace`: query the runner's persisted bounded trace (`traceAvailable:false` when unavailable)
-- `codex_cancel`: cancel its active turn
+- `codex_cancel` requests cancellation of the active Codex job sent by Antigravity for this exact project and session. Check the job state to confirm cancellation.
 - `codex_close`: retire it; use a new session label for a fresh conversation
 - `codex_exec`: explicit one-shot send
 
@@ -60,7 +72,23 @@ It uses the workspace's Node executable and `server.mjs`. It does not copy
 credentials or alter `CODEX_HOME`; it reuses the already configured local
 `codex-acp` launcher through the persistent-agents runner.
 
+## Sender hook
+
+The optional [Antigravity PreToolUse hook](https://antigravity.google/docs/hooks/) runs `sender-hook.mjs` with Node. Register it in the host's `hooks.json` with matcher `^(call_mcp_tool|mcp_antigravity-codex_(delegate_to_codex|codex_send|collab_send|delegate_to_dsh))$`. Use absolute paths to Node and the script. For a different server name, update the matcher and pass the registered name as the script's first argument.
+
+For lazy calls the hook checks the server and tool and preserves the original nested arguments. It only supplies the initiating model and an explicit effort suffix for supported model families. The server treats these as declarations. The hook does not set permissions, open transcript files, persist input, or change target model configuration.
+
+### Project selection from the side panel
+
+[Manual side-panel launches](https://antigravity.google/docs/mcp-apps/) pass empty tool arguments. Catalog polling follows the latest authorized ACP dispatch for this exact Antigravity conversation. Without a matching reference, the panel uses `antigravity.google/workspace_paths` if provided. When only `antigravity.google/conversation_id` is available, the Antigravity server uses Node's built-in SQLite reader to look up just `workspace_uris` for that ID in `~/.gemini/antigravity/conversation_summaries.db`. The connection is read-only and closed after each lookup. The ID stays on the server. The local index format is host-specific. If the index or SQLite support is unavailable, the panel uses advertised roots when available or shows the retry state. Multiple roots have no unique selection. Use the project picker for older sessions without a dispatch reference.
+
 ## Example Antigravity prompts
+
+Follow the [shared delegation conventions](../../README.md#三端持久委派约定). In PowerShell, the following example starts one Antigravity CLI turn using the registered MCP tools. Use the actual project directory for both occurrences of cwd and resolve the file path against it before sending. This exercises the CLI host only.
+
+```powershell
+agy --disable-slash-commands --output-format json --print 'Check collab_access for backend codex and cwd D:/work/demo. If read is allowed, call delegate_to_codex once with {"cwd":"D:/work/demo","session":"label-check","access":"read","prompt":"Read LABEL.\nfile_path=\"D:/work/demo/fixtures/带 空格.py\"\nReturn its value or the read error."}. Wait for that job and report its result. Do not retry.'
+```
 
 > Ask Codex to inspect the authentication flow.
 

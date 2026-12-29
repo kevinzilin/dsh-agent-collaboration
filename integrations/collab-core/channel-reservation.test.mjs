@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { RUNTIME_ERROR_CODES } from './error-codes.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
@@ -42,7 +43,7 @@ test('a control admits replays but no fresh work; a different job drains events 
 
 test('only explicit rejections release a failed control, including returned errors', async t => {
   const { first, second, identity, reader } = await fixture(t);
-  for (const code of ['SESSION_LOCKED', 'SESSION_OWNER_ACTIVE', 'SESSION_STATUS_UNKNOWN', 'CONFIGURATION_FAILED', 'DSH_ACP_CONFIGURATION_MISMATCH', 'INVALID_INPUT']) {
+  for (const code of [...RUNTIME_ERROR_CODES, 'SESSION_LOCKED', 'SESSION_OWNER_ACTIVE', 'SESSION_STATUS_UNKNOWN', 'CONFIGURATION_FAILED', 'DSH_ACP_CONFIGURATION_MISMATCH', 'DSH_ACP_WORKSPACE_UNAVAILABLE', 'INVALID_INPUT']) {
     const error = Object.assign(new Error('preflight'), { code });
     await assert.rejects(first.withIdleChannel(identity, () => { throw error; }), { code });
     assert.equal((await reader.assertChannelIdle(identity)).idle, true);
@@ -55,7 +56,8 @@ test('only explicit rejections release a failed control, including returned erro
 test('unknown, cancellation, transport and cleanup failures remain reserved after close', async t => {
   const { first, second, identity, reader, input } = await fixture(t);
   const outcomes = [
-    new Error('unclassified'), { code: 'TIMEOUT' }, { code: 'ABORTED' }, { code: 'ECONNRESET' },
+    new Error('unclassified'), {code:'RUNTIME_MODULE_MISMATCH',status:'unknown'},
+    {code:'RUNTIME_MODULE_LOAD_FAILED',details:{cleanupErrors:[{}]}}, { code: 'TIMEOUT' }, { code: 'ABORTED' }, { code: 'ECONNRESET' },
     { code: 'CONFIGURATION_OUTCOME_UNKNOWN' }, { code: 'DSH_ACP_OUTCOME_UNKNOWN' },
     { code: 'CONFIGURATION_FAILED', details: { cleanupErrors: [{}] } },
     { code: 'SESSION_LOCKED', details: { detailCode: 'QUEUE_DISCONNECTED_BEFORE_ACK' } },
@@ -63,7 +65,7 @@ test('unknown, cancellation, transport and cleanup failures remain reserved afte
   ];
   for (const [i, outcome] of outcomes.entries()) {
     const id = { ...identity, session: `blocked-${i}` };
-    if (i < 8) await assert.rejects(first.withIdleChannel(id, () => { throw outcome; }), e => e === outcome);
+    if (outcome instanceof Error || outcome.code) await assert.rejects(first.withIdleChannel(id, () => { throw outcome; }), e => e === outcome);
     else assert.equal(await first.withIdleChannel(id, () => outcome), outcome);
   }
   await first.close();

@@ -1,5 +1,5 @@
-import { bridgeError } from './grants.mjs';
-import { validateActionArgs } from './protocol.mjs';
+import { bridgeError } from './grants.mjs?bridge-cdx1';
+import { validateActionArgs } from './protocol.mjs?bridge-cdx1';
 /** Parent bearer authenticates; exact child grant is resolved only by the registry. */
 export function createCreationRouter({ grants, store, adapter, jobs, creationAdapter }) {
   let chain = Promise.resolve();
@@ -14,7 +14,7 @@ export function createCreationRouter({ grants, store, adapter, jobs, creationAda
     if (['create', 'createStatus', 'listCreated'].includes(action)) return store.invoke({ grant: live, action, args });
     const child = grants.lookupChild(args.childHandle, live.grantId);
     const record = store.lookupCreation(child.creationId);
-    if (!record || record.state !== 'ready' || !record.active || record.sessionId !== child.sessionId) throw bridgeError('GRANT_SCOPE_MISMATCH', 'Created session is not ready.');
+    if (!record || record.state !== 'ready' || !record.active || record.sessionId !== child.sessionId || child.clientId !== live.clientId || record.grant.clientId !== live.clientId || record.grant.grantId !== live.grantId) throw bridgeError('GRANT_SCOPE_MISMATCH', 'Created session is not ready.');
     if (action === 'getModel') return creationAdapter.getModel({ grant: live, sessionId: child.sessionId });
     if (action === 'setModel') {
       const current = await jobs.readSession({ currentGrant: child, sessionId: child.sessionId });

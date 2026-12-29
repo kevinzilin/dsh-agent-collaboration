@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent 协作",
+    "description": "将任务委派给 Codex 或 Antigravity，选择模型和推理强度，继续已有会话。在右侧栏查看协作进度，或通过「桌面配对」单独授权桌面访问。"
+  }
+}

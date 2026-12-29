@@ -27,11 +27,60 @@ const checkFailure = code => error => {
   return true;
 };
 
-test('valid declaration returns only path and digest; preserves model/effort catalog', async t => {
+test('valid declaration returns only path, digests and credential names; model additions preserve the route', async t => {
   const document = sample();
+  const initial = await fixture(t, document);
+  const { routeHashes } = await verifyProviderPatch({ path: initial.path, sha256: initial.sha256 });
+  assert.equal(routeHashes.length, 1); assert.match(routeHashes[0], /^[a-f0-9]{64}$/);
   configOf(document).models.push({ id: 'second', reasoningEfforts: false, maxTokens: 4096 });
   const x = await fixture(t, document);
-  assert.deepEqual(await verifyProviderPatch({ path: x.path, sha256: x.sha256 }), { path: x.path, sha256: x.sha256 });
+  assert.deepEqual(await verifyProviderPatch({ path: x.path, sha256: x.sha256 }), { path: x.path, sha256: x.sha256, apiKeyEnv: ['SUB_API_KEY'], routeHashes });
+  configOf(document).baseURL = 'https://different.invalid/v1';
+  const y = await fixture(t, document);
+  assert.notDeepEqual((await verifyProviderPatch({ path: y.path, sha256: y.sha256 })).routeHashes, routeHashes);
+});
+
+test('a second operator-declared provider is accepted and reports only its credential env names', async t => {
+  const document = sample();
+  document[0].config.providers['strata-local'] = {
+    displayName: 'Strata local', apiKeyEnv: 'STRATA_LOCAL_API_KEY', api: 'openai-completions', baseURL: 'http://127.0.0.1:18080/v1',
+    compat: { supportsDeveloperRole: false, maxTokensField: 'max_tokens' },
+    models: [{ id: 'qwen4-35b-a3b', name: 'Qwen4', contextWindow: 131072, maxTokens: 8192, input: ['text', 'image'], reasoningEfforts: { off: 'off', low: 'low', high: 'high', xhigh: 'xhigh' } }],
+  };
+  const x = await fixture(t, document);
+  const result = await verifyProviderPatch({ path: x.path, sha256: x.sha256 });
+  assert.deepEqual(result.apiKeyEnv, ['STRATA_LOCAL_API_KEY', 'SUB_API_KEY']);
+  assert.equal(new Set(result.routeHashes).size, 2);
+});
+
+test('unknown provider names and malformed compat still fail closed', async t => {
+  for (const change of [
+    x => { x[0].config.providers.other = configOf(x); },
+    x => { x[0].config.providers = null; },
+    x => { configOf(x).compat = { unknown: true }; },
+    x => { configOf(x).compat = {}; },
+    x => { configOf(x).compat = { supportsDeveloperRole: 'no' }; },
+    x => { configOf(x).compat = { maxTokensField: 'nope' }; },
+    x => { configOf(x).compat = { maxTokensField: 'max_output_tokens' }; },
+  ]) {
+    const document = sample(); change(document);
+    const x = await fixture(t, document);
+    await assert.rejects(verifyProviderPatch({ path: x.path, sha256: x.sha256 }), checkFailure('INVALID_DOCUMENT'));
+  }
+  const document = sample(); configOf(document).compat = { maxTokensField: 'max_completion_tokens' };
+  const x = await fixture(t, document);
+  await verifyProviderPatch({ path: x.path, sha256: x.sha256 });
+});
+
+test('providers may reference only their own exact credential key, never process or launcher variables', async t => {
+  for (const name of ['NODE_OPTIONS', 'PATH', 'Path', 'DSH_HOME', 'dsh_permission_mode', 'ELECTRON_RUN_AS_NODE', 'HOME', 'SUB_API_KEY_EXTRA', 'STRATA_LOCAL_API_KEY', 'OTHER_API_KEY']) {
+    const document = sample(); configOf(document).apiKeyEnv = name;
+    const x = await fixture(t, document);
+    await assert.rejects(verifyProviderPatch({ path: x.path, sha256: x.sha256 }), checkFailure('INVALID_DOCUMENT'));
+  }
+  const document = sample(); document[0].config.providers['strata-local'] = configOf(document);
+  const x = await fixture(t, document);
+  await assert.rejects(verifyProviderPatch({ path: x.path, sha256: x.sha256 }), checkFailure('INVALID_DOCUMENT'));
 });
 
 test('invalid config cannot supply relative paths, NUL, hashes, or extra arguments', async () => {
@@ -103,6 +152,7 @@ test('model fields, effort maps, duplicate model ids and dangerous keys fail clo
     x => { configOf(x).models[0].contextWindow = 0; }, x => { configOf(x).models[0].maxTokens = 1.5; },
     x => { configOf(x).models[0].input = ['audio']; }, x => { configOf(x).models[0].input = ['text', 'text']; },
     x => { configOf(x).models[0].apiKey = 'DO_NOT_REVEAL'; }, x => { configOf(x).models[0].reasoningEfforts = {}; },
+    x => { configOf(x).models[0].compat = { headers: {key: 'DO_NOT_REVEAL'} }; },
     x => { configOf(x).models[0].reasoningEfforts = { high: null }; },
     x => { configOf(x).models[0].reasoningEfforts = { ultra: 'high' }; },
     x => { configOf(x).models[0].reasoningEfforts = { high: '!!js DO_NOT_REVEAL' }; },

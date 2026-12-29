@@ -1,21 +1,24 @@
 import { homedir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
 import { mkdir, lstat, open, unlink } from 'node:fs/promises';
-import { createGrantRegistry } from './grants.mjs';
-import { createDesktopAdapter } from './desktop-adapter.mjs';
-import { createDesktopJobs } from './jobs.mjs';
-import { createSessionProjection } from './session-projection.mjs';
-import { startBridgeListener } from './transport.mjs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { createCreationGrants } from './creation-grants.mjs';
-import { createCreationStore } from './creation-store.mjs';
-import { createCreationAdapter } from './creation-adapter.mjs';
-import { createCreationRouter } from './creation-router.mjs';
-import { createOwnerCreationOperations, OWNER_CREATION_ENDPOINTS } from './owner-creation.mjs';
+// Linked bundles live outside the Host loader's cache boundary. Keep all local
+// Host imports on one generation, including transitive imports and re-exports.
+import { isDesktopClient, ownerClient } from './protocol.mjs?bridge-cdx1';
+import { createGrantRegistry } from './grants.mjs?bridge-cdx1';
+import { createDesktopAdapter, registerCodexGuard } from './desktop-adapter.mjs?bridge-cdx1';
+import { createDesktopJobs } from './jobs.mjs?bridge-cdx1';
+import { createSessionProjection } from './session-projection.mjs?bridge-cdx1';
+import { startBridgeListener } from './transport.mjs?bridge-cdx1';
+import { createCreationGrants } from './creation-grants.mjs?bridge-cdx1';
+import { createCreationStore } from './creation-store.mjs?bridge-cdx1';
+import { createCreationAdapter, CREATED_SESSION_PREFIX } from './creation-adapter.mjs?bridge-cdx1';
+import { createCreationRouter } from './creation-router.mjs?bridge-cdx1';
+import { createOwnerCreationOperations, OWNER_CREATION_ENDPOINTS } from './owner-creation.mjs?bridge-cdx1';
 
 export const name = 'desktop-collaboration-bridge';
-export const inject = ['connection', 'remoteAccess', 'typertGateway', 'sessions', 'agents', 'agentPresets', 'workspaceRegistry', 'sessionController', 'sandboxPolicy', 'approval', 'tools', 'llm', 'shell'];
+export const inject = ['connection', 'remoteAccess', 'typertGateway', 'sessions', 'sessionProjections', 'agents', 'agentPresets', 'workspaceRegistry', 'sessionController', 'modelController', 'sandboxPolicy', 'approval', 'tools', 'llm', 'shell'];
 export const OWNER_PREFIX = 'desktop-collaboration-owner';
 const actions = ['send', 'status', 'events', 'result'];
 const identity = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(value);
@@ -31,6 +34,7 @@ export function createPairFiles(root) {
   const file = id => { if (!uuid(id)) throw fault('INVALID_INPUT'); return join(root, `${id}.json`); };
   return {
     async save(grant, url) {
+      if (!isDesktopClient(grant.clientId)) throw fault('INVALID_INPUT');
       await mkdir(root, { recursive: true, mode: 0o700 });
       const info = await lstat(root);
       if (!info.isDirectory() || info.isSymbolicLink()) throw fault('PAIRING_STORE_UNSAFE');
@@ -69,10 +73,14 @@ export function createOwnerOperations({ sessions, grants, adapter, jobs, files, 
       return { sessionId: input.sessionId, pairings: pairings.map(publicGrant), jobs: observed, detail };
     }
     if (endpoint === 'issue') {
-      exact(input, ['sessionId', 'confirmed', 'expiresInMs']); validateSession(input.sessionId);
+      exact(input, ['sessionId', 'clientId', 'confirmed', 'expiresInMs']); validateSession(input.sessionId);
+      const clientId = ownerClient(input);
+      // A standalone v1 grant would bypass parent limits, retirement and child
+      // ownership. Reserved IDs remain managed even after restart or expiry.
+      if (input.sessionId.startsWith(CREATED_SESSION_PREFIX)) throw fault('MANAGED_SESSION');
       if (input.confirmed !== true || !Number.isSafeInteger(input.expiresInMs) || input.expiresInMs < 60000 || input.expiresInMs > 3600000) throw fault('CONFIRMATION_REQUIRED');
       if (grants.list({ owner: true }).length >= 20) throw fault('PAIRING_LIMIT');
-      const grant = grants.issue({ owner: true }, { sessionId: input.sessionId, clientId: 'antigravity', actions, expiresInMs: input.expiresInMs, confirmed: true });
+      const grant = grants.issue({ owner: true }, { sessionId: input.sessionId, clientId, actions, expiresInMs: input.expiresInMs, confirmed: true });
       try {
         adapter.bind(peer, grant.grantId);
         await files.save(grant, url);
@@ -88,10 +96,12 @@ export function createOwnerOperations({ sessions, grants, adapter, jobs, files, 
       }
     }
     if (endpoint === 'revoke') {
-      exact(input, ['sessionId', 'pairingId']); validateSession(input.sessionId);
+      exact(input, ['sessionId', 'pairingId', 'clientId']); validateSession(input.sessionId);
+      const clientId = ownerClient(input);
       if (!uuid(input.pairingId)) throw fault('INVALID_INPUT');
       const grant = grants.lookup(input.pairingId);
-      if (grant && grant.sessionId !== input.sessionId) throw fault('GRANT_SCOPE_MISMATCH');
+      // Never unlink a creation grant's file via the v1 endpoint.
+      if (!grant || grant.sessionId !== input.sessionId || grant.clientId !== clientId) throw fault('GRANT_SCOPE_MISMATCH');
       const result = await adapter.revoke(peer, input.pairingId);
       await files.remove(input.pairingId);
       return result;
@@ -128,7 +138,7 @@ export function createOwnerRoute(endpoint, connection, operations) {
     let result;
     try { result = { ok: true, value: await operations.invoke(endpoint, envelope.payload, peer, request.signal) }; }
     catch (error) {
-      const code = ['OWNER_REQUIRED', 'INVALID_INPUT', 'SESSION_UNAVAILABLE', 'CONFIRMATION_REQUIRED', 'PAIRING_LIMIT', 'GRANT_SCOPE_MISMATCH', 'PAIRING_STORE_UNSAFE', 'WORKSPACE_UNAVAILABLE', 'MODEL_UNAVAILABLE', 'MODEL_NOT_ALLOWED', 'CREATION_UNAVAILABLE', 'CREATION_LIMIT'].includes(error?.code) ? error.code : 'PAIRING_UNAVAILABLE';
+      const code = ['OWNER_REQUIRED', 'INVALID_INPUT', 'SESSION_UNAVAILABLE', 'MANAGED_SESSION', 'CONFIRMATION_REQUIRED', 'PAIRING_LIMIT', 'GRANT_SCOPE_MISMATCH', 'PAIRING_STORE_UNSAFE', 'WORKSPACE_UNAVAILABLE', 'MODEL_UNAVAILABLE', 'MODEL_NOT_ALLOWED', 'CREATION_UNAVAILABLE', 'CREATION_LIMIT'].includes(error?.code) ? error.code : 'PAIRING_UNAVAILABLE';
       result = { ok: false, error: { code: `desktop-pairing/${code.toLowerCase()}`, message: `Pairing operation unavailable (${code}).`, details: {} } };
     }
     return Response.json({ type: 'server-response', rpcId: envelope.rpcId, result }, { headers });
@@ -138,8 +148,9 @@ export function createOwnerRoute(endpoint, connection, operations) {
 async function loadPolicyWriters(runtimeDir = process.env.DSH_INSTALL_DIR) {
   if (typeof runtimeDir !== 'string' || !isAbsolute(runtimeDir)) throw fault('CREATION_UNAVAILABLE');
   const requireInstalled = createRequire(join(runtimeDir, 'package.json'));
-  const [sandbox, approval, native] = await Promise.all(['@deepseek-ai/dsh-sandbox-policy', '@deepseek-ai/dsh-user-approval', '@deepseek-ai/dsh-tool-executor-native'].map(name => import(pathToFileURL(requireInstalled.resolve(name)).href)));
-  return { setSandboxMode: sandbox.setSandboxMode, setApprovalPolicy: approval.setApprovalPolicy, createNativeExecutor: agentContext => new native.NativeToolExecutor(agentContext) };
+  const [sandbox, approval, registry] = await Promise.all(['@deepseek-ai/dsh-sandbox-policy', '@deepseek-ai/dsh-user-approval', '@deepseek-ai/dsh-tool-registry-native'].map(name => import(pathToFileURL(requireInstalled.resolve(name)).href)));
+  // A fresh native root per Agent scope; the Agent's ctx.tools.setRoot selects it.
+  return { turnSchema: requireInstalled('zod').boolean(), setSandboxMode: sandbox.setSandboxMode, setApprovalPolicy: approval.setApprovalPolicy, createNativeRoot: () => new registry.NativeToolRegistry('desktop collaboration native root') };
 }
 export async function apply(ctx, config = {}, dependencies = {}) {
   exact(config, ['runtimeDir', 'jobsRoot', 'creationsRoot', 'port']);
@@ -173,6 +184,7 @@ export async function apply(ctx, config = {}, dependencies = {}) {
   try {
     jobs = await createDesktopJobs({ root, adapter, createProjection: createSessionProjection, grants: combinedGrants });
     const writers = dependencies.policyWriters ?? await loadPolicyWriters(config.runtimeDir);
+    await registerCodexGuard(ctx, writers.turnSchema);
     creationStore = await createCreationStore({ root: config.creationsRoot ?? join(homedir(), '.acpx', 'dsh-desktop-creations'), grants: creationGrants, adapter: { provision: request => creationAdapter.provision(request) } });
     creationAdapter = createCreationAdapter({ ctx, lookupCreation: id => creationStore.lookupCreation(id), ...writers });
     creationRouter = createCreationRouter({ grants: creationGrants, store: creationStore, adapter, jobs, creationAdapter });
@@ -181,8 +193,16 @@ export async function apply(ctx, config = {}, dependencies = {}) {
     operations = createOwnerOperations({ sessions: ctx.sessions, grants, adapter, jobs, files, url: listener.url });
     ownerCreations = createOwnerCreationOperations({ ctx, grants: creationGrants, store: creationStore, files, url: listener.url });
     ctx.effect(() => cleanup, 'desktop-bridge: lifecycle');
-    for (const endpoint of ['status', 'issue', 'revoke']) ctx.effect(() => ctx.connection.fetch.register(createOwnerRoute(endpoint, ctx.connection, operations)), `desktop-bridge: owner ${endpoint}`);
-    for (const endpoint of OWNER_CREATION_ENDPOINTS) ctx.effect(() => ctx.connection.fetch.register(createOwnerRoute(endpoint, ctx.connection, ownerCreations)), `desktop-bridge: owner ${endpoint}`);
+    const registerRoutes = scope => {
+      const connection = scope.connection;
+      for (const [endpoints, handler] of [[['status', 'issue', 'revoke'], operations], [OWNER_CREATION_ENDPOINTS, ownerCreations]]) {
+        for (const endpoint of endpoints) scope.effect(() => connection.fetch.register(createOwnerRoute(endpoint, connection, handler)), `desktop-bridge: owner ${endpoint}`);
+      }
+    };
+    // Cordis resolves connection.admit()'s authentication service in the caller's
+    // scope. Older carriers authenticate internally and have no registry to inject.
+    if (ctx.get?.('connection.authentication')) await ctx.inject(['connection', 'connection.authentication'], registerRoutes);
+    else registerRoutes(ctx);
   } catch (error) {
     await cleanup(); throw error;
   }

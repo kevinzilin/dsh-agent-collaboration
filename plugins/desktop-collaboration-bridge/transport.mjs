@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
-import { bridgeError, validateBridgeRequest } from './grants.mjs';
-import { ACTION_FIELDS, validateActionArgs, PUBLIC_ERRORS } from './protocol.mjs';
+import { bridgeError, validateBridgeRequest } from './grants.mjs?bridge-cdx1';
+import { ACTION_FIELDS, validateActionArgs, PUBLIC_ERRORS } from './protocol.mjs?bridge-cdx1';
 const fields = Object.fromEntries(Object.entries(ACTION_FIELDS).map(([action, keys]) => [action, ['hostInstanceId', 'clientId', ...keys]]));
 /** Authenticates and pins target scope BEFORE adapter invocation. No arbitrary RPC. */
 export function createBridgeDispatcher({ grants, adapter }) {

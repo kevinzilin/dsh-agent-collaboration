@@ -39,6 +39,7 @@ test('elevation requires exact trusted DSH ACP context, supported target and exp
 });
 
 const sensitive = {
+  reportedSelection: { model: 'PRIVATE_REPORT' },
   text: 'PRIVATE_ANSWER', answer: 'PRIVATE_TEXT', trace: ['PRIVATE_TRACE'], eventWarning: 'PRIVATE_EVENT', traceWarning: 'PRIVATE_TRACE_WARNING',
   warnings: ['PRIVATE_WARN'], limitations: ['PRIVATE_LIMIT'], truncated: true, initializationReason: 'explicit-first-turn-correction',
   eventGap: { code: 'SINK_TIMEOUT', droppedEvents: 1, deliveryUncertain: true },
@@ -48,8 +49,9 @@ for (const backend of ['codex', 'antigravity']) {
     let release, entered, calls = 0;
     const started = new Promise(resolve => { entered = resolve; });
     const gate = new Promise(resolve => { release = resolve; });
-    const { make, input, disk, reader } = await fixture(t, async (a, { onEvent, onEvents }) => {
+    const { make, input, disk, reader } = await fixture(t, async (a, { onEvent, onEvents, onSelection }) => {
       calls++; entered(a);
+      await onSelection(sensitive.reportedSelection);
       await onEvent({ type: 'text_delta', stream: 'output', tag: 'agent_message_chunk', text: 'PRIVATE_DELTA' });
       await onEvents([{ type: 'tool_call', toolCallId: 'PRIVATE_TOOL', kind: 'execute', status: 'completed' }]);
       await gate;
@@ -58,7 +60,7 @@ for (const backend of ['codex', 'antigravity']) {
     const context = { ...trusted }, owner = make(context), observer = make(trusted), regular = make();
     context.metadataOnly = false;
     const request = { ...input, backend };
-    const job = await owner.send(request);
+    const job = await owner.send(request, { sender: { model: 'PRIVATE_SOURCE' } });
     assert.equal(job.metadataOnly, true);
     assert.equal(owner.ownsJob(job.jobId), true);
     assert.equal((await started).prompt, request.prompt);
@@ -81,6 +83,18 @@ for (const backend of ['codex', 'antigravity']) {
   });
 }
 
+test('confirmed model rejection on a metadata-only job keeps the session choice private', async t => {
+  const { make, input, disk } = await fixture(t, async () => {
+    throw Object.assign(new Error('PRIVATE_ERROR'), { code: 'MODEL_UNSUPPORTED', reportedSelection:sensitive.reportedSelection,
+      details: { confirmedBackendRejection:true } });
+  });
+  const owner = make(trusted), {jobId} = await owner.send(input);
+  const {job} = await owner.wait(jobId, 3000);
+  assert.equal(job.state, 'failed');
+  assert.equal(job.turnModels, undefined);
+  assert.doesNotMatch(await disk(jobId), /PRIVATE_|turnModels/);
+});
+
 test('failure and unknown retain only normalized error metadata; unresolved work blocks all approval modes', async t => {
   let calls = 0;
   const { make, identity, input, reader, disk } = await fixture(t, async () => {
@@ -97,6 +111,10 @@ test('failure and unknown retain only normalized error metadata; unresolved work
     const { result } = await reader.result(job.jobId);
     assert.equal(result.answer, ''); assert.equal(result.error.code, code);
     assert.equal(result.error.details, undefined);
+    const { observationDetails } = await reader.status(job.jobId);
+    assert.equal(observationDetails.failureCode, code);
+    assert.equal(observationDetails.failurePhase, undefined);
+    assert.equal(observationDetails.failureCauseCode, undefined);
     assert.doesNotMatch(await disk(job.jobId), /PRIVATE_|messageId|toolCallId|eventGap|warnings|trace|truncated|causeCode/);
     assert.equal((await make(trusted).send(request)).jobId, job.jobId);
   }

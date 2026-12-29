@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import vm from 'node:vm';
+import { createPairingClient } from './client-entry.js';
 import { apply, createOwnerOperations, createOwnerRoute, createPairFiles } from './index.js';
 import { createGrantRegistry } from './grants.mjs';
 
@@ -57,6 +57,41 @@ test('pairing secret only reaches exclusive local file, removed on revoke cleanu
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('v1 owner pairs both clients in one session, rejects unknown identities and cannot unlink a different scope', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-owner-clients-'));
+  const files = createPairFiles(root), f = fixture(files), owner = peer(), sessionId = 'session-fixture';
+  t.after(async () => { await f.operations.close(); await files.close(); await rm(root, { recursive: true, force: true }); });
+  const rpc = (action, args) => f.operations.invoke(action, { sessionId, ...args }, owner, owner.signal);
+  const issue = args => rpc('issue', { confirmed: true, expiresInMs: 60000, ...args });
+  for (const clientId of ['Codex', ' codex', '', null, false, undefined, ['codex']]) await assert.rejects(issue({ clientId }), { code: 'INVALID_INPUT' });
+  const ag = await issue({}), codex = await issue({ clientId: 'codex' });
+  const pair = async ({ pairingId }) => JSON.parse(await readFile(join(root, `${pairingId}.json`), 'utf8'));
+  assert.deepEqual((await rpc('status')).pairings.map(p => p.clientId), ['antigravity', 'codex']);
+  for (const [own, other] of [[ag, codex], [codex, ag]]) {
+    const file = await pair(own);
+    assert.equal(file.clientId, own.clientId);
+    assert.throws(() => f.grants.authorize(file.token, { ...file, clientId: other.clientId, action: 'send' }), { code: 'UNAUTHORIZED' });
+    await assert.rejects(rpc('revoke', { pairingId: own.pairingId, clientId: other.clientId }), { code: 'GRANT_SCOPE_MISMATCH' });
+    assert.deepEqual(await pair(own), file);
+  }
+  await assert.rejects(rpc('revoke', { pairingId: codex.pairingId }), { code: 'GRANT_SCOPE_MISMATCH' });
+  assert.equal(f.revoked.length, 0);
+  await rpc('revoke', { pairingId: codex.pairingId, clientId: 'codex' });
+  assert.deepEqual(await readdir(root), [`${ag.pairingId}.json`]);
+  assert.equal(f.grants.lookup(ag.pairingId).clientId, 'antigravity');
+  assert.equal(f.sends(), 0);
+});
+
+test('a managed v2 session cannot be paired independently, even by the same client after a reload', async () => {
+  const grants = createGrantRegistry(), operations = createOwnerOperations({ sessions: { get: () => ({}) }, grants });
+  const route = createOwnerRoute('issue', { admit: () => ({ peer: peer() }) }, operations);
+  for (const clientId of ['antigravity', 'codex']) {
+    const reply = await route.fetch(request('issue', { sessionId: 'collab-created-fixture', clientId, confirmed: true, expiresInMs: 60000 }));
+    assert.equal((await reply.json()).result.error.code, 'desktop-pairing/managed_session');
+  }
+  assert.deepEqual(grants.list({ owner: true }), []); await operations.close();
+});
+
 test('failed local write revokes just-issued grant and returns no secret', async () => {
   const f = fixture({ save: async () => { throw new Error('secret raw failure'); }, remove: async () => {} });
   await assert.rejects(f.operations.invoke('issue', { sessionId: 'session-fixture', confirmed: true, expiresInMs: 60000 }, peer(), signal()));
@@ -93,7 +128,7 @@ test('Host lifecycle registers v1 and v2 exact routes and releases isolated lock
   assert.ok(resolve(root).startsWith(resolve(tmpdir()) + '\\') || resolve(root).startsWith(resolve(tmpdir()) + '/'));
   const effects = [], routes = []; let disposedPolicy = false;
   try {
-    await apply({ on: () => () => {}, agents: { get() {}, list: () => [] }, agentPresets: { presetForSession() {}, inspectCompositions: () => [] }, workspaceRegistry: { get() {} }, sandboxPolicy: { resolve() {} }, llm: { resolveCallConfig() {} }, sessionController: { create() { throw new Error('must not create'); }, modelCatalog() {} }, effect: fn => { effects.push(fn()); }, sessions: { get: () => undefined }, connection: { createPeer: () => { throw new Error('must not bind on startup'); }, admit: () => ({ rejection: 401 }), fetch: { register: route => { routes.push(route); return () => {}; } } }, remoteAccess: { registerPolicy: () => () => { disposedPolicy = true; } }, typertGateway: { invoke: () => { throw new Error('must not send'); }, stream: () => { throw new Error('must not follow'); } } }, { jobsRoot: root, creationsRoot: join(root, 'creations') }, { pairRoot: join(root, 'pairs'), policyWriters: { setSandboxMode() {}, setApprovalPolicy() {}, createNativeExecutor() {} } });
+    await apply({ on: () => () => {}, sessionProjections: { register: async () => ({ stateOf: () => false }) }, tools: { guard() {} }, agents: { get() {}, list: () => [] }, agentPresets: { presetForSession() {}, inspectCompositions: () => [] }, workspaceRegistry: { get() {} }, sandboxPolicy: { resolve() {} }, llm: { resolveCallConfig() {} }, sessionController: { create() { throw new Error('must not create'); } }, modelController: { catalog() {} }, effect: fn => { effects.push(fn()); }, sessions: { get: () => undefined }, connection: { createPeer: () => { throw new Error('must not bind on startup'); }, admit: () => ({ rejection: 401 }), fetch: { register: route => { routes.push(route); return () => {}; } } }, remoteAccess: { registerPolicy: () => () => { disposedPolicy = true; } }, typertGateway: { invoke: () => { throw new Error('must not send'); }, stream: () => { throw new Error('must not follow'); } } }, { jobsRoot: root, creationsRoot: join(root, 'creations') }, { pairRoot: join(root, 'pairs'), policyWriters: { setSandboxMode() {}, setApprovalPolicy() {}, createNativeRoot() {} } });
     assert.equal(routes.length, 7); assert.ok(routes.every(r => r.path.startsWith('/api/desktop-collaboration-owner/')));
     assert.ok((await readdir(root)).includes('jobs.lock'));
     for (const dispose of effects.reverse()) await dispose();
@@ -102,10 +137,8 @@ test('Host lifecycle registers v1 and v2 exact routes and releases isolated lock
 });
 
 test('Client registers owned localized current-session UI with no tool or credential display', async () => {
-  const source = await readFile(new URL('./client.js', import.meta.url), 'utf8');
-  let registered;
-  vm.runInNewContext(source, { window: { __ModuleLoader__: { load: v => { registered = v; } } } });
-  const plugin = registered.factory(name => { assert.equal(name, 'react'); return { createElement(type, props) { return { type, props }; } }; });
+  const source = await readFile(new URL('./client-entry.js', import.meta.url), 'utf8');
+  const plugin = createPairingClient({ createElement(type, props) { return { type, props }; } });
   const { en, zh } = plugin.testing.locales; assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
   const effects = []; let params, component;
   plugin.apply({ effect: fn => { effects.push(fn()); }, locale: { bind: () => k => k, register: () => () => {} }, sidebarRightTabs: { register: def => { assert.equal(def.kind, 'desktop-collaboration-pairing'); return () => {}; } }, slots: { inject: (_name, fn) => fn(), register: (def, body) => { params = def.inject('session-fixture'); component = body; return () => {}; } }, connection: { rpc: {} } });

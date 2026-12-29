@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { bridgeError } from './grants.mjs';
+import { bridgeError } from './grants.mjs?bridge-cdx1';
 
 /**
  * Existing-Host adapter, NOT a second SDK Host and NOT a complete DSH job system.
@@ -7,7 +7,7 @@ import { bridgeError } from './grants.mjs';
  * as agent tools or external HTTP actions. The UI's authenticated RPC Peer is the
  * authority for bind; a client-supplied owner boolean is never accepted here.
  *
- * Verified installed @deepseek-ai packages 0.2.2-rc.5 source references:
+ * Verified installed @deepseek-ai packages 0.3.0-rc.1 source references:
  * dsh-client-connection/src/rpc.ts:242-247 createPeer({principal,interactions}).
  * dsh-typert-protocol/src/types.ts:450-477 principal is credential-free JSON.
  * dsh-api-remote-access/src/types.ts:28-66,89-103 role/binding/policy signatures.
@@ -30,6 +30,28 @@ import { bridgeError } from './grants.mjs';
  * TypeScript users must declare PrincipalMap['collab-bridge']; JS needs no SDK.
  */
 export const PRINCIPAL_KIND = 'collab-bridge';
+// Only a committed input (not a queued request or an active grant) marks the
+// current turn. The Host reconstructs this bit even if loaded mid-turn. Never
+// edit a shared preset/tool registry or consult mutable pairing state here.
+export async function registerCodexGuard(ctx, stateSchema) {
+  const turns = await ctx.sessionProjections.register({
+    key: 'desktop-collaboration-bridge/codex-turn', stateSchema, stateVersion: 1,
+    init: () => false,
+    apply(marked, event) {
+      if (event.type === 'turn/start' || event.type === 'turn/end') return false;
+      if (event.type !== 'user/message') return marked;
+      const principal = event.data.source?.principal;
+      return marked || (principal?.kind === PRINCIPAL_KIND && principal.clientId === 'codex');
+    },
+  });
+  // Both registrations belong to this plugin's Cordis fiber. A global guard
+  // sees existing Agents too; check the executing Agent's own session only.
+  ctx.tools.guard(exec => {
+    if (exec.name !== 'subagent_codex' && !(exec.arguments?.backend === 'codex' &&
+      ['external_session', 'external_subagent_send'].includes(exec.name))) return;
+    if (exec.agent?.session && turns.stateOf(exec.agent.session)) return 'A Codex desktop request cannot delegate back to Codex during this turn.';
+  });
+}
 const ROLE = Object.freeze({ name: 'collab-bound-session', resource: 'session', actions: Object.freeze(['session/prompt', 'session/follow']) });
 const hash = value => createHash('sha256').update(value).digest('hex');
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -109,7 +131,7 @@ export function createDesktopAdapter({ ctx, grants, clock = Date.now, setTimer =
     /** Host-only derivation, never a wire action. Registry owns the verified creation. */
     bindCreated(parentId, childHandle) {
       const parent = grants.lookup(parentId), child = grants.lookupChild?.(childHandle, parentId);
-      if (parent?.kind !== 'workspace-create' || child?.kind !== 'created-session' || child.parentGrantId !== parent.grantId || child.hostInstanceId !== parent.hostInstanceId) throw bridgeError('GRANT_SCOPE_MISMATCH', 'No verified child creation grant.');
+      if (parent?.kind !== 'workspace-create' || child?.kind !== 'created-session' || child.parentGrantId !== parent.grantId || child.hostInstanceId !== parent.hostInstanceId || child.clientId !== parent.clientId) throw bridgeError('GRANT_SCOPE_MISMATCH', 'No verified child creation grant.');
       return bindVerified(child.grantId);
     },
     /** The only external adapter method. No raw follow or generic Gateway dispatch. */

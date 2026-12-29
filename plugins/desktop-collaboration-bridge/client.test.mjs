@@ -1,17 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import vm from 'node:vm';
+import { createPairingClient } from './client-entry.js';
 import { readFile } from 'node:fs/promises';
-const source = await readFile(new URL('./client.js', import.meta.url), 'utf8');
-// Capture exported pure helpers only; no React/DOM renderer or browser emulation.
-function load() {
-  let bundle;
-  vm.runInNewContext(source, { window: { __ModuleLoader__: { load: value => { bundle = value; } } }, AbortController });
-  return bundle.factory(name => { assert.equal(name, 'react'); return {}; });
-}
-const api = load().testing;
+const source = await readFile(new URL('./client-entry.js', import.meta.url), 'utf8');
+const api = createPairingClient({}).testing;
 const plain = value => JSON.parse(JSON.stringify(value));
-const options = { protocolVersion: 2, modelScope: 'catalog-efforts-v2', workspace: { id: 'workspace-fixture', path: 'C:\\fixture' }, presets: [{ id: 'developer', label: 'Developer' }], models: [{ provider: 'provider-a', model: 'model-a', label: 'Model A', reasoningEfforts: ['low', 'high'] }, { provider: 'provider-b', model: 'model-b', label: 'Model B', reasoningEfforts: [] }], tools: [{ name: 'read', label: 'Read files' }, { name: 'edit', label: 'Edit files' }] };
+const options = { protocolVersion: 2, modelScope: 'catalog-efforts-v3', optionsSnapshot: 'x'.repeat(43), workspace: { id: 'workspace-fixture', path: 'C:\\fixture' },
+  presets: [{ id: 'developer', label: 'Developer', tools: [{ name: 'read', label: 'Read files' }, { name: 'edit', label: 'Edit files' }] }, { id: 'minimal', label: 'Minimal', tools: [{ name: 'pwsh', label: 'PowerShell' }] }],
+  models: [{ provider: 'provider-a', model: 'model-a', label: 'Model A', reasoningEfforts: ['low', 'high'] }, { provider: 'provider-b', model: 'model-b', label: 'Model B', reasoningEfforts: [] }] };
 function valid() { return { ...api.blankCreation(), preset: 'developer', allowedModels: [{ provider: 'provider-a', model: 'model-a' }], defaultKey: api.routeKey(options.models[0]), defaultEffort: 'low', toolAllowlist: ['read'], confirmed: true }; }
 
 test('preset help explains actual roles without granting or autofilling permissions', () => {
@@ -24,7 +20,7 @@ test('preset help explains actual roles without granting or autofilling permissi
   const changed = api.creationEdit(form, { preset: 'standard' });
   assert.deepEqual(plain(changed.allowedModels), []); assert.deepEqual(plain(changed.toolAllowlist), []);
   assert.equal(changed.defaultKey, ''); assert.equal(changed.confirmed, false);
-  assert.match(t('presetSelectedHint'), /下方配置不会自动改变/);
+  assert.match(t('presetSelectedHint'), /切换预设会清空工具选择/);
   assert.match(t('workspaceHint'), /重新读取选项不会切换工作区/);
 });
 test('v2 never preselects model/preset/tools or grants consent', () => {
@@ -38,10 +34,67 @@ test('every configuration change invalidates prior confirmation', () => {
   for (const key of ['preset', 'allowedModels', 'defaultKey', 'defaultEffort', 'sandbox', 'approval', 'toolAllowlist', 'maxSessions', 'maxConcurrent', 'minutes']) assert.equal(api.creationEdit(form, { [key]: form[key] }).confirmed, false, key);
   assert.equal(form.confirmed, true, 'input is not mutated');
 });
+test('each mode shows client names, clears consent on change and revokes by the recorded client', () => {
+  assert.equal(api.locales.en.client, 'Authorized client'); assert.equal(api.locales.zh.client, '授权对象');
+  assert.equal(api.clientName('codex'), 'Codex'); assert.equal(api.clientName('antigravity'), 'Antigravity');
+  const changed = api.creationEdit(valid(), { clientId: 'codex' });
+  assert.equal(changed.confirmed, false);
+  assert.throws(() => api.creationPayload('s', changed, options));
+  assert.equal(api.creationPayload('s', { ...changed, confirmed: true }, options).clientId, 'codex');
+  for (const clientId of ['Codex', 'other', null, undefined, ['codex'], 'constructor']) {
+    assert.throws(() => api.creationPayload('s', { ...valid(), clientId }, options));
+  }
+  assert.match(source, /setClientId\(id\); setConfirmed\(false\)/);
+  assert.match(source, /perform\('issue', \{ clientId, confirmed: true/);
+  assert.match(source, /form\.clientId, busy, clientId => edit\(\{ clientId \}\)/);
+  assert.match(source, /summaryRow\(t\('client'\), clientName\(form\.clientId\)\)/);
+  for (const key of ['pair', 'grant']) {
+    assert.ok(source.includes(`clientName(${key}.clientId)`));
+    assert.ok(source.includes(`pairingId: ${key}.pairingId, clientId: ${key}.clientId`));
+  }
+});
+test('status refresh cannot show stale job details under another client or an empty selection', () => {
+  const detail = { events: { jobId: 'ag-job' }, result: { jobId: 'ag-job' } };
+  assert.equal(api.selectedDetail(detail, 'ag-job'), detail);
+  for (const selection of ['codex-job', '', undefined]) assert.equal(api.selectedDetail(detail, selection), null);
+  assert.equal(api.selectedDetail({ ...detail, events: { jobId: 'codex-job' } }, 'codex-job'), null);
+  assert.match(source, /setForm\(\{ \.\.\.blankCreation\(\), clientId \}\)/);
+  assert.match(api.locales.en.createIntro, /queue text tasks.*public events and results/);
+  assert.match(api.locales.zh.createIntro, /发送文本任务.*公开事件和结果/);
+});
+test('preset changes clear tools and consent; validation uses only the target tool list', () => {
+  const form = valid(), changed = api.creationEdit(form, { preset: 'minimal' });
+  assert.deepEqual(plain(changed.toolAllowlist), []); assert.equal(changed.confirmed, false);
+  assert.equal(changed.defaultKey, form.defaultKey);
+  assert.throws(() => api.creationPayload('s', { ...form, preset: 'minimal' }, options));
+  assert.doesNotThrow(() => api.creationPayload('s', { ...changed, toolAllowlist: ['pwsh'], confirmed: true }, options));
+  for (const tools of [undefined, [], [null], [{ name: 'read', label: 'R' }, { name: 'read', label: 'R' }]]) {
+    assert.equal(api.validateOptions({ ...options, presets: [{ ...options.presets[0], tools }], tools: options.presets[0].tools }), null);
+  }
+  assert.match(source, /preset\?\.tools.map\(tool/);
+});
+test('stale and empty-preset forms block authorization but keep record controls and explicit recovery', () => {
+  const empty = { ...options, presets: [] };
+  assert.equal(api.optionsBlocker(options, false), null);
+  assert.equal(api.optionsBlocker(null, true), 'staleOptions');
+  assert.equal(api.optionsBlocker(empty, false), 'noPresetTools');
+  assert.deepEqual(plain(api.creationErrors(valid(), empty)), ['noPresetTools']);
+  assert.throws(() => api.creationPayload('s', valid(), empty));
+  assert.match(api.locales.zh.staleOptions, /未授权.*重新读取.*重新选择.*再次确认/);
+  assert.match(api.locales.zh.noPresetTools, /检查预设与工具配置.*重新读取.*撤销/);
+  const panel = source.slice(source.indexOf('function CreationPanel('), source.indexOf('function ModePanel('));
+  assert.match(panel, /if \(stale\) staleHint.current\?\.focus\(\)/);
+  assert.match(panel, /tabIndex: -1, ref: staleHint/);
+  assert.match(panel, /'desktop-pairing\/confirmation_required'[\s\S]+setStale\(true\); setOptions\(null\)/);
+  assert.equal(panel.match(/setStale\(false\)/g).length, 1, 'only explicit reload dismisses stale notice');
+  assert.match(panel, /!blocker && h\('form'/);
+  assert.match(panel, /disabled: busy, onClick: \(\) => request\('status'\)/);
+  assert.match(panel, /disabled: busy, onClick: \(\) => request\('revoke'/);
+});
 test('creation payload excludes workspace paths and separates route scope from starting effort', () => {
   const form = valid(); form.defaultEffort = 'high';
   const payload = api.creationPayload('source-session', form, options);
-  assert.deepEqual(plain(payload), { sessionId: 'source-session', confirmed: true, preset: 'developer', modelScope: 'catalog-efforts-v2', allowedModels: [{ provider: 'provider-a', model: 'model-a' }], defaultModel: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' }, sandbox: 'workspace-write', approval: 'never', toolAllowlist: ['read'], maxSessions: 1, maxConcurrent: 1, expiresInMs: 3600000 });
+  assert.deepEqual(plain(payload), { sessionId: 'source-session', clientId: 'antigravity', confirmed: true, preset: 'developer', modelScope: 'catalog-efforts-v3', optionsSnapshot: options.optionsSnapshot, allowedModels: [{ provider: 'provider-a', model: 'model-a' }], defaultModel: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' }, sandbox: 'workspace-write', approval: 'never', toolAllowlist: ['read'], maxSessions: 1, maxConcurrent: 1, expiresInMs: 3600000 });
   assert.equal('cwd' in payload, false); assert.equal('workspace' in payload, false); assert.equal('token' in payload, false);
   assert.throws(() => api.creationPayload('source-session', { ...valid(), defaultEffort: '' }, options));
 });
@@ -79,7 +132,10 @@ test('every non-off snapshot effort is allowed independently from the explicit d
   assert.doesNotThrow(() => api.creationPayload('s', { ...unsupported, defaultEffort: '' }, catalog));
 });
 test('capability absence fails closed on both options and payload, without legacy fallback', () => {
-  for (const modelScope of [undefined, null, '', 'exact-tuples', 'catalog-efforts-v1', 'catalog-efforts-v3']) {
+  for (const optionsSnapshot of [null, '', undefined, 'malformed', 'x'.repeat(44)]) {
+    assert.throws(() => api.creationPayload('s', valid(), { ...options, optionsSnapshot }));
+  }
+  for (const modelScope of [undefined, null, '', 'exact-tuples', 'catalog-efforts-v1', 'catalog-efforts-v2', 'catalog-efforts-v4']) {
     const catalog = { ...options, modelScope };
     assert.equal(api.validateOptions(catalog), null);
     assert.deepEqual(plain(api.creationErrors(valid(), catalog)), ['unavailableOptions']);

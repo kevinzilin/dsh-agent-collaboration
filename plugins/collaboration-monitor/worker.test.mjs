@@ -12,7 +12,7 @@ import { LIMITS, decoder } from './worker-protocol.mjs';
 import { createHandler, apply } from './index.js';
 
 const owner = { principal: { kind: 'owner' } };
-const roots = { root: join(tmpdir(), 'monitor-unused-core'), desktopJobsRoot: join(tmpdir(), 'monitor-unused-desktop') };
+const roots = { root: join(tmpdir(), 'monitor-unused-core') };
 const limits = { ...LIMITS, requestMs: 200, stopMs: 10, killMs: 200 };
 function fakeProcess() {
   const child = new EventEmitter(), writes = [];
@@ -33,7 +33,7 @@ test('fresh worker imports updated transitive store schema while same-process ca
   await mkdir(plugin, { recursive: true });
   await writeFile(join(base, 'package.json'), '{"type":"module"}');
   for (const name of ['index.js', 'worker.mjs', 'worker-client.mjs', 'worker-api.mjs', 'worker-protocol.mjs']) await cp(new URL(`./${name}`, import.meta.url), join(plugin, name));
-  for (const name of ['collab-core', 'collab-monitor-reader']) await cp(new URL(`../../integrations/${name}`, import.meta.url), join(base, 'integrations', name), { recursive: true });
+  await cp(new URL('../../integrations/collab-core', import.meta.url), join(base, 'integrations', 'collab-core'), { recursive: true });
   const storePath = join(base, 'integrations', 'collab-core', 'store.mjs');
   const freshStore = await readFile(storePath, 'utf8');
   // Simulate the old allowlist independently of newer optional job fields.
@@ -42,8 +42,8 @@ test('fresh worker imports updated transitive store schema while same-process ca
   await writeFile(storePath, oldStore);
   const { createCollaborationReader } = await import(pathToFileURL(join(base, 'integrations', 'collab-core', 'index.mjs')));
   await writeFile(storePath, freshStore);
-  const core = join(base, 'data', 'core'), desktop = join(base, 'data', 'desktop');
-  await mkdir(join(core, 'jobs'), { recursive: true }); await mkdir(desktop, { recursive: true });
+  const core = join(base, 'data', 'core');
+  await mkdir(join(core, 'jobs'), { recursive: true });
   const originals = new Map();
   const text = 'public fixture '.repeat(5000);
   for (let n = 1; n <= 8; n++) {
@@ -53,26 +53,22 @@ test('fresh worker imports updated transitive store schema while same-process ca
     const path = join(core, 'jobs', `${jobId}.jsonl`), bytes = JSON.stringify({ schemaVersion: 1, job, events: [event], result: { answer: text, limitations: ['private omitted fixture'], warnings: ['private omitted fixture'], truncated: true } }) + '\n';
     await writeFile(path, bytes); originals.set(path, bytes);
   }
-  for (let n = 1; n <= 3; n++) {
-    const jobId = `djob-${uuid(n)}`;
-    const job = { schemaVersion: 1, jobId, grantId: 'grant-fixture', hostInstanceId: 'host-fixture', sessionId: 'session-fixture', clientId: 'antigravity', requestId: `req-d-${n}`, nativeRequestId: `collab-${'b'.repeat(64)}`, payloadHash: 'c'.repeat(64), state: 'completed', version: 1, createdAt: '2026-12-11T00:00:00.000Z', updatedAt: '2026-12-11T00:00:00.000Z', accepted: true, events: [], nextSeq: 0, baseSeq: 0, snapshotVersion: 0, gap: false, attribution: null, cursor: 0 };
-    const path = join(desktop, `${jobId}.json`), bytes = JSON.stringify(job); await writeFile(path, bytes); originals.set(path, bytes);
-  }
   const stale = await createCollaborationReader({ root: core }).list();
   assert.equal(stale.jobs.length, 0); assert.equal(stale.partial, true); assert.equal(stale.unavailableCount, 8);
   const { createMonitorWorker: freshWorker } = await import(pathToFileURL(join(plugin, 'worker-client.mjs')));
   let child, spawns = 0, didClose = false;
-  const worker = freshWorker({ root: core, desktopJobsRoot: desktop }, { spawnWorker(...args) { spawns++; child = spawn(...args); child.once('close', () => { didClose = true; }); return child; } });
+  const worker = freshWorker({ root: core }, { spawnWorker(...args) { spawns++; child = spawn(...args); child.once('close', () => { didClose = true; }); return child; } });
   t.after(() => worker.dispose());
   assert.equal(spawns, 0);
   const handler = createHandler(worker);
   assert.equal((await handler('list', {}, null, { principal: { kind: 'external' } })).error.code, 'monitor/forbidden');
   assert.equal((await handler('send', {}, null, owner)).ok, false); assert.equal(spawns, 0);
   const listing = await handler('list', {}, null, owner);
-  assert.equal(listing.ok, true); assert.equal(listing.value.jobs.length, 11); assert.equal(listing.value.partial, false);
+  assert.equal(listing.ok, true); assert.equal(listing.value.jobs.length, 8); assert.ok(!listing.value.partial);
   assert.equal(listing.value.jobs.filter(j => j.backend === 'codex').length, 8);
-  assert.equal(listing.value.jobs.filter(j => j.transport === 'desktop-bridge').length, 3);
   assert.equal(listing.value.jobs.find(j => j.backend === 'codex').sourceBackend, 'dsh');
+  assert.deepEqual(await handler('list', { projectsOnly: true }, null, owner), { ok: true, value: { projects: [base] } });
+  assert.equal((await handler('list', { projectsOnly: true, limit: 1 }, null, owner)).error.code, 'monitor/invalid-input');
   const jobId = `job-${uuid(1)}`;
   const page = await handler('events', { jobId }, null, owner);
   assert.equal(page.value.events[0].payload.text.length, 8192); assert.equal(page.value.events[0].payload.previewTruncated, true);
@@ -85,8 +81,6 @@ test('fresh worker imports updated transitive store schema while same-process ca
   let answer = ''; offset = 0;
   for (;;) { const result = await handler('result', { jobId, offset }, null, owner); assert.equal(result.ok, true); assert.equal(result.value.available, true); assert.equal(result.value.sourceTruncated, true); assert.doesNotMatch(JSON.stringify(result), /private omitted/); answer += result.value.text; offset = result.value.nextOffset; if (!result.value.hasMore) break; }
   assert.equal(answer, text);
-  const unsupported = await handler('result', { jobId: `djob-${uuid(1)}` }, null, owner);
-  assert.equal(unsupported.ok, true); assert.equal(unsupported.value.available, false); assert.equal(unsupported.value.reason, 'unsupported'); assert.equal(unsupported.value.state, 'completed');
   for (const [path, bytes] of originals) assert.equal(await readFile(path, 'utf8'), bytes);
   await worker.dispose(); assert.equal(didClose, true);
   assert.equal((await worker.request('list', {})).error.code, 'monitor/worker-closed');
@@ -160,7 +154,7 @@ test('oversized UTF-8 init roots are rejected before spawning any process', () =
   let spawns = 0;
   const root = join(tmpdir(), '界'.repeat(6000));
   assert.ok(root.length < 8192);
-  assert.throws(() => createMonitorWorker({ root, desktopJobsRoot: root }, { spawnWorker() { spawns++; throw new Error('must not spawn'); } }), { code: 'WORKER_LIMIT' });
+  assert.throws(() => createMonitorWorker({ root }, { limits: { ...LIMITS, initBytes: 16000 }, spawnWorker() { spawns++; throw new Error('must not spawn'); } }), { code: 'WORKER_LIMIT' });
   assert.equal(spawns, 0);
 });
 
@@ -183,7 +177,7 @@ test('post-spawn setup errors cannot synthesize a close acknowledgment', async (
 
 test('Host effect disposal closes the actual worker before resolving', async t => {
   const root = await temp(t), disposers = [], routes = [];
-  apply({ effect(fn) { disposers.push(fn()); }, connection: { fetch: { register(route) { routes.push(route); return () => {}; } } } }, { root: join(root, 'core'), desktopJobsRoot: join(root, 'desktop') });
+  apply({ effect(fn) { disposers.push(fn()); }, connection: { fetch: { register(route) { routes.push(route); return () => {}; } } } }, { root: join(root, 'core') });
   const response = await routes[0].fetch(new Request('http://localhost/api/collaboration-monitor/list', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'fixture', method: 'collaboration-monitor/list', payload: {} }) }));
   assert.equal((await response.json()).result.ok, true);
   await Promise.all(disposers.reverse().map(dispose => dispose()));

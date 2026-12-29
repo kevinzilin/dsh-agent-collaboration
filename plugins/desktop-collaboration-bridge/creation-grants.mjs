@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { bridgeError } from './grants.mjs';
+import { bridgeError } from './grants.mjs?bridge-cdx1';
+import { isDesktopClient } from './protocol.mjs?bridge-cdx1';
 
 /** V2 registry, separate from v1. issue(actualOwnerPeer,input) returns {token,...parent}.
  * authorize(token,{hostInstanceId,clientId,action}) returns a credential-free parent.
@@ -31,19 +32,42 @@ export function validCreationParent(g) {
 }
 export function createCreationGrants({ hostInstanceId = randomUUID(), clock = Date.now } = {}) {
   if (!id(hostInstanceId)) fail('INVALID_GRANT');
-  const parents = new Map(), children = new Map(), tokens = new Map(), listeners = new Set();
+  const parents = new Map(), children = new Map(), tokens = new Map(), listeners = new Set(), timers = new Map();
   const owner = peer => { if (peer?.principal?.kind !== 'owner' || peer.signal?.aborted) fail('OWNER_REQUIRED'); };
-  const parent = grantId => { const g = parents.get(grantId); return g && g.expiresAt > clock() ? g : null; };
-  const liveChild = grantId => { const g = children.get(grantId); return g && parent(g.parentGrantId) && g.expiresAt > clock() ? g : null; };
-  const retire = grantId => { const found = parents.delete(grantId); for (const [key, value] of tokens) if (value === grantId) tokens.delete(key); for (const [key, g] of children) if (g.parentGrantId === grantId) children.delete(key); for (const fn of listeners) { try { fn(grantId); } catch {} } return { revoked: found }; };
+  function notify(grantId) { for (const fn of listeners) { try { fn(grantId); } catch {} } }
+  function retire(grantId) {
+    if (!parents.delete(grantId)) return { revoked: false };
+    clearTimeout(timers.get(grantId)); timers.delete(grantId);
+    for (const [key, value] of tokens) if (value === grantId) tokens.delete(key);
+    for (const [key, g] of children) if (g.parentGrantId === grantId) children.delete(key);
+    notify(grantId);
+    return { revoked: true };
+  }
+  function parent(grantId, now = clock()) {
+    const g = parents.get(grantId);
+    if (g && g.expiresAt > now) return g;
+    if (g) retire(grantId);
+    return null;
+  }
+  const liveChild = grantId => { const g = children.get(grantId); return g && parent(g.parentGrantId) ? g : null; };
+  // Timers clean idle bindings and pairing files. Synchronous checks remain
+  // authoritative even when the event loop was busy or the clock jumped.
+  function schedule(grantId) {
+    const now = clock(), g = parent(grantId, now);
+    if (g) timers.set(grantId, setTimeout(() => schedule(grantId), g.expiresAt - now).unref());
+  }
+  function sweep(now) { for (const key of parents.keys()) parent(key, now); }
   return {
     hostInstanceId,
     issue(peer, input) {
       owner(peer);
       if (!exact(input, ['confirmed', 'ownerSessionId', 'workspaceId', 'workspacePath', 'agentPreset', 'models', 'defaultModel', 'sandboxMode', 'approvalPolicy', 'allowedTools', 'expiresInMs', 'maxSessions', 'maxConcurrent', 'clientId']) || input.confirmed !== true) fail('INVALID_GRANT');
-      const ttl = input.expiresInMs;
+      // Restrict new grants, not the historical ledger validator: inactive
+      // records must remain readable so their fail-closed guards can load.
+      if (Object.hasOwn(input, 'clientId') && !isDesktopClient(input.clientId)) fail('INVALID_GRANT');
+      const ttl = input.expiresInMs, now = clock();
+      sweep(now);
       if (!Number.isSafeInteger(ttl) || ttl < 60000 || ttl > 3600000 || parents.size >= 100) fail('INVALID_GRANT');
-      const now = clock();
       const g = { schemaVersion: 2, kind: 'workspace-create', grantId: randomUUID(), hostInstanceId, clientId: input.clientId ?? 'antigravity', ownerSessionId: input.ownerSessionId, workspaceId: input.workspaceId, workspacePath: input.workspacePath, agentPreset: input.agentPreset, models: input.models, defaultModel: input.defaultModel, sandboxMode: input.sandboxMode, approvalPolicy: input.approvalPolicy, allowedTools: input.allowedTools, maxSessions: input.maxSessions, maxConcurrent: input.maxConcurrent, actions: [...CREATION_ACTIONS], createdAt: now, expiresAt: now + ttl };
       if (!validCreationParent(g)) fail('INVALID_GRANT');
       g.models = g.models.map(normalizeModel); g.defaultModel = normalizeModel(g.defaultModel);
@@ -51,6 +75,7 @@ export function createCreationGrants({ hostInstanceId = randomUUID(), clock = Da
       // issues only, without changing validation of historical stored grants.
       if (Buffer.byteLength(JSON.stringify(g)) > 96 * 1024) fail('INVALID_GRANT');
       const token = randomBytes(32).toString('base64url'); parents.set(g.grantId, copy(g)); tokens.set(digest(token), g.grantId);
+      schedule(g.grantId);
       return { ...copy(g), token };
     },
     authorize(token, { hostInstanceId: target, clientId, action } = {}) {
@@ -62,19 +87,25 @@ export function createCreationGrants({ hostInstanceId = randomUUID(), clock = Da
     lookup(grantId) { const g = parent(grantId) ?? liveChild(grantId); return g ? copy(g) : null; },
     lookupChild(handle, parentId) { const g = liveChild(handle); if (!g || g.parentGrantId !== parentId) fail('GRANT_SCOPE_MISMATCH'); return copy(g); },
     derive(parentId, { creationId, sessionId } = {}) {
-      const p = parent(parentId);
+      const now = clock(); sweep(now);
+      const p = parent(parentId, now);
       if (!p || !id(creationId) || !id(sessionId)) fail('UNAUTHORIZED');
       const existing = [...children.values()].find(g => g.parentGrantId === parentId && g.creationId === creationId);
       if (existing) { if (existing.sessionId !== sessionId) fail('REQUEST_CONFLICT'); return copy(existing); }
       if ([...children.values()].some(g => g.sessionId === sessionId) || [...children.values()].filter(g => g.parentGrantId === parentId).length >= p.maxSessions) fail('GRANT_SCOPE_MISMATCH');
-      const g = { schemaVersion: 2, kind: 'created-session', grantId: `child-${randomUUID()}`, parentGrantId: parentId, creationId, hostInstanceId, sessionId, clientId: p.clientId, actions: [...CHILD_ACTIONS], createdAt: clock(), expiresAt: p.expiresAt };
+      const g = { schemaVersion: 2, kind: 'created-session', grantId: `child-${randomUUID()}`, parentGrantId: parentId, creationId, hostInstanceId, sessionId, clientId: p.clientId, actions: [...CHILD_ACTIONS], createdAt: now, expiresAt: p.expiresAt };
       children.set(g.grantId, g); return copy(g);
     },
-    list(peer) { owner(peer); return [...parents.values()].filter(g => parent(g.grantId)).map(copy); },
+    list(peer) { owner(peer); sweep(clock()); return [...parents.values()].map(copy); },
     revoke(peer, grantId) { owner(peer); return retire(grantId); },
     // HOST-ONLY cleanup after failed pairing persistence/owner disconnect.
     retire(grantId) { return retire(grantId); },
     onRevoke(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    clear() { const ids = [...parents.keys()]; parents.clear(); children.clear(); tokens.clear(); for (const grantId of ids) for (const fn of listeners) { try { fn(grantId); } catch {} } },
+    clear() {
+      const ids = [...parents.keys()];
+      for (const timer of timers.values()) clearTimeout(timer);
+      parents.clear(); children.clear(); tokens.clear(); timers.clear();
+      for (const grantId of ids) notify(grantId);
+    },
   };
 }

@@ -38,6 +38,22 @@ for (const [delivery, error] of [
   });
 }
 
+test('unknown status preserves a supplied failure code without inventing one for an absent error', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'collab-unknown-status-'));
+  const service = createCollaborationService({ root, execute: async ({ session }) => ({
+    status: 'unknown', ...(session === 'coded' && { error: { code: 'TURN_FAILED', message: 'PRIVATE' } }),
+  }) });
+  t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }); });
+  for (const session of ['coded', 'uncoded']) {
+    const request = { backend: 'codex', cwd: root, session, requestId: 'first', prompt: 'fixture' };
+    const { jobId } = await service.send(request);
+    const { job } = await service.wait(jobId, 3000);
+    assert.equal(job.state, 'unknown');
+    assert.equal(job.observationDetails.failureCode, session === 'coded' ? 'TURN_FAILED' : undefined);
+    await assert.rejects(service.send({ ...request, requestId: 'next' }), { code: 'CHANNEL_BUSY' });
+  }
+});
+
 test('first-turn correction remains informational without hiding unrelated observations', async t => {
   const root = await mkdtemp(join(tmpdir(), 'collab-correction-'));
   const service = createCollaborationService({ root, execute: async input => ({

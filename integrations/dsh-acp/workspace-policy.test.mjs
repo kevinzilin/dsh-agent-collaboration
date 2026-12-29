@@ -35,3 +35,20 @@ test('no implicit dynamic scope or injected workspace policy fields', () => {
     assert.throws(() => validateWorkspacePolicy({ schemaVersion: 2, workspacePolicy }), { code: 'DSH_ACP_CONFIG_INVALID' });
   }
 });
+
+test('transient directory I/O failure blocks access without declaring the project nonexistent', async t => {
+  const { default: fs } = await import('node:fs/promises');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const method = t.mock.method(fs,'realpath',async () => { throw Object.assign(new Error('sensitive path'), {code:'EIO'}); });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(canonicalDirectory(tmpdir()), error => {
+      assert.equal(error.code, 'DSH_ACP_WORKSPACE_UNAVAILABLE');
+      assert.doesNotMatch(error.message, /sensitive path/);
+      return true;
+    });
+  } finally {
+    method.mock.restore();
+    syncBuiltinESMExports();
+  }
+});

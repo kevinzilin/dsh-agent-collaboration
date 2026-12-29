@@ -4,17 +4,21 @@
 
 这是源码发布，不附带作者的生产策略、供应商地址、凭据引用或运行记录。首次使用必须按下文自行确认授权范围并配置模型。
 
-- 当前会话：在 Antigravity 用自然语言要求修改模型/强度/权限，Agent 在原会话空闲时配置，不丢历史。
-- 新会话默认值：操作者本地策略的 `defaultSelection`、`defaultPermissionMode`；可选范围是 `allowedSelections`、`permissionModes`。修改策略后需重连，旧会话不会被静默迁移到新策略。
-- 可选供应商扩展：`runtime.providerPatch:{path,sha256}` 可绑定经过校验的非秘密 JSON 声明。当前校验器只接受 `llm-pi-ai` 的 `sub` 路由；不接受凭据值、headers或任意插件。认证仅通过本机已有 credential reference 解析。快照应放在仓库外，修改后重新核验 hash；不会自动同步桌面改动。
-- 运行入口：[MCP 服务](<../antigravity-codex-mcp/server.mjs>)。移动克隆目录前需同步 MCP 启动路径与本地策略中的路径。
+- 首轮与后续任务：在 Antigravity 或 Codex 指定模型、强度和权限，Agent 用 `delegate_to_dsh` 的 `model`、`reasoningEffort`、`permissionMode` 在发送前配置。省略时沿用已有值，新会话才使用默认值。只改配置、不发送任务时用 `dsh_session` 的 `configure`，会话须空闲，历史保留。
+- 从 `dsh_session` 的 `config` 读取 `allowedSelections`，使用完整的原生模型 ID。切到有强度选择器的模型时须同时传已授权且该模型公布的强度，包括明确支持的 `off`；只传强度则修改当前模型（新会话为默认模型）。不支持强度的模型不传强度。
+- 新会话默认模型使用策略的 `defaultSelection`。MCP 入口在原生允许时优先 `read-only`，不写回 `defaultPermissionMode`。桌面新增模型仍须满足 `allowedSelections`。项目授权详见[权限迁移](../../docs/project-access.md)。
+- 安装版模板选择 `"providerPatch": "desktop"`。由操作者在 v2 策略的 `runtime` 中启用，替换此前的固定文件引用。只读取 `DSH_HOME/profiles/desktop/cordis.patch.yml` 中直接声明的单个 `llm-pi-ai.config.providers`。需使用安装版自带的 YAML 解析器。不会启动桌面插件、调用模型或导出凭据。此模式适用于桌面层直接管理供应商的安装，不合成其他插件和动态表达式。使用全局共享层管理模型时省略 `providerPatch`，不要同时设置两个来源。
+- 使用原生凭据服务。仅允许 `sub` 引用 `SUB_API_KEY`、`strata-local` 引用 `STRATA_LOCAL_API_KEY`。只转发已声明且存在的专用变量，不接受明文密钥、headers 或启动控制变量。供应商与模型的 `compat` 仅允许 `supportsDeveloperRole` 和 `maxTokensField`。独立管理固定声明的环境仍可显式选择校验摘要的 `{path,sha256}`。
+- 两端 MCP 在创建 ACP 服务时载入配置。供应商配置改变后，存量服务会拒绝新派发；待任务空闲后重连 Codex 和 Antigravity 的协作 MCP。仅改界面设置无需重连。路由变化会阻止绑定旧地址的会话继续发送。保留原会话和锁，先核实旧任务与服务归属。不得自动改写身份、重放上下文或换会话再发。没有其他策略引用旧固定文件后才可移除它。
+- `node integrations/dsh-acp/desktop-provider-smoke.mjs` 使用临时目录和合成供应商配置，在安装版 ACP 上验证两次独立启动、只读权限、模型及推理强度，不提交提示词。认证失败只依赖相同会话本轮的原生结构化错误。未确认的执行仍需核对原任务。
+- 运行入口：[Antigravity MCP](<../antigravity-codex-mcp/server.mjs>)、[Codex MCP](<../codex-dsh-mcp/server.mjs>)。Codex 要求安装版 v2 策略，默认只读，至多允许获批的工作区写入。移动克隆目录前需同步 MCP 启动路径与本地策略中的路径。
 
 ## 不需要提前固定项目目录
 
 启用时只配置**授权规则和默认值**。之后每次任务都可以指定项目与权限：
 
 - **目录**：Antigravity 传入当前工作区的真实绝对路径，也可用你明确指定的目录。不能拿 MCP 启动目录代替。
-- **权限**：任务可选择已授权的 `read-only`（只读）或 `workspace-write`（工作区内修改）；完全访问需要另外明确授权。
+- **权限**：任务可选择已授权的 `read-only`（只读）或 `workspace-write`（还需单独的项目 `develop` 授权）；两个入站 MCP 均不支持 `full`。旧 v1 不能核验原生隔离，不再通过 MCP 执行生成。
 - **会话**：同项目继续原会话，切换项目使用对应项目的会话；空闲时可修改模型、强度和权限，不丢历史。正在运行或结果未知时不能修改。
 
 正常使用直接说：“使用 DSH 检查当前项目，只读”，或“继续刚才的任务，允许修改工作区”。工具参数由 Agent 管理。
@@ -57,12 +61,14 @@
 - `runtime.mode:"installed"` 自动定位已安装程序。默认使用 `DSH_HOME` 或用户目录下 `.dsh`；需要隔离时可选填 `runtime.dshHome`/`agentsHome`。
 - 认证由 DSH 自己读取，不复制认证文件。桌面 profile 专属模型配置不保证自动出现在 ACP profile 中，须以 ACP 实际目录为准。
 - 同进程扩展只通过本次启动的 `--patch` 加载，不安装到桌面 profile、不重载桌面桥接。
-- 当前适配核验的是 DSH `0.2.2-rc.5`，版本变化会拒绝静默沿用权限控制契约。
+- Windows 原生 ACP 启动时，协作服务按顺序核验系统安装的 PowerShell 7、Microsoft Store 的 PowerShell 别名和系统 Windows PowerShell。启动器通过子进程专用的 `DSH_ACP_PWSH_PATH` 将绝对路径传给 `pwsh-sandbox` 的 `pwshPath`，无需手工设置环境变量。项目工具的 `PATH` 保持原样。没有可信候选时返回 `DSH_ACP_LAUNCH_FAILED`，请检查系统安装或 Store 别名。
+- 更新启动器后，等在途任务完成，再重连发起端的协作 MCP。常驻进程可能保留旧启动逻辑。无需更改项目授权或重建会话。
+- 当前适配核验的是 DSH `0.3.0-rc.1`，但版本不作为硬门禁：实际运行版本记录在 `launch.runtimeVersion`，`expectedVersion` 不一致时只附加 `versionNote`。若权限控制契约真的不兼容，对应原生操作会返回明确的 `DSH_ACP_CONTROL_*` / 能力错误，由操作者决定是否修复，而不是被预先拒绝。
 
 ## 时间、变更与保留边界
 
 观察等待超时不会取消执行；`promptTimeoutMs:0` 默认不设总执行期限。整个 MCP 进程退出仍可能中断执行，因此应在任务结束后重连。
 
-策略文件由操作者管理，普通任务不能传入 argv、环境变量、策略路径或自行扩大授权。策略变化会阻止旧服务继续；已绑定旧策略的会话也不会仅靠重连自动放宽，需要明确核实处理，不能删记录或换标签绕过 unknown。
+策略文件由操作者管理，普通任务不能传入 argv、环境变量、策略路径或自行扩大授权。修改工作区规则、权限范围或默认权限、执行期限、MCP 白名单、启动身份、DSH 状态目录或已有供应商端点时，应更新 `policyRevision` 并核实旧会话。即使保留 revision，不同 `schemaVersion` 或与已记录安全摘要不符的策略也不能恢复或退休旧会话。旧记录没有分项摘要，升级时先核实原授权，同版本首次正常写入后补记摘要。不能删记录、清锁或换标签绕过 unknown。
 
 控制面实机脚本可验证创建、权限修改与回读、拒绝未授权完全访问、重启恢复及已有历史继续配置，默认不调用模型。个人实机证据不随源码发布。Windows私有管道使用overlapped解决读写阻塞；组件测试与权限回读不代替真实模型、文件沙箱和双端GUI验收。

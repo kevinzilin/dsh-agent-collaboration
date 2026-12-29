@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isDesktopClient } from './protocol.mjs?bridge-cdx1';
 const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(value);
 export function bridgeError(code, message) { return Object.assign(new Error(message), { code }); }
 const hash = token => createHash('sha256').update(token).digest('hex');
@@ -14,7 +15,7 @@ export function createGrantRegistry({ hostInstanceId = randomUUID(), clock = Dat
     issue(principal, input) {
       requireOwner(principal);
       if (!input || Object.keys(input).some(k => !['sessionId', 'clientId', 'expiresInMs', 'actions', 'confirmed'].includes(k))) throw bridgeError('INVALID_GRANT', 'Invalid grant fields.');
-      if (input.confirmed !== true || !id(input.sessionId) || !id(input.clientId)) throw bridgeError('INVALID_GRANT', 'Explicit owner confirmation, session and client identities are required.');
+      if (input.confirmed !== true || !id(input.sessionId) || !isDesktopClient(input.clientId)) throw bridgeError('INVALID_GRANT', 'Explicit owner confirmation, session and client identities are required.');
       const ttl = input.expiresInMs ?? 60 * 60 * 1000;
       if (!Number.isSafeInteger(ttl) || ttl < 60000 || ttl > 24 * 60 * 60 * 1000) throw bridgeError('INVALID_GRANT', 'Grant lifetime must be 1 minute to 24 hours.');
       const actions = input.actions ?? ['send', 'status', 'events', 'result'];

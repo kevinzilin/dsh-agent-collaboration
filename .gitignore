@@ -32,3 +32,6 @@ locks/
 # Optional local deployment overlay; reviewed templates remain tracked.
 *.local.json
 *.local.yml
+# Local migration backups contain machine-specific setup and diagnostics.
+.local-migration/
+.local-runtime/

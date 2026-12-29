@@ -3,12 +3,13 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { createCollaborationService } from '../../integrations/collab-core/index.mjs';
+import { authorizeFullApproval, authorizeWriteApproval, withReviewGuidance } from '../../integrations/collaboration-mcp-core/access.mjs';
 import { run, validate, assertNotAborted, withSessionLock, serializeError } from './runner.mjs';
 
 const unavailable = 'approve-all: only admission and job state are recorded; no monitored prompt, events, answer or new compatibility trace. A prior trace may be older.';
 const terminal = new Set(['completed', 'failed', 'cancelled', 'unknown']);
 const wireFields = new Set(['action', 'backend', 'cwd', 'session', 'requestId', 'prompt', 'permissions',
-  'autoEnsure', 'timeout', 'executionTimeout', 'executionConfig', 'stream']);
+  'autoEnsure', 'timeout', 'executionTimeout', 'executionConfig', 'sender', 'hostSessionId', 'stream']);
 const errorWith = (code, message) => Object.assign(new Error(message), { code });
 
 /** One activation per process. Raw runner results/errors remain in memory only;
@@ -28,7 +29,7 @@ export async function runCollaboration(a, deps = {}) {
   const sourceBackend = deps.sourceBackend ?? 'dsh';
   const metadataOnly = a.permissions === 'approve-all';
   if (metadataOnly && sourceBackend !== 'dsh') throw errorWith('INVALID_INPUT', 'Unrestricted approvals require the DSH activation route');
-  const { executionConfig, ...activation } = a;
+  const { executionConfig, sender, hostSessionId, ...activation } = a;
   let rawResult, rawError, operationError, response, invoked = false, job, cancellationWarning;
   let cancelWork = Promise.resolve();
   const local = new AbortController();
@@ -40,14 +41,21 @@ export async function runCollaboration(a, deps = {}) {
       invoked = true;
       // Execute the exact model choice admitted and hashed by the core.
       const args = { ...activation, ...input, signal: AbortSignal.any([signal, context.signal]),
-        onEvent: metadataOnly ? undefined : context.onEvent, onEvents: metadataOnly ? undefined : context.onEvents };
+        onEvent: metadataOnly ? undefined : context.onEvent, onEvents: metadataOnly ? undefined : context.onEvents,
+        onSelection: metadataOnly ? undefined : context.onSelection };
       if (metadataOnly !== (args.permissions === 'approve-all')) throw errorWith('INVALID_INPUT', 'Admission changed the approval policy');
       try {
         // A cancellation arriving during durable admission must not reach CLI,
         // even before the job receipt is available for its CAS cancel.
         assertNotAborted(a);
         assertNotAborted(args);
-        rawResult = await lock(args, () => execute(args));
+        rawResult = await lock(args, async () => {
+          if (metadataOnly) await (deps.authorizeFullApproval ?? authorizeFullApproval)(args.cwd, args.backend);
+          if (args.permissions === 'approve-writes') await authorizeWriteApproval(sourceBackend, args.backend, args.cwd, deps.projectAccess);
+          assertNotAborted(a);
+          assertNotAborted(args);
+          return execute(withReviewGuidance(args));
+        });
         return rawResult;
       } catch (error) { rawError = error; throw error; }
     },
@@ -76,7 +84,7 @@ export async function runCollaboration(a, deps = {}) {
       backend: a.backend, cwd: a.cwd, session: a.session, requestId: a.requestId,
       prompt: a.prompt, permissions: a.permissions ?? 'approve-reads', timeout: a.timeout ?? 180,
       ...(executionConfig === undefined ? {} : { executionConfig }),
-    });
+    }, { sender, hostSessionId });
     if (a.signal?.aborted) onAbort();
     // This worker owns execution, not an MCP response deadline. A caller's
     // observation timeout must never fall through finally and cancel the turn.
@@ -96,7 +104,9 @@ export async function runCollaboration(a, deps = {}) {
       rawError.details = { ...rawError.details, ...refs };
       throw rawError;
     }
-    if (invoked && rawResult !== undefined) {
+    // A successful protocol turn can still be a failed task. Use the same
+    // durable error for the first receipt and every observer/replay.
+    if (rawResult !== undefined && (current.state === 'completed' || (current.state === 'unknown' && rawResult?.ok === true))) {
       response = { ...rawResult, ...refs, ...(current.state === 'unknown' ? {
         monitorWarning: 'Public monitoring outcome is unknown; execution output alone does not establish a durable completed job.',
       } : {}) };
@@ -107,13 +117,19 @@ export async function runCollaboration(a, deps = {}) {
     const stored = await service.result(job.jobId);
     if (current.state === 'completed') {
       response = { ok: true, text: metadataOnly ? '' : stored.result?.answer ?? '', ...refs,
-        replayed: true, publicResultOnly: true, warnings: stored.result?.warnings ?? [],
-        limitations: stored.result?.limitations ?? [], ...(stored.result?.eventGap ? { eventGap: stored.result.eventGap } : {}) };
+         replayed: true, publicResultOnly: true, warnings: stored.result?.warnings ?? [],
+         limitations: stored.result?.limitations ?? [],
+         ...(stored.result?.workspaceHealth ? { workspaceHealth: stored.result.workspaceHealth } : {}),
+         ...(stored.result?.eventGap ? { eventGap: stored.result.eventGap } : {}) };
       return response;
     }
+    // The service projects causes by failure code and strips them for metadata-only jobs.
+    const causeCode = stored.result?.error?.details?.causeCode;
     const error = errorWith(current.state === 'cancelled' ? 'ABORTED' : stored.result?.error?.code ?? 'JOB_OUTCOME_UNCONFIRMED',
-      current.state === 'cancelled' ? 'Job was cancelled before executor invocation' : 'Existing job did not complete; inspect the public job record');
-    error.details = { ...refs, replayed: !invoked, publicResultOnly: true };
+      current.state === 'cancelled' ? 'Job was cancelled' : 'Job did not complete; inspect the public job record');
+    error.details = { ...refs, replayed: !invoked, publicResultOnly: true,
+      ...(causeCode !== undefined && { causeCode }),
+      ...(stored.result?.workspaceHealth ? { workspaceHealth: stored.result.workspaceHealth } : {}) };
     throw error;
   } catch (error) {
     operationError = error;

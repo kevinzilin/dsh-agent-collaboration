@@ -36,7 +36,12 @@ test('DSH canonical directory identity and permissionMode hashing; non-DSH keeps
   assert.equal(Object.hasOwn(job, 'executionConfig'), false);
   assert.equal((await service.send({ ...input, cwd: canonical, executionConfig: { permissionMode: 'read-only' } })).jobId, job.jobId);
   for (const executionConfig of [undefined, { permissionMode: 'workspace-write' }]) await assert.rejects(service.send({ ...input, executionConfig }), { code: 'REQUEST_CONFLICT' });
-  for (const executionConfig of [null, {}, [], { permissionMode: '' }, { permissionMode: ' ' }, { permissionMode: 'Read-Only' }, { permissionMode: 'read_only' }, { permissionMode: 'read-only\n' }, { permissionMode: 'a'.repeat(65) }, { permissionMode: 1 }, { model: 'x' }, { permissionMode: 'read-only', reasoningEffort: 'high' }]) await assert.rejects(service.send({ ...input, executionConfig }), { code: 'INVALID_INPUT' });
+  for (const executionConfig of [null, {}, [], { permissionMode: '' }, { permissionMode: ' ' }, { permissionMode: 'Read-Only' }, { permissionMode: 'read_only' }, { permissionMode: 'read-only\n' }, { permissionMode: 'a'.repeat(65) }, { permissionMode: 1 }, { model: '' }, { permissionMode: 'read-only', reasoningEffort: 1 }]) await assert.rejects(service.send({ ...input, executionConfig }), { code: 'INVALID_INPUT' });
+  const selected = { ...input, requestId: 'selected', executionConfig: { permissionMode: 'read-only', model: 'm', reasoningEffort: 'high' } };
+  const configured = await service.send(selected); await service.wait(configured.jobId, 3000);
+  assert.deepEqual(seen[1].executionConfig, selected.executionConfig);
+  assert.equal((await service.send({ ...selected, executionConfig: { model: 'm', reasoningEffort: 'high', permissionMode: 'read-only' } })).jobId, configured.jobId);
+  for (const change of [{ model: 'n' }, { reasoningEffort: 'low' }]) await assert.rejects(service.send({ ...selected, executionConfig: { ...selected.executionConfig, ...change } }), { code: 'REQUEST_CONFLICT' });
   const file = join(base, 'not-a-directory'); await writeFile(file, 'fixture');
   for (const badCwd of [file, join(base, 'missing')]) await assert.rejects(service.send({ ...input, cwd: badCwd }), { code: 'INVALID_INPUT' });
   for (const backend of ['codex', 'antigravity']) {

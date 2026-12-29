@@ -65,14 +65,47 @@ test('Codex explicit binary stays explicit and adapter version remains pinned', 
   await f.pkg('@agentclientprotocol/codex-acp', '2.14.0');
   assert.throws(() => resolveCodexLaunchPaths({ ...f.options, env: { CODEX_PATH: binary } }), { code: 'RUNTIME_VERSION_UNSUPPORTED' });
 });
-test('Codex platform executable resolves only from adapter transitive dependencies', async t => {
-  const f = await fixture(t); await adapter(f); await f.pkg('@openai/codex', '0.172.0');
-  await f.pkg('@openai/codex-win32-x64', '0.172.0');
-  const binary = await f.put('node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe');
-  assert.equal(resolveCodexLaunchPaths({ ...f.options, platform: 'win32', arch: 'x64' }).codexPath, binary);
-  assert.throws(() => resolveCodexLaunchPaths({ ...f.options, platform: 'unknown', arch: 'x64' }), { code: 'RUNTIME_PLATFORM_UNSUPPORTED' });
+
+test('Windows npm install follows upgrades in place and never selects the adapter CLI', async t => {
+  const f = await fixture(t); await adapter(f);
+  const root = 'npm/node_modules/@openai/codex';
+  const options = { root: f.root, env: { AppData: f.root }, platform: 'win32', arch: 'x64' };
+  const exe = 'vendor/x86_64-pc-windows-msvc/bin/codex.exe';
+  await f.pkg('@openai/codex', '0.172.0');
+  await f.put('node_modules/@openai/codex/' + exe);
+  const resolve = () => resolveCodexLaunchPaths(options);
+  assert.throws(resolve, { code: 'DEPENDENCY_MISSING' });
+  const platform = root + '/node_modules/@openai/codex-win32-x64';
+  const path = await f.put(platform + '/' + exe);
+  for (const version of ['0.177.3', '1.0.0']) {
+    const name = '@openai/codex';
+    await f.put(root + '/package.json', JSON.stringify({ name, version, optionalDependencies: { '@openai/codex-win32-x64': 'npm:@openai/codex@' + version } }));
+    await f.put(platform + '/package.json', JSON.stringify({ name, version }));
+    assert.equal(resolve().codexPath, path);
+    assert.equal(resolve().codexVersion, version);
+  }
+  options.env.DSH_CODEX_PACKAGE_DIR = join(f.root, 'absent');
+  assert.throws(resolve, { code: 'DEPENDENCY_MISSING' });
+  options.env.CODEX_PATH = await f.put('selected.exe');
+  assert.equal(resolve().codexPath, options.env.CODEX_PATH);
+  options.env.CODEX_PATH = join(f.root, 'missing.exe');
+  assert.throws(resolve, { code: 'DEPENDENCY_MISSING' });
 });
-test('Codex missing optional executable fails without PATH or global lookup', async t => {
-  const f = await fixture(t); await adapter(f); await f.pkg('@openai/codex', '0.172.0');
-  assert.throws(() => resolveCodexLaunchPaths({ ...f.options, platform: 'win32', arch: 'x64' }), { code: 'DEPENDENCY_MISSING' });
+test('explicit package supports bundled vendor, rejects invalid installs and never searches PATH', async t => {
+  const f = await fixture(t); await adapter(f);
+  const options = { root: f.root, env: { PATH: f.root }, platform: 'linux', arch: 'x64' };
+  const resolve = () => resolveCodexLaunchPaths(options);
+  const exe = await f.put('install/vendor/x86_64-unknown-linux-musl/bin/codex');
+  assert.throws(resolve, { code: 'DEPENDENCY_MISSING' });
+  options.env.DSH_CODEX_PACKAGE_DIR = 'install';
+  assert.throws(resolve, { code: 'RUNTIME_PATH_INVALID' });
+  options.env.DSH_CODEX_PACKAGE_DIR = join(f.root, 'install');
+  await f.put('install/package.json', '{"name":"other"}');
+  assert.throws(resolve, { code: 'RUNTIME_PACKAGE_INVALID' });
+  await f.put('install/package.json', '{"name":"@openai/codex"}');
+  assert.equal(resolve().codexPath, exe);
+  options.arch = 'arm64';
+  assert.throws(resolve, { code: 'DEPENDENCY_MISSING' });
+  options.platform = 'unknown';
+  assert.throws(resolve, { code: 'RUNTIME_PLATFORM_UNSUPPORTED' });
 });

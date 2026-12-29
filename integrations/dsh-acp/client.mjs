@@ -1,6 +1,21 @@
 import { fault } from './errors.mjs';
 import { launchDsh } from './launcher.mjs';
 import { createControlClient } from './control-client.mjs';
+import { isPrivateUpdate } from '../acpx/public-update.mjs';
+
+const permissionKinds = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always']);
+function validPermissionOptions(options) {
+  if (!Array.isArray(options)) return false;
+  // Selection returns only an ID. Even a reject_once is unsafe if another
+  // option (especially an allow) advertises the same ID.
+  const ids = new Set();
+  for (const option of options) {
+    const id = option?.optionId;
+    if (typeof id !== 'string' || !id.trim() || ids.has(id) || !permissionKinds.has(option.kind)) return false;
+    ids.add(id);
+  }
+  return true;
+}
 
 /** Bounded ACP v1 NDJSON client. Deliberately no session/load or fallback. */
 export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = launchDsh } = {}) {
@@ -8,6 +23,12 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
   const { child } = transport;
   const pending = new Map();
   const listeners = new Map(), configuration = new Map();
+  // A subscription may span preflight and cleanup. Only match a prompt still
+  // on the wire, even when late frames share the same NDJSON read as its reply.
+  function activeTurn(sessionId) {
+    const listener = listeners.get(sessionId);
+    if (listener && pending.has(listener.promptId)) return listener;
+  }
   let sequence = 0, buffer = '', dead = false;
   function fail(code) {
     if (dead) return;
@@ -23,6 +44,7 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
   child.stdin.on('error', () => fail('DSH_ACP_DISCONNECTED'));
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', chunk => {
+    if (dead) return;
     buffer += chunk;
     if (Buffer.byteLength(buffer) > 2 * 1024 * 1024) return fail('DSH_ACP_FRAME_LIMIT');
     while (buffer.includes('\n')) {
@@ -33,13 +55,25 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
       if (frame.method === 'session/update' && frame.id === undefined) {
         // Handler receives protocol data only in memory. Service projects before sinks.
         if (frame.params?.update?.sessionUpdate === 'config_option_update') configuration.set(frame.params.sessionId, frame.params.update.configOptions);
-        const listener = listeners.get(frame.params?.sessionId);
-        try { listener?.(frame.params?.update); } catch { fail('DSH_ACP_SINK_FAILED'); }
+        const listener = activeTurn(frame.params?.sessionId);
+        if (!listener) continue;
+        const update = frame.params.update;
+        try {
+          if (!isPrivateUpdate(frame)) listener.update(update);
+          // Keep only an opaque marker so a later status without metadata
+          // cannot expose a hidden tool or contribute failure evidence.
+          else if (['tool_call', 'tool_call_update'].includes(update?.sessionUpdate))
+            listener.update({ sessionUpdate: 'tool_call', toolCallId: update.toolCallId, kind: 'think' });
+        } catch { fail('DSH_ACP_SINK_FAILED'); }
       } else if (frame.method && frame.id !== undefined) {
         if (frame.method === 'session/request_permission') {
-          if (!Array.isArray(frame.params?.options) || frame.params.options.some(option => !option || typeof option.optionId !== 'string' || typeof option.kind !== 'string')) return fail('DSH_ACP_PROTOCOL_ERROR');
+          if (!validPermissionOptions(frame.params?.options)) return fail('DSH_ACP_PROTOCOL_ERROR');
           const reject = frame.params.options.find(option => option.kind === 'reject_once');
           write({ jsonrpc: '2.0', id: frame.id, result: { outcome: reject ? { outcome: 'selected', optionId: reject.optionId } : { outcome: 'cancelled' } } });
+          // Never forward request parameters or treat a session/update as a
+          // permission receipt. Only report the response we actually wrote.
+          try { activeTurn(frame.params.sessionId)?.permission?.(reject ? 'PERMISSION_DENIED' : 'PERMISSION_CANCELLED'); }
+          catch { fail('DSH_ACP_SINK_FAILED'); }
         } else write({ jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: 'Client operation not supported' } });
       } else if (Object.hasOwn(frame, 'id')) {
         const entry = pending.get(frame.id);
@@ -58,10 +92,12 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
       const id = ++sequence;
       const timer = deadlineMs === 0 ? undefined : setTimeout(() => { pending.delete(id); reject(fault('TIMEOUT', 'ACP request timed out; outcome is unconfirmed.')); fail('DSH_ACP_DISCONNECTED'); }, deadlineMs);
       pending.set(id, { resolve, reject, timer, sessionId: params.sessionId });
+      if (method === 'session/prompt' && listeners.has(params.sessionId)) listeners.get(params.sessionId).promptId = id;
       try { write({ jsonrpc: '2.0', id, method, params }); } catch (error) { clearTimeout(timer); pending.delete(id); reject(error); }
     });
   }
   return {
+    get closed() { return dead; },
     request,
     control(method, params) { return control ? control.request(method, params) : Promise.reject(fault('DSH_ACP_CONTROL_UNAVAILABLE', 'Native permission extension is not installed for this launch.')); },
     async initialize() {
@@ -70,7 +106,7 @@ export function createAcpClient(launch, { timeoutMs = 30000, launchFactory = lau
       if (response?.protocolVersion !== 1 || !caps || !Object.hasOwn(caps, 'resume') || !Object.hasOwn(caps, 'close') || !Object.hasOwn(caps, 'list')) throw fault('DSH_ACP_CAPABILITY_MISSING', 'ACP v1 resume/list/close capability is required.');
       return { protocolVersion: 1 };
     },
-    subscribe(sessionId, callback) { listeners.set(sessionId, callback); return () => listeners.delete(sessionId); },
+    subscribe(sessionId, update, permission) { listeners.set(sessionId, { update, permission }); return () => listeners.delete(sessionId); },
     cancel(sessionId) { write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } }); },
     configuration(sessionId) { return configuration.get(sessionId); },
     diagnostics: transport.diagnostics,

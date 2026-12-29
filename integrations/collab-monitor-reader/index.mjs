@@ -3,9 +3,19 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { publicText } from '../collab-core/projection.mjs';
 import { publicObservationDetails } from '../collab-core/observation-details.mjs';
+import { desktopReplyDetails, desktopResult } from '../collab-core/desktop-result.mjs';
 
 // Desktop snapshots are retained public observations, never an independent result.
-const desktopObservation = (job, gap = job.gap) => publicObservationDetails({ schemaVersion: 1, sourceGap: gap === true, reasons: [], reasonUnknown: gap === true, final: { availability: 'unknown' }, snapshotRetention: job.baseSeq > 0 });
+function desktopObservation(job, gap = job.gap) {
+  const { truncated, failureCode } = job.events ? desktopReplyDetails(job) : job;
+  const reasons = [];
+  if (job.reason === 'window-limit') reasons.push({ code: 'EVENT_LIMIT' });
+  if (truncated === true) reasons.push({ code: 'SOURCE_TRUNCATED' });
+  return publicObservationDetails({ schemaVersion: 1, sourceGap: gap === true, reasons,
+    reasonUnknown: gap === true && job.reason !== 'window-limit',
+    ...(job.state === 'failed' && failureCode === 'EMPTY_RESPONSE' && { failureCode }),
+    final: { availability: 'unknown' }, snapshotRetention: job.baseSeq > 0 });
+}
 
 const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const desktopId = new RegExp(`^djob-${uuid}$`), nativeId = new RegExp(`^job-${uuid}$`), pairId = new RegExp(`^${uuid}$`);
@@ -64,13 +74,16 @@ function validAttribution(a, j) {
 function validStored(j) {
   return exact(j, ['schemaVersion', ...scope, 'requestId', 'nativeRequestId', 'payloadHash', 'state', 'version', 'createdAt', 'updatedAt', 'accepted', 'events', 'nextSeq', 'baseSeq', 'snapshotVersion', 'gap', 'attribution', 'cursor', 'reason']) && statusValid(j) && /^[a-f0-9]{64}$/.test(j.payloadHash) && (j.cursor === null || j.cursor === -1 || nat(j.cursor)) && validAttribution(j.attribution, j) && (j.reason === undefined || ['restart-unresolved', 'service-closed', 'follow-ended', 'observation-failed', 'admission-unconfirmed', 'projection-invalid', 'window-limit', 'session-mismatch'].includes(j.reason)) && Array.isArray(j.events) && j.events.length <= 2000 && j.events.every((e, i) => validEvent(e) && e.seq === j.baseSeq + i + 1) && j.nextSeq === j.baseSeq + j.events.length;
 }
+// Display provenance is not an authorization list. The external registry below is AG-only.
+const desktopSource = job => ['antigravity', 'codex'].includes(job.clientId) ? job.clientId : undefined;
 /** Safe public projection, shared by owner and externally authorized routes. */
 export function desktopJobView(job) {
   if (!statusValid(job)) fail();
-  return { schemaVersion: 1, jobId: job.jobId, requestId: job.requestId, backend: 'dsh', transport: 'desktop-bridge', ...(job.clientId === 'antigravity' ? { sourceBackend: 'antigravity' } : {}), session: job.sessionId, cwd: '(DSH owner-paired session)', state: job.state, version: job.version, createdAt: job.createdAt, updatedAt: job.updatedAt, observationGap: job.gap, observationDetails: desktopObservation(job) };
+  const sourceBackend = desktopSource(job);
+  return { schemaVersion: 1, jobId: job.jobId, requestId: job.requestId, backend: 'dsh', transport: 'desktop-bridge', ...(sourceBackend ? { sourceBackend } : {}), session: job.sessionId, cwd: '(DSH owner-paired session)', state: job.state, version: job.version, createdAt: job.createdAt, updatedAt: job.updatedAt, observationGap: job.gap, observationDetails: desktopObservation(job) };
 }
 function eventView(e, job) {
-  return { schemaVersion: 1, jobId: job.jobId, requestId: job.requestId, seq: e.seq, occurredAt: e.occurredAt, kind: e.kind, visibility: 'public', actor: { backend: e.actor.role === 'user' ? (job.clientId === 'antigravity' ? 'antigravity' : 'client') : 'dsh', role: e.actor.role }, ...(e.kind.startsWith('message.') ? { messageId: e.id } : e.kind.startsWith('tool.') ? { toolCallId: e.id } : {}), payload: structuredClone(e.payload) };
+  return { schemaVersion: 1, jobId: job.jobId, requestId: job.requestId, seq: e.seq, occurredAt: e.occurredAt, kind: e.kind, visibility: 'public', actor: { backend: e.actor.role === 'user' ? (desktopSource(job) ?? 'client') : 'dsh', role: e.actor.role }, ...(e.kind.startsWith('message.') ? { messageId: e.id } : e.kind.startsWith('tool.') ? { toolCallId: e.id } : {}), payload: structuredClone(e.payload) };
 }
 function eventPage(job, { afterSeq, limit }) {
   const reset = (job.snapshotVersion > 0 && afterSeq <= job.baseSeq) || afterSeq > job.nextSeq;
@@ -102,7 +115,7 @@ export function createDesktopOwnerReader({ root } = {}) {
     },
     async status(jobId) { return ownerView(await load(jobId)); },
     async events(args = {}) { const p = paging(args); return eventPage(await load(args.jobId), p); },
-    async result(jobId) { const j = await load(jobId); return { jobId, state: j.state, result: ['completed', 'failed', 'cancelled', 'unknown'].includes(j.state) ? { answer: j.events.filter(e => e.kind === 'message.completed' && e.actor.role === 'assistant').map(e => e.payload.text).join('\n'), limitations: ['Public request-attributed stored observations only.'] } : null }; },
+    async result(jobId) { const j = await load(jobId); return { jobId, state: j.state, result: desktopResult(j) }; },
   };
 }
 function routeValid(r) {
@@ -146,7 +159,8 @@ export function createDesktopExternalReader({ registry, client } = {}) {
   if (typeof registry?.get !== 'function' || typeof registry?.list !== 'function' || typeof client !== 'function') fail('INVALID_INPUT');
   async function authorized(jobId) {
     const route = await registry.get(jobId), job = await client('status', routeArgs(route));
-    if (!statusValid(job) || !sameScope(route.binding, job)) fail('GRANT_SCOPE_MISMATCH');
+    if (job?.clientId !== 'antigravity' || !sameScope(route.binding, job)) fail('GRANT_SCOPE_MISMATCH');
+    if (!statusValid(job)) fail();
     return { route, job };
   }
   return {
@@ -159,7 +173,8 @@ export function createDesktopExternalReader({ registry, client } = {}) {
     async events(args = {}) {
       const { afterSeq, limit } = paging(args); const { route, job } = await authorized(args.jobId);
       const page = await client('events', { ...routeArgs(route), afterSeq, limit: Math.min(limit, 200) });
-      if (!object(page) || page.jobId !== job.jobId || !Array.isArray(page.events) || page.events.length > Math.min(limit, 200) || !page.events.every(validEvent) || !nat(page.nextSeq) || !nat(page.snapshotVersion) || typeof page.reset !== 'boolean' || typeof page.hasMore !== 'boolean' || typeof page.gap !== 'boolean') fail();
+      if (page?.jobId !== job.jobId) fail('GRANT_SCOPE_MISMATCH');
+      if (!Array.isArray(page.events) || page.events.length > Math.min(limit, 200) || !page.events.every(validEvent) || !nat(page.nextSeq) || !nat(page.snapshotVersion) || typeof page.reset !== 'boolean' || typeof page.hasMore !== 'boolean' || typeof page.gap !== 'boolean') fail();
       for (let i = 0; i < page.events.length; i++) if ((i > 0 && page.events[i].seq !== page.events[i - 1].seq + 1) || (!page.reset && page.events[i].seq <= afterSeq)) fail();
       if (page.events.length && page.events.at(-1).seq !== page.nextSeq) fail();
       // Compatibility with old desktop writers that reported gap = gap || reset.
@@ -176,14 +191,17 @@ export function createCompositeReader({ local, desktop } = {}) {
   return {
     async list(options) {
       const { limit, offset } = listing(options); const take = limit + offset;
+      // Desktop routes carry a placeholder, not a filesystem project.
+      if (options?.cwd || options?.projectsOnly) return local.list(options);
       const pages = await Promise.all([local, desktop].map(async reader => {
         try {
           const jobs = []; let page;
-          do { page = await reader.list({ limit: Math.min(500, take - jobs.length), offset: jobs.length }); const seen = new Set(jobs.map(j => j.jobId)); const fresh = page.jobs.filter(j => !seen.has(j.jobId)); jobs.push(...fresh); if (!fresh.length) break; } while (page.hasMore && jobs.length < take);
+          do { page = await reader.list({ limit: Math.min(500, take - jobs.length), offset: jobs.length, ...(reader === local && options?.hostSessionId && {hostSessionId: options.hostSessionId}) }); const seen = new Set(jobs.map(j => j.jobId)); const fresh = page.jobs.filter(j => !seen.has(j.jobId)); jobs.push(...fresh); if (!fresh.length) break; } while (page.hasMore && jobs.length < take);
           return { ...page, jobs };
         } catch { return { jobs: [], hasMore: false, unavailableCount: 1, partial: true }; }
       }));
       const out = sortedPage(pages.flatMap(p => p.jobs), options, pages.reduce((n, p) => n + (p.unavailableCount ?? 0), 0));
+      if (pages[0].dispatchProject) out.dispatchProject = pages[0].dispatchProject;
       out.hasMore ||= pages.some(p => p.hasMore); out.partial ||= pages.some(p => p.partial); return out;
     },
     async status(jobId) { return target(jobId).status(jobId); },

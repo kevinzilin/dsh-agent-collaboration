@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, realpath } from 'node:fs/promises';
+import { createPairingClient } from './client-entry.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGrantRegistry, bridgeError } from './grants.mjs';
@@ -8,7 +9,8 @@ import { createCreationGrants, sameCreationModel } from './creation-grants.mjs';
 import { createCreationStore } from './creation-store.mjs';
 import { createCreationRouter } from './creation-router.mjs';
 import { startBridgeListener } from './transport.mjs';
-import { createPairFiles } from './index.js';
+import { createPairFiles, createOwnerOperations, createOwnerRoute, OWNER_PREFIX } from './index.js';
+import { createOwnerCreationOperations } from './owner-creation.mjs';
 import { createDesktopClient } from '../../integrations/antigravity-codex-mcp/desktop-client.mjs';
 
 // Integration of real protocol/storage/registry/router/client, over an ephemeral
@@ -59,13 +61,90 @@ async function harness(t) {
     await files.save(p, listener.url); return p;
   }
   const call = (p, action, args = {}) => client(action, { pairingId: p.grantId, ...args });
-  async function create(p, requestId) {
-    const receipt = await call(p, 'create', { requestId });
-    for (let n = 0; n < 50; n++) { const r = await call(p, 'createStatus', { requestId }); if (r.state === 'ready') return r; assert.notEqual(r.state, 'unknown'); }
+  async function create(p, requestId, caller = client) {
+    const input = { pairingId: p.grantId, requestId };
+    const receipt = await caller('create', input);
+    for (let n = 0; n < 50; n++) { const r = await caller('createStatus', input); if (r.state === 'ready') return r; assert.notEqual(r.state, 'unknown'); }
     throw Error(`fixture create did not become ready: ${receipt.operationId}`);
   }
   return { root, owner, parents, legacy, nativeCalls, jobsMap, bound, retired, issue, call, create, files, listener, store };
 }
+
+test('owner route + client helpers: stale catalog is rejected on the actual wire, fresh consent scopes the grant', async t => {
+  const h = await harness(t), path = await realpath(h.root), sessionId = 'source';
+  const key = {}, efforts = [{ id: 'low' }];
+  const ctx = {
+    sessions: { get: () => ({ header: { cwd: path } }) },
+    workspaceRegistry: { list: () => [{ id: 'workspace', path, sessionIds: [sessionId] }] },
+    agentPresets: {
+      list: async () => [{ id: 'standard' }], inspectCompositions: () => [{ id: 'standard', modules: [], leakedServices: [] }],
+      acquireScope: async () => ({ key, async [Symbol.asyncDispose]() {} }),
+    },
+    tools: { getAll: scope => scope === key ? [{ name: 'read' }] : [] },
+    modelController: { catalog: async () => ({ groups: [{ id: 'fixture', models: [{ id: 'a', reasoning: { efforts } }] }] }) },
+  };
+  const ops = createOwnerCreationOperations({ ctx, grants: h.parents, store: h.store, files: h.files, url: h.listener.url });
+  t.after(() => ops.close());
+  async function rpc(endpoint, payload) {
+    const route = createOwnerRoute(endpoint, { admit: () => ({ peer: h.owner }) }, ops);
+    const request = new Request('http://localhost' + route.path, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', method: `${OWNER_PREFIX}/${endpoint}`, rpcId: 'fixture', payload }) });
+    return (await (await route.fetch(request)).json()).result;
+  }
+  const api = createPairingClient({}).testing;
+  const options = (await rpc('creation-options', { sessionId })).value;
+  const form = { ...api.blankCreation(), preset: 'standard', allowedModels: [modelA], defaultKey: api.routeKey(modelA), defaultEffort: 'low', toolAllowlist: ['read'], confirmed: true };
+  const payload = api.creationPayload(sessionId, form, options);
+  efforts.push({ id: 'high' });
+  const stale = await rpc('creation-issue', payload);
+  assert.equal(stale.error.code, 'desktop-pairing/confirmation_required');
+  assert.equal(h.parents.list(h.owner).length, 0);
+  const refreshed = (await rpc('creation-options', { sessionId })).value;
+  const issued = await rpc('creation-issue', api.creationPayload(sessionId, form, refreshed));
+  assert.deepEqual(issued.value.models, efforts.map(e => ({ ...modelA, reasoningEffort: e.id })));
+  assert.equal(h.nativeCalls.length, 0);
+  assert.equal(Object.hasOwn(issued.value, 'optionsSnapshot'), false);
+  assert.equal(issued.value.clientId, 'antigravity');
+  const codexForm = api.creationEdit(form, { clientId: 'codex' });
+  const input = api.creationPayload(sessionId, { ...codexForm, confirmed: true }, refreshed);
+  for (const clientId of [null, 'Codex', ' codex', '', false, ['codex']]) {
+    assert.equal((await rpc('creation-issue', { ...input, clientId })).error.code, 'desktop-pairing/invalid_input');
+  }
+  const codex = (await rpc('creation-issue', input)).value;
+  assert.equal(codex.clientId, 'codex'); assert.equal(codex.token, undefined);
+  const { pairingId } = codex;
+  const pairFile = join(h.root, 'pairings', `${pairingId}.json`);
+  const pair = JSON.parse(await readFile(pairFile, 'utf8'));
+  assert.equal(pair.clientId, 'codex');
+  const wrongClient = await fetch(new URL('/collaboration/listCreated', h.listener.url), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pair.token}` }, body: JSON.stringify({ hostInstanceId: pair.hostInstanceId, clientId: 'antigravity' }) });
+  assert.equal(wrongClient.status, 401); await wrongClient.arrayBuffer();
+  const v1 = createOwnerOperations({ sessions: ctx.sessions, grants: h.legacy, files: h.files, adapter: { revoke() { assert.fail('must not retire a v2 grant'); } } });
+  await assert.rejects(v1.invoke('revoke', { sessionId, pairingId, clientId: 'codex' }, h.owner, h.owner.signal), { code: 'GRANT_SCOPE_MISMATCH' });
+  await v1.close();
+  assert.equal((await rpc('creation-revoke', { sessionId, pairingId })).error.code, 'desktop-pairing/grant_scope_mismatch');
+  const client = createDesktopClient({ root: join(h.root, 'pairings'), clientId: 'codex' });
+  await assert.rejects(client('listCreated', { pairingId: issued.value.pairingId }), { code: 'PAIRING_UNAVAILABLE' });
+  await assert.rejects(h.call(pair, 'listCreated'), { code: 'PAIRING_UNAVAILABLE' });
+  const requestId = 'same-stable-id';
+  const created = await h.create(pair, requestId, client);
+  const ag = { grantId: issued.value.pairingId }, agChild = await h.create(ag, requestId);
+  const child = h.parents.lookupChild(created.childHandle, pairingId);
+  assert.equal(child.clientId, 'codex'); assert.notEqual(child.sessionId, agChild.sessionId);
+  assert.equal(h.store.lookupCreation(created.operationId).grant.clientId, 'codex');
+  for (const [action, extra] of [['getModel', {}], ['setModel', { model: input.defaultModel }], ['send', { prompt: 'fixture', requestId }], ['events', { jobId: 'foreign' }]]) {
+    await assert.rejects(client(action, { pairingId, childHandle: agChild.childHandle, ...extra }), { code: 'GRANT_SCOPE_MISMATCH' });
+    await assert.rejects(h.call(ag, action, { childHandle: child.grantId, ...extra }), { code: 'GRANT_SCOPE_MISMATCH' });
+  }
+  const receipt = await client('send', { pairingId, childHandle: child.grantId, requestId, prompt: 'fixture' });
+  assert.equal(receipt.sessionId, created.sessionId);
+  const records = (await rpc('creation-status', { sessionId })).value;
+  assert.deepEqual(records.grants.map(g => g.clientId), ['antigravity', 'codex']);
+  assert.equal(records.creations.find(c => c.pairingId === pairingId).clientId, 'codex');
+  assert.equal((await rpc('creation-revoke', { sessionId, pairingId, clientId: 'codex' })).value.revoked, true);
+  await assert.rejects(readFile(pairFile), { code: 'ENOENT' });
+  assert.equal(h.parents.lookup(child.grantId), null); assert.equal(h.bound.has(child.grantId), false);
+  assert.equal((await h.call(ag, 'createStatus', { requestId })).childHandle, agChild.childHandle);
+});
 
 test('HTTP integration: owner pairing creates a real ledger child, three sends and idle model switches stay scoped', async t => {
   const h = await harness(t), parent = await h.issue(), created = await h.create(parent, 'create-one');
