@@ -416,9 +416,9 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
     await checkAdmission(id, record);
     return seq;
   }
-  async function checkHealth(id, record, c, signal, refresh) {
+  async function checkHealth(id, record, c, signal) {
     try {
-      const health = publicHealth(await workspaceHealth.check({ cwd: id.cwd, nativeSessionId: record.nativeSessionId, signal, refresh,
+      const health = publicHealth(await workspaceHealth.check({ cwd: id.cwd, nativeSessionId: record.nativeSessionId, signal, refresh: true,
         run: () => {
           signal.throwIfAborted();
           return c.control('probe', { sessionId: record.nativeSessionId, cwd: id.cwd });
@@ -436,15 +436,13 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
       return publicHealth({ status: uncertain(error) ? 'unknown' : 'runtime-error' });
     }
   }
-  async function resultHealth(id, record, health, warnings, submitted) {
-    if (workspaceHealth && submitted && warnings?.includes(WINDOWS_GRANT_WARNING)) {
-      health = publicHealth({ status: 'permission-blocked', checkedAt: new Date().toISOString(), cached: false });
-      // The prompt already has an outcome. A store failure cannot discard it
-      // or permit reuse of the stale positive on this session's next turn.
-      try { await workspaceHealth.invalidate({ cwd: id.cwd, nativeSessionId: record.nativeSessionId }); }
-      catch { record.refreshWorkspaceHealth = true; }
-    }
-    return health ? { workspaceHealth: { ...health, promptSubmitted: submitted } } : {};
+  async function resultHealth(id, record, warnings, submitted) {
+    if (!workspaceHealth || !submitted || !warnings?.includes(WINDOWS_GRANT_WARNING)) return {};
+    const health = publicHealth({ status: 'permission-blocked', checkedAt: new Date().toISOString(), cached: false });
+    // A real tool denial supersedes cached evidence, even if invalidation fails.
+    try { await workspaceHealth.invalidate({ cwd: id.cwd, nativeSessionId: record.nativeSessionId }); }
+    catch { record.refreshWorkspaceHealth = true; }
+    return { workspaceHealth: { ...health, promptSubmitted: true } };
   }
   const api = {
     async authorize(input) { exact(input, IDENTITY); const id = await identity(input); return { cwd: id.cwd, session: id.session, namespace: id.namespace }; },
@@ -499,7 +497,7 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
         record.state = 'configuring'; await persist(id.key, record);
         let health;
         try {
-          health = await checkHealth(id, record, c, stop, true);
+          health = await checkHealth(id, record, c, stop);
           if (health?.status === 'unknown') record.state = 'unknown';
           else if (!stop.aborted) {
             await confirmAdmission(id, record);
@@ -589,14 +587,14 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
         }
         if (signal?.aborted) return { status: 'cancelled', cancellationConfirmed: true, text: '', answer: '' };
         const c = await client(), collector = createPublicCollector(onEvent, id.cwd);
-        let submitted = false, health, reportedSelection, beforePrompt;
+        let submitted = false, reportedSelection, beforePrompt;
         const unsubscribe = c.subscribe(record.nativeSessionId, collector.update, collector.permission);
         const cancel = () => { if (submitted) { try { c.cancel(record.nativeSessionId); } catch { /* response/disconnect decides outcome */ } } };
         const ownControl = new AbortController(); ownControl.signal.addEventListener('abort', cancel, { once: true }); signal?.addEventListener('abort', cancel, { once: true });
         const stop = signal ? AbortSignal.any([signal, ownControl.signal]) : ownControl.signal;
         const cancelled = async () => {
           record.state = 'idle'; await persist(id.key, record);
-          return { status: 'cancelled', cancellationConfirmed: true, text: '', answer: '', toolEvents: [], ...(health && { workspaceHealth: { ...health, promptSubmitted: false } }) };
+          return { status: 'cancelled', cancellationConfirmed: true, text: '', answer: '', toolEvents: [] };
         };
         try {
           if (!settings && !reserveEarly) record.requests.push(request);
@@ -606,26 +604,6 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
           if (v2) {
             beforePrompt = await confirmAdmission(id, record);
             if (stop.aborted || disposed) return await cancelled();
-            if (workspaceHealth && record.permission.permissionMode === 'workspace-write') {
-              verifySelection(c, record, record.selection);
-               // A cached probe is observational only. Every native prompt must
-               // prove the current session's runner, host and temporary grant;
-               // a host switch or provider restart cannot inherit old ACL evidence.
-               health = await checkHealth(id, record, c, stop, true);
-              if (health?.status !== 'unknown') {
-                if (stop.aborted || disposed) return await cancelled();
-                // A cached answer is not an authorization. Re-confirm the native
-                // identity, guard, project grant and live selection under lock.
-                beforePrompt = await confirmAdmission(id, record);
-                if (stop.aborted || disposed) return await cancelled();
-              }
-              if (health.status !== 'healthy') {
-                const unknown = health.status === 'unknown';
-                record.state = unknown ? 'unknown' : 'idle'; await persist(id.key, record);
-                return { status: unknown ? 'unknown' : 'failed', ok: false, error: { code: health.code },
-                  text: '', answer: '', toolEvents: [], workspaceHealth: { ...health, promptSubmitted: false } };
-              }
-            }
           }
           verifySelection(c, record, record.selection);
           // Use the confirmed live mode, including inherited modes. The original
@@ -649,7 +627,7 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
           });
           const result = await collector.result({ complete: response?.stopReason === 'end_turn' });
           result.reportedSelection = reportedSelection;
-          Object.assign(result, await resultHealth(id, record, health, result.warnings, submitted));
+          Object.assign(result, await resultHealth(id, record, result.warnings, submitted));
           record.state = 'idle'; await persist(id.key, record);
           if (response?.stopReason === 'cancelled') return { ...result, status: 'cancelled', cancellationConfirmed: signal?.aborted === true || ownControl.signal.aborted, stopReason: 'cancelled' };
           if (response?.stopReason !== 'end_turn') return { ...result, status: 'failed', ok: false, stopReason: response?.stopReason, error: safeFailure(fault('DSH_ACP_TURN_INCOMPLETE', 'Native prompt did not reach end_turn.')) };
@@ -659,20 +637,16 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
           // local refusal, not an ambiguous native operation. Retain the ID.
           if (!submitted && record.state === 'running' && admissionDenied(error)) {
             record.state = 'idle'; await persist(id.key, record);
-            if (health) error.details = { workspaceHealth: { ...health, promptSubmitted: false } };
             throw error;
           }
           const rejectedBeforeSubmit = !submitted && record.state === 'configuration_failed' && !uncertain(error);
           if (!rejectedBeforeSubmit) record.state = 'unknown';
           const { warnings } = await collector.result({ complete: false });
-          const evidence = await resultHealth(id, record, health, warnings, submitted);
+          const evidence = await resultHealth(id, record, warnings, submitted);
           await persist(id.key, record);
           // A confirmed pre-dispatch mismatch must not poison the collaboration
           // channel with an unknown result: allow explicit same-ID correction.
-          if (rejectedBeforeSubmit) {
-            if (health) error.details = evidence;
-            throw error;
-          }
+          if (rejectedBeforeSubmit) throw error;
           return { status: 'unknown', error: safeFailure(error, 'DSH_ACP_OUTCOME_UNKNOWN'), text: '', answer: '', toolEvents: [], ...evidence, ...(reportedSelection && { reportedSelection }), ...(warnings && { warnings }), limitations: ['Native prompt outcome is unconfirmed. Session is blocked; no retry, fallback or replacement was attempted.'] };
         } finally { active.delete(id.key); unsubscribe(); signal?.removeEventListener('abort', cancel); }
       });

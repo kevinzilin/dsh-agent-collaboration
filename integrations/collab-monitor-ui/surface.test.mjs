@@ -108,51 +108,29 @@ test('a catalog refresh during chat scrollback keeps the turn but not the readin
   assert.equal(scroll.scrollTop,23);
 });
 
-test('completed runs expose a blocked command in the list independently of review verdict',async t=>{
-  const current=reviewVerdict=>({...job,observationDetails:{schemaVersion:1,reviewVerdict,commandNotStarted:true,
-    final:{availability:'independently_saved',sourceTruncated:false}}});
-  let entry=current();
+test('obsolete reply metadata cannot change status or mask a blocked command',async t=>{
+  const details={schemaVersion:1,reviewVerdict:'findings',final:{availability:'independently_saved',sourceTruncated:false}};
+  let entry={...job,observationDetails:details};
   const app=mount(t,{list:()=>({jobs:[entry]}),events:()=>empty});
-  await app.run();app.click('1 alert');await app.run();
-  for (const [verdict,label] of [[undefined,'completed'],['pass','Review passed'],['insufficient','Insufficient evidence']]) {
-    entry=current(verdict);
-    app.refresh();await app.run();
-    const row=app.root.querySelector('.rows').firstElementChild;
-    assert.match(row.querySelector('.diagnostic')?.textContent??'',/Windows.*At least one command did not start/);
-    assert.ok(row.textContent.includes(label));
-    assert.equal(app.root.querySelector('.badge').textContent,label);
-    const summary=app.root.querySelector('.evidence').textContent;
-    assert.match(summary,/Windows.*Check workspace permissions/);
-    assert.doesNotMatch(summary,/Task failed/);
-  }
-});
-
-test('review warnings remain on completed runs after acknowledgement and refresh on a changed verdict',async t=>{
-  const reviewed=reviewVerdict=>({...job,observationDetails:{schemaVersion:1,reviewVerdict,
-    final:{availability:'independently_saved',sourceTruncated:false}}});
-  let current=reviewed('insufficient');
-  const app=mount(t,{list:()=>({jobs:[current]}),events:()=>empty});
-  await app.run();
+  await app.run();app.click('Tasks');app.click('Done 1');await app.run();
   const badge=()=>app.root.querySelector('.badge');
-  assert.equal(badge().textContent,'Insufficient evidence');
-  assert.match(app.root.querySelector('.evidence').textContent,/Execution completed · Insufficient evidence/);
-  app.click('Mark as read');
-  assert.equal(app.root.querySelector('.attention').hidden,true);
-  assert.equal(badge().className,'badge warn');
-  current=reviewed('findings');
-  app.refresh();await app.run();
-  assert.equal(app.root.querySelector('.attention').hidden,false);
-  assert.equal(badge().textContent,'Findings');
-  app.click('Tasks');app.click('Done 1');await app.run();
-  assert.match(app.root.querySelector('.rows').textContent,/Findings/);
-  current=reviewed('pass');
-  app.refresh();await app.run();
-  assert.equal(app.root.querySelector('.attention').hidden,true);
-  assert.equal(badge().textContent,'Review passed');
-  assert.equal(badge().className,'badge ok');
-  current=job;
-  app.refresh();await app.run();
+  const rows=()=>app.root.querySelector('.rows');
   assert.equal(badge().textContent,'completed');
+  assert.equal(badge().className,'badge ok');
+  assert.equal(app.root.querySelector('.attention').hidden,true);
+  assert.doesNotMatch(rows().textContent,/findings/i);
+  entry={...job,observationDetails:{...details,commandNotStarted:true}};
+  app.refresh();await app.run();
+  app.click('1 alert');await app.run();
+  assert.match(rows().querySelector('.diagnostic').textContent,/Windows.*At least one command did not start/);
+  assert.equal(badge().textContent,'completed');
+  const summary=app.root.querySelector('.evidence').textContent;
+  assert.match(summary,/Windows.*Check workspace permissions/);
+  assert.doesNotMatch(summary,/Task failed|findings/i);
+  app.click('Mark as read');
+  entry={...entry,observationDetails:{...entry.observationDetails,reviewVerdict:'pass'}};
+  app.refresh();await app.run();
+  assert.equal(app.root.querySelector('.attention').hidden,true);
 });
 
 test('read alerts persist locally per turn without acknowledging automatic views or altering jobs',async t=>{

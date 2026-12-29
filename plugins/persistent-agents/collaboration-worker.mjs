@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { createCollaborationService } from '../../integrations/collab-core/index.mjs';
-import { authorizeFullApproval, authorizeWriteApproval, withReviewGuidance } from '../../integrations/collaboration-mcp-core/access.mjs';
+import { authorizeFullApproval, authorizeWriteApproval, withAccessGuidance } from '../../integrations/collaboration-mcp-core/access.mjs';
 import { run, validate, assertNotAborted, withSessionLock, serializeError } from './runner.mjs';
 
 const unavailable = 'approve-all: only admission and job state are recorded; no monitored prompt, events, answer or new compatibility trace. A prior trace may be older.';
@@ -54,7 +54,7 @@ export async function runCollaboration(a, deps = {}) {
           if (args.permissions === 'approve-writes') await authorizeWriteApproval(sourceBackend, args.backend, args.cwd, deps.projectAccess);
           assertNotAborted(a);
           assertNotAborted(args);
-          return execute(withReviewGuidance(args));
+          return execute(withAccessGuidance(args));
         });
         return rawResult;
       } catch (error) { rawError = error; throw error; }

@@ -3,26 +3,13 @@ import assert from 'node:assert/strict';
 import { summarizeSnapshot, publicObservationDetails } from './observation-details.mjs';
 import { ERROR_CODES, publicError } from './projection.mjs';
 
-test('only the last line of a saved complete reply can report a review verdict', () => {
-  const observe = (answer, job = {}, result = {}) => summarizeSnapshot({
-    job: { state: 'completed', ...job }, result: { answer, ...result },
-    events: [{ kind: 'message.completed', actor: { role: 'user' }, payload: { text: '[REVIEW:PASS]' } }],
-  });
-  for (const verdict of ['pass', 'findings', 'insufficient']) {
-    const details = observe(`PRIVATE_SENTINEL\r\n[REVIEW:${verdict.toUpperCase()}]\r\n`);
-    assert.equal(details.reviewVerdict, verdict);
-    assert.equal(details.sourceGap, false);
-    assert.deepEqual(publicObservationDetails(details), details);
-    assert.doesNotMatch(JSON.stringify(details), /PRIVATE_SENTINEL/);
-  }
-  const pass = '[REVIEW:PASS]';
-  for (const answer of ['普通完成', '通过', '测试证据不足', '示例 ' + pass, pass + '\n尚未审查', '[REVIEW:OTHER]']) {
-    assert.equal(observe(answer).reviewVerdict, undefined);
-  }
-  for (const state of ['failed', 'unknown', 'running', 'cancelled']) assert.equal(observe(pass, { state }).reviewVerdict, undefined);
-  assert.equal(observe(pass, { metadataOnly: true }).reviewVerdict, undefined);
-  assert.equal(observe(pass, {}, { truncated: true }).reviewVerdict, undefined);
-  assert.equal(publicObservationDetails({ schemaVersion: 1, reviewVerdict: 'PRIVATE' }).reviewVerdict, undefined);
+test('observation metadata ignores reply content and obsolete fields', () => {
+  const answer = 'PRIVATE_SENTINEL\n[REVIEW:FINDINGS]';
+  const observe = answer => summarizeSnapshot({ job: { state: 'completed' }, result: { answer } });
+  const details = observe(answer);
+  assert.deepEqual(details, observe('x'.repeat(answer.length)));
+  assert.deepEqual(publicObservationDetails({ ...details, reviewVerdict: 'findings' }), details);
+  assert.doesNotMatch(JSON.stringify(details), /PRIVATE_SENTINEL/);
 });
 
 test('real-history shaped summaries keep dropped totals separate from independently stored final', () => {

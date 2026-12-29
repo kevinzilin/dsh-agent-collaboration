@@ -14,7 +14,7 @@ Codex 和 Antigravity 可以直接互调，不需要安装或启动 DSH。两个
 - [Codex → DSH / Antigravity](<integrations/codex-dsh-mcp/README.md>)：同一 stdio MCP，独立的持久会话和项目历史，可选的 Codex 专属 DSH 桌面配对。
 - 三端之间六个方向的持久委派均可在首轮指定模型和推理强度，或在原会话空闲时切换。取值以目标端的实际目录和授权为准；不自动换模型或重发。
 - [项目权限、审查查询与迁移](docs/project-access.md)：`collab_access` 查当前方向能力，`collab_inspect` 查获批项目元数据。新版 MCP 新建原生 DSH 会话优先只读，工作区写入和 DSH 出站完整审批都需要独立的本机限时授权。
-- [工作区健康与复验](docs/workspace-health.md)：Windows 安装版原生 DSH 写委派在提交前验证受限 PowerShell；Codex、Antigravity 检查启动前提，不用它代替执行验证。可用 `collab_check_workspace` 主动检查。
+- [工作区健康与复验](docs/workspace-health.md)：Windows 安装版原生 DSH 写委派核验实际权限，受限 PowerShell 按需单独诊断；Codex、Antigravity 检查启动前提，不用它代替执行验证。可用 `collab_check_workspace` 主动检查。
 - 异步任务返回 durable job ID；等待超时不等于任务取消。
 - DSH 侧栏与 Antigravity MCP 面板查看同一份已授权公开活动。
 - 原生 DSH ACP：显式项目目录、空闲时选择模型/强度/原生权限，重启后恢复原会话。

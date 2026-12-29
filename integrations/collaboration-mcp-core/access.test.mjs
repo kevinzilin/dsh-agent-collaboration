@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { operatorProjectAccess, projectAccess } from './project-grants.mjs';
-import { accessTools, authorizeFullApproval, checkNativeMode, queryAccess, resolveAccess, withReviewGuidance } from './access.mjs';
+import { accessTools, authorizeFullApproval, checkNativeMode, queryAccess, resolveAccess, withAccessGuidance } from './access.mjs';
 import { apply } from '../../plugins/persistent-agents/index.js';
 import { runCollaboration } from '../../plugins/persistent-agents/collaboration-worker.mjs';
 import { createNativeDshTools } from './native-dsh.mjs';
@@ -119,19 +119,20 @@ test('DSH exposes read-only access tools and rechecks full approval after activa
 test('read approval guidance does not mutate input or constrain development requests', () => {
   for(const backend of ['codex','antigravity','dsh']){
     const input={backend,permissions:'approve-reads',prompt:'local code review',executionConfig:{permissionMode:'read-only'}};
-    const {prompt}=withReviewGuidance(input);
+    const {prompt}=withAccessGuidance(input);
     assert.equal(prompt.includes('Do not invoke a shell'),backend!=='codex');
     assert.equal(prompt.includes('git --no-pager diff'),backend==='codex');
-    for(const verdict of ['PASS','FINDINGS','INSUFFICIENT'])assert.ok(prompt.includes('[REVIEW:'+verdict+']'));
+    assert.doesNotMatch(prompt, /\[REVIEW:/);
+    assert.ok(prompt.endsWith('\n\n'+input.prompt));
     assert.equal(input.prompt,'local code review');
   }
   const input={permissions:'approve-reads',prompt:'audit'};
-  assert.match(withReviewGuidance(input).prompt,/Do not invoke a shell.*\n\naudit$/);
+  assert.match(withAccessGuidance(input).prompt,/Do not invoke a shell.*\n\naudit$/);
   assert.equal(input.prompt,'audit');
   const full = {permissions:'approve-all'};
-  assert.equal(withReviewGuidance(full),full);
+  assert.equal(withAccessGuidance(full),full);
   const task={backend:'dsh',prompt:'edit and verify'};
-  assert.match(withReviewGuidance(task, 'read-only').prompt, /Do not invoke a shell/);
-  assert.match(withReviewGuidance(task, 'workspace-write').prompt, /Win32 5.*Stop command attempts.*\n\nedit and verify$/);
-  assert.doesNotMatch(withReviewGuidance(task, 'workspace-write').prompt, /Do not invoke a shell/);
+  assert.match(withAccessGuidance(task, 'read-only').prompt, /Do not invoke a shell/);
+  assert.match(withAccessGuidance(task, 'workspace-write').prompt, /Win32 5.*Stop command attempts.*\n\nedit and verify$/);
+  assert.doesNotMatch(withAccessGuidance(task, 'workspace-write').prompt, /Do not invoke a shell/);
 });

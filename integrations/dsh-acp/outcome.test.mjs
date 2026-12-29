@@ -105,47 +105,48 @@ test('native wire visibility is enforced before dropping frame and params metada
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE|toolCallId/);
 });
 
-test('the journal distinguishes event gaps from truncated native answers before reading review verdicts', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-verdict-'));
+test('the journal distinguishes event gaps from truncated native answers', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-answer-'));
   const limit = 4 * 1024 * 1024;
   const svc = createCollaborationService({ root, trustedContext: { sourceBackend: 'codex', transport: 'acp' },
     execute: async ({ requestId }) => {
       const collector = createPublicCollector(requestId === 'sink' ? () => { throw Error('sink failed'); } : undefined);
       const text = value => collector.update(chunk(value));
-      const pass = '[REVIEW:PASS]';
+      const first = 'first segment';
       if (requestId === 'event-limit') {
-        text(pass);
+        text(first);
         for (let i = 0; i < 20000; i++) collector.update({ sessionUpdate: 'tool_call_update', toolCallId: 'a' });
-        text('\n[REVIEW:FINDINGS]');
+        text('\nlast segment');
       } else if (requestId === 'truncated') {
-        text('x'.repeat(limit - pass.length - 2) + '\n' + pass);
+        text('x'.repeat(limit - first.length - 2) + '\n' + first);
         text('😀');
-        text('\n[REVIEW:FINDINGS]');
+        text('\nlast segment');
       } else if (requestId === 'blank') text(' '.repeat(limit + 1));
-      else { text('report\n'); text(pass); }
+      else { text('report\n'); text(first); }
       return { status: 'completed', stopReason: 'end_turn', ...await collector.result() };
     } });
   t.after(async () => {
     await svc.close();
     assert.equal(dirname(root), tmpdir());
-    assert.ok(root.startsWith(join(tmpdir(), 'dsh-verdict-')));
+    assert.ok(root.startsWith(join(tmpdir(), 'dsh-answer-')));
     await rm(root, { recursive: true, force: true, maxRetries: 5 });
   });
   const reader = createCollaborationReader({ root });
-  for (const [requestId, verdict] of [['event-limit', 'findings'], ['sink', 'pass'], ['truncated'], ['blank']]) {
+  for (const requestId of ['event-limit', 'sink', 'truncated', 'blank']) {
     const { jobId } = await svc.send({ backend: 'dsh', session: 'cdx-audit', permissions: 'deny-all', requestId, cwd: root, prompt: 'review' });
     await svc.wait(jobId, 10000);
     const { state, result } = await svc.result(jobId);
     const { observationDetails: details } = await reader.status(jobId);
     assert.equal(state, requestId === 'blank' ? 'failed' : 'completed');
     assert.equal(details.sourceGap, true);
-    assert.equal(details.reviewVerdict, verdict);
+    if (requestId === 'event-limit') assert.equal(result.answer, 'first segment\nlast segment');
+    if (requestId === 'sink') assert.equal(result.answer, 'report\nfirst segment');
     if (requestId === 'blank') assert.equal(details.failureCode, 'EMPTY_RESPONSE');
     else assert.equal(details.final.sourceTruncated, requestId === 'truncated');
     if (requestId === 'truncated') {
       assert.equal(result.truncated, true);
       assert.equal(result.answer.length, limit - 1);
-      assert.ok(result.answer.endsWith('\n[REVIEW:PASS]'));
+      assert.ok(result.answer.endsWith('\nfirst segment'));
       assert.ok(details.reasons.some(item => item.code === 'SOURCE_TRUNCATED'));
     }
   }

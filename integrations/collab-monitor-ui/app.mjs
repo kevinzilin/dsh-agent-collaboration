@@ -1,4 +1,4 @@
-import { stateLabel, jobLabel, reviewPresentation, newerRelatedJob, workspaceSnapshot, isActiveJob } from './runtime.mjs';
+import { jobLabel, newerRelatedJob, workspaceSnapshot, isActiveJob } from './runtime.mjs';
 import { failureFields } from '../collab-core/error-codes.mjs';
 // Only explicit backend fields describe direction; session names are labels, not identity.
 export function backendLabel(value, fallback = '后端未知') {
@@ -53,7 +53,7 @@ export function filterJobs(jobs, query = '', filter = 'all') {
     (filter !== 'attention' || needsAttention(job)) &&
     (filter !== 'complete' || job.state === 'completed') &&
     (filter !== 'faults' || workspaceSnapshot(job).fault) &&
-    terms.every(term => [job.session, job.cwd, job.jobId, job.channelId, job.requestId, job.transport, jobDirection(job), stateLabel(job.state), jobLabel(job)].join(' ').toLocaleLowerCase().includes(term)));
+    terms.every(term => [job.session, job.cwd, job.jobId, job.channelId, job.requestId, job.transport, jobDirection(job), jobLabel(job)].join(' ').toLocaleLowerCase().includes(term)));
 }
 export function timelineKey(row) {
   return JSON.stringify([row.jobId, row.type, row.toolCallId || row.seq]);
@@ -83,7 +83,7 @@ export function timelineUpdate(previous, current, { force = false, jobChanged = 
 
 export function needsAttention(job) {
   const evidence = job.observationDetails;
-  return ['failed','unknown'].includes(job.state) || job.observationGap === true || workspaceSnapshot(job).fault || reviewPresentation(job.state, evidence)?.warning ||
+  return ['failed','unknown'].includes(job.state) || job.observationGap === true || workspaceSnapshot(job).fault ||
     (evidence?.schemaVersion === 1 && (evidence.sourceGap === true || evidence.commandNotStarted === true ||
       evidence.final?.sourceTruncated === true || (job.state === 'completed' && evidence.final?.availability === 'unavailable')));
 }
@@ -100,8 +100,7 @@ export function alertReceipts(win) {
     return JSON.stringify([job.version ?? job.updatedAt, job.state, job.observationGap,
       d?.sourceGap, d?.commandNotStarted, error?.failureCode, d?.final?.sourceTruncated,
       d?.final?.availability, d?.workspaceHealth?.status, d?.workspaceHealth?.code,
-      ...(error?.failurePhase || error?.failureCauseCode ? [error.failurePhase, error.failureCauseCode] : []),
-      ...(d?.reviewVerdict ? [d.reviewVerdict] : [])]);
+      ...(error?.failurePhase || error?.failureCauseCode ? [error.failurePhase, error.failureCauseCode] : [])]);
   }
   function isRead(job) {
     const key = prefix + job.jobId;

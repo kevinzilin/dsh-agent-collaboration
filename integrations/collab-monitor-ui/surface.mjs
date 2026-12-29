@@ -461,16 +461,12 @@ export function mountMonitor(root, api) {
     } else card.append(node('p','muted',['#'+row.seq,row.type,row.text,row.technical].filter(Boolean).join(' · ')));
     return card;
   }
-  function formatBody(body,text,raw,breaks,verdict) {
+  function formatBody(body,text,raw,breaks) {
     body.textContent='';
     if(raw)body.append(node('div','literal',text));
-    else {
-      const marker=verdict && '\n[REVIEW:'+verdict.toUpperCase()+']';
-      if(marker && text.trimEnd().endsWith(marker))text=text.trimEnd().slice(0,-marker.length).trimEnd();
-      renderMarkdown(body,text,lang,breaks);
-    }
+    else renderMarkdown(body,text,lang,breaks);
   }
-  function textReader(container,p,endpoint,seq,jobId=p.id,breaks,verdict) {
+  function textReader(container,p,endpoint,seq,jobId=p.id,breaks) {
     const preview = container.querySelector('.md');
     const body=div('md'),feedback=div('muted'),more=button('',null,()=>reader.load(),'action');
     container.append(body,feedback,more);
@@ -482,7 +478,7 @@ export function mountMonitor(root, api) {
           last=s.text;
           body.hidden=!last;
           if(preview)preview.hidden=!!last;
-          formatBody(body,last,p.raw,breaks,verdict);
+          formatBody(body,last,p.raw,breaks);
         }
         if(accessLost({code:s.error})){
           controls.revoke(jobId,{code:s.error});
@@ -498,7 +494,7 @@ export function mountMonitor(root, api) {
     });
     describe(more,t('读取全文','Read full text'));
     if(endpoint==='result') void reader.load();
-    return {dispose:reader.dispose,format(){if(last)formatBody(body,last,p.raw,breaks,verdict)}};
+    return {dispose:reader.dispose,format(){if(last)formatBody(body,last,p.raw,breaks)}};
   }
   function messageCard(card,j,row,p){
     const {sent,name}=messageIdentity(j,row,lang);
@@ -513,11 +509,11 @@ export function mountMonitor(root, api) {
     }
     const body=div('md');
     const breaks=p.mode==='conversation'?row.breaks:undefined;
-    card.format=()=>formatBody(body,row.text,p.raw,breaks,row.verdict);
+    card.format=()=>formatBody(body,row.text,p.raw,breaks);
     card.format();
     card.append(body);
     if(row.sourceTruncated)card.append(div('warn',t('来源文本已截断','Truncated at source')));
-    if(row.previewTruncated && api.text)card.reader=textReader(card,p,'text',row.seq,j.jobId,breaks,row.verdict);
+    if(row.previewTruncated && api.text)card.reader=textReader(card,p,'text',row.seq,j.jobId,breaks);
   }
   function makePanel(id){
     const p=board.pane(id);
@@ -822,9 +818,7 @@ export function mountMonitor(root, api) {
               window.hasMore||window.clipped?t('部分记录','Partial'):label(turn);
             entries.push({key:turn.jobId+'-divider',value:{divider:turnLabel(group.indexOf(turn),group.length)+' · '+note,jobId:turn.jobId}});
           }
-          const verdict=(turn.observationDetails??window?.observationDetails)?.reviewVerdict;
-          const final=verdict && items.findLast(row=>row.saved||row.actor?.role==='assistant');
-          for(const row of items)entries.push({key:row.saved?'saved':row.readingSeq?turn.jobId+'-msg-'+row.readingSeq:timelineKey(row),value:row===final?{...row,verdict}:row});
+          for(const row of items)entries.push({key:row.saved?'saved':row.readingSeq?turn.jobId+'-msg-'+row.readingSeq:timelineKey(row),value:row});
         }
         earlier.forEach((turn,i)=>{
           const prior=priorViews[i];
@@ -846,7 +840,7 @@ export function mountMonitor(root, api) {
             divider.title=t('查看轮次','View turn')+' · '+row.divider;
             card.append(divider);
           }
-          else if(row.saved)card.reader=textReader(card,p,'result',undefined,id,undefined,row.verdict);
+          else if(row.saved)card.reader=textReader(card,p,'result',undefined,id);
           else if(row.readingSeq){
             if(result)card.append(div('muted',t('来自公开对话的最终回复','Final reply from public conversation')));
             messageCard(card,owner,row,p);

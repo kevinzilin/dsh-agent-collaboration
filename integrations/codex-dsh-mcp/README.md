@@ -52,7 +52,7 @@ enabled_tools = [
 {"cwd":"D:/work/demo","session":"label-check","requestId":"label-check-1","access":"read","prompt":"读取 LABEL。\nfile_path=\"D:/work/demo/fixtures/带 空格.py\"\n返回实际值或读取失败原因。"}
 ```
 
-- 旧 `enabled_tools` 白名单需显式加入两个只读查询和 `collab_check_workspace`，重连后才可见。主动检查不等于只读查询；原生 DSH 写沙箱首次初始化有持久权限副作用，见[健康检查](../../docs/workspace-health.md)。缺少工具不影响原委派接口执行授权与预检。参见[权限与迁移](../../docs/project-access.md)。原生写入需要本方向 `develop` 授权，模型授权不能代替项目授权。纯审查优先内建读、搜、列目录，拒绝时给出已核实内容和缺口，不尝试绕行。
+- 旧 `enabled_tools` 白名单需显式加入两个只读查询和 `collab_check_workspace`，重连后才可见。主动检查不等于只读查询；原生 DSH 写沙箱首次初始化有持久权限副作用，见[健康检查](../../docs/workspace-health.md)。普通委派仍核验授权，不自动运行命令探针。参见[权限与迁移](../../docs/project-access.md)。原生写入需要本方向 `develop` 授权，模型授权不能代替项目授权。纯审查优先内建读、搜、列目录，拒绝时给出已核实内容和缺口，不尝试绕行。
 
 - 让 Codex “用 Antigravity 的 Gemini Neon、medium 强度审查当前项目”，再说“在刚才的会话切到 Gemini Carbon，强度改为 high，继续复核”。`antigravity_session catalog` 在临时会话查询原生 ID；指定 `model` 后读取该模型的强度。`delegate_to_antigravity` 首轮及空闲续聊可传 `model`、`reasoning_effort`，只切换用 `antigravity_session configure`。`history / status / close` 分别查询项目历史、检查已存会话、永久停用。原生进程可能需约 30 秒释放占用；空线程无法保证原 ID 恢复时拒绝替换。
 - Antigravity 不依赖 DSH 的 ACP 策略。需要项目固定版本的 ACPX、全局绝对路径 `agy acp` 启动项及已登录的 Antigravity。拒绝项目启动覆盖和自定义 ACPX 认证/审批策略，不注入 ACPX MCP，不转发 DSH 密钥；专用环境标记会使继承它的两个协作 MCP 拒绝回调。不假定第三方启动器一定继承标记。直接审批参数支持 `approve-reads` 和 `deny-all`。有项目授权时可传 `access:"develop"` 请求文件类审批，不提供操作系统沙箱。

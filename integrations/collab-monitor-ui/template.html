@@ -601,18 +601,7 @@ function stateLabel(state) {
   const labels = { accepted: '已接收', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消', cancelling: '请求取消中', unknown: '未知' };
   return typeof state === 'string' && own(labels, state) ? labels[state] : '未知';
 }
-function reviewPresentation(state, details, language = 'zh') {
-  if (state !== 'completed' || details?.schemaVersion !== 1) return;
-  const en = language === 'en';
-  switch (details.reviewVerdict) {
-    case 'pass': return { label: en ? 'Review passed' : '审查通过', warning: false };
-    case 'findings': return { label: en ? 'Findings' : '发现问题', warning: true };
-    case 'insufficient': return { label: en ? 'Insufficient evidence' : '证据不足', warning: true };
-  }
-}
 function jobLabel(job, language = 'zh') {
-  const review = reviewPresentation(job.state, job.observationDetails, language);
-  if (review) return review.label;
   return language === 'en' ? (['accepted','running','cancelling','completed','cancelled','failed'].includes(job.state) ? job.state : 'unknown') : stateLabel(job.state);
 }
 function pollDelay(jobs, { hidden = false, paused = false, hasMore = false } = {}) {
@@ -672,8 +661,6 @@ function observationPresentation(state, details, gap = false, language = 'zh', t
   const en = language === 'en';
   const { sourceGap, saved, truncated, unmarked, retention, technical } = observationEvidence(details, gap, language);
   const lines = [], facts = [];
-  const review = reviewPresentation(state, details, language);
-  if (review) lines.push((en ? 'Execution completed · ' : '执行完成 · ') + review.label);
   const failure = taskDiagnostic(state, details, language);
   const missing = state === 'completed' && details?.schemaVersion === 1 && details.final?.availability === 'unavailable';
   if (failure) {
@@ -696,14 +683,14 @@ function observationPresentation(state, details, gap = false, language = 'zh', t
       : saved ? (en ? 'Final reply saved; truncation unknown' : '最终回复已保存，截断情况未知')
       : details?.schemaVersion === 1 && details.final?.availability === 'unavailable' ? (en ? 'Final reply unavailable' : '最终回复暂不可用')
       : (en ? 'Final reply not confirmed' : '最终回复保存情况未确认');
-    lines.push((state === 'completed' && !blocked && !review ? (en ? 'Task completed. ' : '任务已完成，') : '') + result + (en ? '.' : '。'));
+    lines.push((state === 'completed' && !blocked ? (en ? 'Task completed. ' : '任务已完成，') : '') + result + (en ? '.' : '。'));
   }
   if (state === 'completed' && saved && toolFailed === true) lines.push(en ? 'The displayed activity includes a tool failure.' : '当前显示的活动中有工具调用失败。');
   if (sourceGap) lines.push(en ? 'Some live activity may be missing.' : '部分实时记录可能缺失。');
   if (retention) lines.push(en ? 'Only part of the snapshot is retained.' : '快照仅保留部分记录。');
   const confirmed = state === 'completed' && unmarked;
   if (technical) facts.push(technical);
-  return { summary: lines.join('\n'), technical: facts.join('\n'), latest: failure?.latest ?? blocked?.latest, warning: review?.warning || !!blocked || !!failure || missing || (!confirmed && (sourceGap || truncated || retention)) };
+  return { summary: lines.join('\n'), technical: facts.join('\n'), latest: failure?.latest ?? blocked?.latest, warning: !!blocked || !!failure || missing || (!confirmed && (sourceGap || truncated || retention)) };
 }
 
 // Never derive a check
@@ -926,7 +913,7 @@ function filterJobs(jobs, query = '', filter = 'all') {
     (filter !== 'attention' || needsAttention(job)) &&
     (filter !== 'complete' || job.state === 'completed') &&
     (filter !== 'faults' || workspaceSnapshot(job).fault) &&
-    terms.every(term => [job.session, job.cwd, job.jobId, job.channelId, job.requestId, job.transport, jobDirection(job), stateLabel(job.state), jobLabel(job)].join(' ').toLocaleLowerCase().includes(term)));
+    terms.every(term => [job.session, job.cwd, job.jobId, job.channelId, job.requestId, job.transport, jobDirection(job), jobLabel(job)].join(' ').toLocaleLowerCase().includes(term)));
 }
 function timelineKey(row) {
   return JSON.stringify([row.jobId, row.type, row.toolCallId || row.seq]);
@@ -956,7 +943,7 @@ function timelineUpdate(previous, current, { force = false, jobChanged = false, 
 
 function needsAttention(job) {
   const evidence = job.observationDetails;
-  return ['failed','unknown'].includes(job.state) || job.observationGap === true || workspaceSnapshot(job).fault || reviewPresentation(job.state, evidence)?.warning ||
+  return ['failed','unknown'].includes(job.state) || job.observationGap === true || workspaceSnapshot(job).fault ||
     (evidence?.schemaVersion === 1 && (evidence.sourceGap === true || evidence.commandNotStarted === true ||
       evidence.final?.sourceTruncated === true || (job.state === 'completed' && evidence.final?.availability === 'unavailable')));
 }
@@ -973,8 +960,7 @@ function alertReceipts(win) {
     return JSON.stringify([job.version ?? job.updatedAt, job.state, job.observationGap,
       d?.sourceGap, d?.commandNotStarted, error?.failureCode, d?.final?.sourceTruncated,
       d?.final?.availability, d?.workspaceHealth?.status, d?.workspaceHealth?.code,
-      ...(error?.failurePhase || error?.failureCauseCode ? [error.failurePhase, error.failureCauseCode] : []),
-      ...(d?.reviewVerdict ? [d.reviewVerdict] : [])]);
+      ...(error?.failurePhase || error?.failureCauseCode ? [error.failurePhase, error.failureCauseCode] : [])]);
   }
   function isRead(job) {
     const key = prefix + job.jobId;
@@ -2499,16 +2485,12 @@ function mountMonitor(root, api) {
     } else card.append(node('p','muted',['#'+row.seq,row.type,row.text,row.technical].filter(Boolean).join(' · ')));
     return card;
   }
-  function formatBody(body,text,raw,breaks,verdict) {
+  function formatBody(body,text,raw,breaks) {
     body.textContent='';
     if(raw)body.append(node('div','literal',text));
-    else {
-      const marker=verdict && '\n[REVIEW:'+verdict.toUpperCase()+']';
-      if(marker && text.trimEnd().endsWith(marker))text=text.trimEnd().slice(0,-marker.length).trimEnd();
-      renderMarkdown(body,text,lang,breaks);
-    }
+    else renderMarkdown(body,text,lang,breaks);
   }
-  function textReader(container,p,endpoint,seq,jobId=p.id,breaks,verdict) {
+  function textReader(container,p,endpoint,seq,jobId=p.id,breaks) {
     const preview = container.querySelector('.md');
     const body=div('md'),feedback=div('muted'),more=button('',null,()=>reader.load(),'action');
     container.append(body,feedback,more);
@@ -2520,7 +2502,7 @@ function mountMonitor(root, api) {
           last=s.text;
           body.hidden=!last;
           if(preview)preview.hidden=!!last;
-          formatBody(body,last,p.raw,breaks,verdict);
+          formatBody(body,last,p.raw,breaks);
         }
         if(accessLost({code:s.error})){
           controls.revoke(jobId,{code:s.error});
@@ -2536,7 +2518,7 @@ function mountMonitor(root, api) {
     });
     describe(more,t('读取全文','Read full text'));
     if(endpoint==='result') void reader.load();
-    return {dispose:reader.dispose,format(){if(last)formatBody(body,last,p.raw,breaks,verdict)}};
+    return {dispose:reader.dispose,format(){if(last)formatBody(body,last,p.raw,breaks)}};
   }
   function messageCard(card,j,row,p){
     const {sent,name}=messageIdentity(j,row,lang);
@@ -2551,11 +2533,11 @@ function mountMonitor(root, api) {
     }
     const body=div('md');
     const breaks=p.mode==='conversation'?row.breaks:undefined;
-    card.format=()=>formatBody(body,row.text,p.raw,breaks,row.verdict);
+    card.format=()=>formatBody(body,row.text,p.raw,breaks);
     card.format();
     card.append(body);
     if(row.sourceTruncated)card.append(div('warn',t('来源文本已截断','Truncated at source')));
-    if(row.previewTruncated && api.text)card.reader=textReader(card,p,'text',row.seq,j.jobId,breaks,row.verdict);
+    if(row.previewTruncated && api.text)card.reader=textReader(card,p,'text',row.seq,j.jobId,breaks);
   }
   function makePanel(id){
     const p=board.pane(id);
@@ -2860,9 +2842,7 @@ function mountMonitor(root, api) {
               window.hasMore||window.clipped?t('部分记录','Partial'):label(turn);
             entries.push({key:turn.jobId+'-divider',value:{divider:turnLabel(group.indexOf(turn),group.length)+' · '+note,jobId:turn.jobId}});
           }
-          const verdict=(turn.observationDetails??window?.observationDetails)?.reviewVerdict;
-          const final=verdict && items.findLast(row=>row.saved||row.actor?.role==='assistant');
-          for(const row of items)entries.push({key:row.saved?'saved':row.readingSeq?turn.jobId+'-msg-'+row.readingSeq:timelineKey(row),value:row===final?{...row,verdict}:row});
+          for(const row of items)entries.push({key:row.saved?'saved':row.readingSeq?turn.jobId+'-msg-'+row.readingSeq:timelineKey(row),value:row});
         }
         earlier.forEach((turn,i)=>{
           const prior=priorViews[i];
@@ -2884,7 +2864,7 @@ function mountMonitor(root, api) {
             divider.title=t('查看轮次','View turn')+' · '+row.divider;
             card.append(divider);
           }
-          else if(row.saved)card.reader=textReader(card,p,'result',undefined,id,undefined,row.verdict);
+          else if(row.saved)card.reader=textReader(card,p,'result',undefined,id);
           else if(row.readingSeq){
             if(result)card.append(div('muted',t('来自公开对话的最终回复','Final reply from public conversation')));
             messageCard(card,owner,row,p);

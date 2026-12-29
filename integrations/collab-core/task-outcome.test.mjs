@@ -22,14 +22,15 @@ async function setup(t, execute, trustedContext) {
   return { reader, service, identity, input, send, journal };
 }
 
-test('review verdicts are read-only projections and keep the answer and completed run intact', async t => {
+test('ordinary reply text stays intact without becoming status metadata', async t => {
   const answer = '无法核对测试记录。\n[REVIEW:INSUFFICIENT]';
   const f = await setup(t, async () => ({ ok: true, text: answer }), { sourceBackend: 'antigravity', transport: 'acp' });
   const { jobId, state, result } = await f.send('review');
   assert.equal(state, 'completed');
   assert.equal(result.answer, answer);
   for (const view of [await f.reader.status(jobId), (await f.reader.list()).jobs[0], await f.reader.events({ jobId })]) {
-    assert.equal(view.observationDetails.reviewVerdict, 'insufficient');
+    assert.equal(Object.hasOwn(view.observationDetails, 'reviewVerdict'), false);
+    assert.equal(view.observationDetails.final.characters, answer.length);
   }
   assert.doesNotMatch(await f.journal(jobId), /reviewVerdict/);
 });

@@ -111,18 +111,7 @@ export function stateLabel(state) {
   const labels = { accepted: '已接收', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消', cancelling: '请求取消中', unknown: '未知' };
   return typeof state === 'string' && own(labels, state) ? labels[state] : '未知';
 }
-export function reviewPresentation(state, details, language = 'zh') {
-  if (state !== 'completed' || details?.schemaVersion !== 1) return;
-  const en = language === 'en';
-  switch (details.reviewVerdict) {
-    case 'pass': return { label: en ? 'Review passed' : '审查通过', warning: false };
-    case 'findings': return { label: en ? 'Findings' : '发现问题', warning: true };
-    case 'insufficient': return { label: en ? 'Insufficient evidence' : '证据不足', warning: true };
-  }
-}
 export function jobLabel(job, language = 'zh') {
-  const review = reviewPresentation(job.state, job.observationDetails, language);
-  if (review) return review.label;
   return language === 'en' ? (['accepted','running','cancelling','completed','cancelled','failed'].includes(job.state) ? job.state : 'unknown') : stateLabel(job.state);
 }
 export function pollDelay(jobs, { hidden = false, paused = false, hasMore = false } = {}) {
@@ -182,8 +171,6 @@ export function observationPresentation(state, details, gap = false, language = 
   const en = language === 'en';
   const { sourceGap, saved, truncated, unmarked, retention, technical } = observationEvidence(details, gap, language);
   const lines = [], facts = [];
-  const review = reviewPresentation(state, details, language);
-  if (review) lines.push((en ? 'Execution completed · ' : '执行完成 · ') + review.label);
   const failure = taskDiagnostic(state, details, language);
   const missing = state === 'completed' && details?.schemaVersion === 1 && details.final?.availability === 'unavailable';
   if (failure) {
@@ -206,14 +193,14 @@ export function observationPresentation(state, details, gap = false, language = 
       : saved ? (en ? 'Final reply saved; truncation unknown' : '最终回复已保存，截断情况未知')
       : details?.schemaVersion === 1 && details.final?.availability === 'unavailable' ? (en ? 'Final reply unavailable' : '最终回复暂不可用')
       : (en ? 'Final reply not confirmed' : '最终回复保存情况未确认');
-    lines.push((state === 'completed' && !blocked && !review ? (en ? 'Task completed. ' : '任务已完成，') : '') + result + (en ? '.' : '。'));
+    lines.push((state === 'completed' && !blocked ? (en ? 'Task completed. ' : '任务已完成，') : '') + result + (en ? '.' : '。'));
   }
   if (state === 'completed' && saved && toolFailed === true) lines.push(en ? 'The displayed activity includes a tool failure.' : '当前显示的活动中有工具调用失败。');
   if (sourceGap) lines.push(en ? 'Some live activity may be missing.' : '部分实时记录可能缺失。');
   if (retention) lines.push(en ? 'Only part of the snapshot is retained.' : '快照仅保留部分记录。');
   const confirmed = state === 'completed' && unmarked;
   if (technical) facts.push(technical);
-  return { summary: lines.join('\n'), technical: facts.join('\n'), latest: failure?.latest ?? blocked?.latest, warning: review?.warning || !!blocked || !!failure || missing || (!confirmed && (sourceGap || truncated || retention)) };
+  return { summary: lines.join('\n'), technical: facts.join('\n'), latest: failure?.latest ?? blocked?.latest, warning: !!blocked || !!failure || missing || (!confirmed && (sourceGap || truncated || retention)) };
 }
 
 // Never derive a check

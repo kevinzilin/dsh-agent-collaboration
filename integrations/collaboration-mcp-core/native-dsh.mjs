@@ -5,7 +5,7 @@ import { senderFields, senderInstructions, senderObservation } from './sender.mj
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { lstat, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { accessField, checkNativeMode, resolveAccess, withReviewGuidance } from './access.mjs';
+import { accessField, checkNativeMode, resolveAccess, withAccessGuidance } from './access.mjs';
 
 const str = { type: 'string', minLength: 1 };
 const identity = { cwd: { ...str, description: 'Absolute path of the current project or explicit user choice; never infer from the MCP process directory.' }, session: { type: 'string', default: 'default' } };
@@ -107,7 +107,7 @@ export async function loadNativeDshService({ configPath = process.env.DSH_ACP_CO
   };
   const workspaceHealth = process.platform === 'win32' && allowed.includes('workspace-write') && trustedConfig.runtime?.mode === 'installed'
     ? createWorkspaceHealth({ root: join(dirname(root), 'workspace-health'), caller, policyHash: initial.hash, launch: trustedConfig.launch, verifyPolicy: check }) : undefined;
-  const adapter = await create({ root, trustedConfig, ...(v2 && { checkProjectMode, preparePrompt: withReviewGuidance,
+  const adapter = await create({ root, trustedConfig, ...(v2 && { checkProjectMode, preparePrompt: withAccessGuidance,
     ...(workspaceHealth && { workspaceHealth }), ...(allowed.includes('read-only') && { initialPermissionMode: 'read-only' }) }) });
   // Revalidate on every admission/config/resume, not merely when the MCP starts.
   // Active work is not silently rerouted on a policy edit; cleanup is always available.

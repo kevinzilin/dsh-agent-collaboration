@@ -65,8 +65,8 @@ Antigravity 使用上述辅助面板入口。Codex 从工具目录发现全局�
 - 失败和执行结果未知的任务只使用 [公开错误字段](../collab-core/error-codes.mjs) 解释原因。总览“最新记录”显示短原因，对话、执行和结果共享诊断摘要与下一步建议，展开可看 `observationDetails.failureCode` 和已保存的 `failureCauseCode`。没有可靠阶段就不推断，`EXECUTION_FAILED` 明示具体失败原因未保存。监控不会重发任务或重新加载服务。
 - 模型在任务执行时被拒绝（顶层 `MODEL_UNSUPPORTED`）显示“任务执行”。配置错误按 `failurePhase` 显示实际阶段。即使原因同为指定模型不受支持，配置时的 `configure_model` 仍显示“设置模型”。
 - `SESSION_OUTCOME_UNKNOWN` 可以说明需要登录、输出达到限制等已保存的原因，仍保留“执行结果未知”，先提示核对原任务、避免重复派发。`TURN_CANCELLED_AFTER_DENIAL` 可说明 Windows 拒绝的具体操作，同时提醒执行端已中止本轮，之前的修改可能保留。
-- DSH 沙箱工作区授权受阻时，`commandNotStarted` 表示至少一条命令未启动。已完成任务的总览和详情仍显示警示，窄栏也保留原因。任务状态和审查结论不变。
-- 任务执行状态与审查结论分开显示。`completed` 仍可在“已完成”中查找。只有独立保存且未截断的最终答复末行带有约定标记时，才按 [reviewVerdict](../collab-core/API.md#read-only-review-verdicts) 显示“审查通过”“发现问题”或“证据不足”。后两种同时进入“需关注”，标为已读后保留警示色和原结论。普通回复、请求文本和过程消息不推断审查通过。
+- DSH 沙箱工作区授权受阻时，`commandNotStarted` 表示至少一条命令未启动。已完成任务的总览和详情仍显示警示，窄栏也保留原因。任务执行状态不变。
+- 任务状态和提醒依据执行与观测记录。答复正文按普通消息显示，内容不参与状态、筛选或提醒计数。
 - `seq` 每 job 单调，从 1 开始；按任务保留独立 cursor。切换时取消本地读取，按请求 ID 丢弃迟到响应。
 - `nextSeq` 为返回页最后 seq 或原 afterSeq；`hasMore` 补读；普通增量游标不前进/逆行/事件超出页游标则拒绝。显式 `reset:true` 可重置游标并替换旧事件窗口，不能混入已撤回的旧记录。
 - `gap` sticky：持续展示观测缺口，而非宣称完整记录。

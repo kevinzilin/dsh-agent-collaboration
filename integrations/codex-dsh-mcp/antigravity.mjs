@@ -6,7 +6,7 @@ import { senderFields, senderInstructions, senderObservation } from '../collabor
 import { isAbsolute, resolve } from 'node:path';
 import { stat } from 'node:fs/promises';
 import { ERROR_CODES } from '../collab-core/projection.mjs';
-import { accessField, authorizeExternalAccess, reviewInstructions } from '../collaboration-mcp-core/access.mjs';
+import { accessField, authorizeExternalAccess, readOnlyInstructions } from '../collaboration-mcp-core/access.mjs';
 
 const identity = {
   cwd: { type: 'string', description: 'Existing absolute project directory, never the MCP launch directory.' },
@@ -19,7 +19,7 @@ const selection = {
 const actions = ['catalog', 'status', 'history', 'configure', 'close'];
 const schema = (properties, required) => ({ type: 'object', additionalProperties: false, properties, required });
 export const antigravityTools = [
-  { name: 'delegate_to_antigravity', description: 'Delegate a persistent Antigravity task. Returns a job receipt, not the answer. Use collab_wait/result. Reuse the same cwd and label for follow-ups. Specify model/effort on first send or when idle. Never retry or replace ambiguous sessions. ' + senderInstructions + ' ' + reviewInstructions,
+  { name: 'delegate_to_antigravity', description: 'Delegate a persistent Antigravity task. Returns a job receipt, not the answer. Use collab_wait/result. Reuse the same cwd and label for follow-ups. Specify model/effort on first send or when idle. Never retry or replace ambiguous sessions. ' + senderInstructions + ' ' + readOnlyInstructions,
     inputSchema: schema({ ...identity, ...selection, ...senderFields, requestId: { type: 'string', pattern: '^[a-zA-Z0-9_.:-]{1,128}$' }, prompt: { type: 'string', maxLength: 200000 },
       access: accessField, permissions: { type: 'string', enum: ['approve-reads', 'deny-all'], description: 'ACP approval policy, not an OS sandbox. approve-writes is only produced by explicit access:develop under the operator policy.' },
     }, ['cwd', 'prompt', 'requestId']) },

@@ -9,7 +9,7 @@ import { serveTools } from '../collaboration-mcp-core/protocol.mjs';
 import { codexSender, codexThread, senderInstructions } from '../collaboration-mcp-core/sender.mjs';
 import { monitorNames, monitorAccessDenied } from '../collaboration-mcp-core/monitor.mjs';
 import { resources, readResource, codexMonitorPresentation } from '../collab-monitor-ui/resources.mjs';
-import { accessTools, accessErrors, queryAccess, withReviewGuidance } from '../collaboration-mcp-core/access.mjs';
+import { accessTools, accessErrors, queryAccess, withAccessGuidance } from '../collaboration-mcp-core/access.mjs';
 import { collaborationRoot, collaborationTools, createCollaborationTools } from '../antigravity-codex-mcp/collaboration.mjs';
 import { desktopAction, desktopTools } from '../antigravity-codex-mcp/desktop-tools.mjs';
 import { createDesktopClient } from '../antigravity-codex-mcp/desktop-client.mjs';
@@ -75,7 +75,7 @@ export function startCodexDshMcp({ input = process.stdin, output = process.stdou
   // Writable services create the journal directory. A monitor-only connection
   // must work against a missing store without ever creating one.
   let agyJobs, jobs;
-  const agyService = () => agyJobs ??= service('antigravity', (request, context) => agy({ ...withReviewGuidance(request), action: 'send' }, { ...context, standalone }));
+  const agyService = () => agyJobs ??= service('antigravity', (request, context) => agy({ ...withAccessGuidance(request), action: 'send' }, { ...context, standalone }));
   const dshService = () => jobs ??= service('dsh', async (request, context) => {
     const acp = await native(); context.signal.throwIfAborted();
     return acp.execute({ ...request, namespace: 'codex' }, context);

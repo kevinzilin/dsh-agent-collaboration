@@ -6,12 +6,6 @@ const codes = new Set(['SINK_TIMEOUT', 'SINK_ERROR', 'SINK_OVERFLOW', 'EVENT_SIN
 // Task failures are not delivery gaps. Never infer them from warnings or activity.
 export const WINDOWS_GRANT_WARNING = 'WINDOWS_WORKSPACE_GRANT_DENIED: Windows blocked sandbox setup (Win32 5). At least one command did not start. Check workspace permissions before verifying again.';
 const healthStatuses = new Set(['healthy', 'permission-blocked', 'runtime-error', 'unknown', 'not-applicable', 'unchecked', 'stale']);
-const reviewVerdicts = ['pass', 'findings', 'insufficient'];
-export function reviewVerdict(answer) {
-  const text = answer.trimEnd();
-  const lastLine = text.slice(text.lastIndexOf('\n') + 1);
-  return reviewVerdicts.find(value => lastLine === `[REVIEW:${value.toUpperCase()}]`);
-}
 // Date.parse alone accepts non-ISO text and normalizes impossible calendar dates.
 function validCheckedAt(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)) return false;
@@ -57,7 +51,6 @@ export function publicObservationDetails(value, job) {
   } else if (value.final?.availability === 'unavailable') final.availability = 'unavailable';
   const workspaceHealth = publicWorkspaceHealth(value.workspaceHealth, value.backend);
   return { schemaVersion: 1, sourceGap: value.sourceGap === true, reasons, reasonUnknown: value.reasonUnknown === true || (value.sourceGap === true && !reasons.length), final, snapshotRetention: value.snapshotRetention === true,
-    ...(reviewVerdicts.includes(value.reviewVerdict) && { reviewVerdict: value.reviewVerdict }),
     ...(value.commandNotStarted === true && { commandNotStarted: true }),
     ...(workspaceHealth && { workspaceHealth }),
     ...failureFields(value.failureCode, value.failurePhase, value.failureCauseCode, job) };
@@ -95,7 +88,6 @@ export function snapshotEvidence(snapshot) {
       ? { availability: 'independently_saved', sourceTruncated: result.truncated === true, characters: result.answer.length }
       : { ...emptyFinal(), availability: result ? 'unavailable' : 'unknown' };
   return { reasons: [...reasons.values()], final, truncated: result?.truncated === true,
-    reviewVerdict: final.sourceTruncated === false ? reviewVerdict(result.answer) : undefined,
     sourceGap: snapshot?.job?.observationGap === true,
     ...failureFields(result?.error?.code, result?.error?.details?.phase, result?.error?.details?.causeCode, snapshot?.job),
     workspaceHealth: snapshot?.job?.metadataOnly ? undefined : publicWorkspaceHealth(result?.workspaceHealth, snapshot?.job?.backend),
@@ -108,7 +100,6 @@ export function summarizeEvidence(evidence, observedJob) {
   if (evidence.truncated) reasons.push({ code: 'SOURCE_TRUNCATED' });
   const sourceGap = observedJob?.observationGap === true || evidence.sourceGap || reasons.length > 0;
   return publicObservationDetails({ schemaVersion: 1, sourceGap, reasons, final: evidence.final,
-    reviewVerdict: observedJob?.state === 'completed' ? evidence.reviewVerdict : undefined,
     failureCode: evidence.failureCode, failurePhase: evidence.failurePhase, failureCauseCode: evidence.failureCauseCode,
     commandNotStarted: observedJob?.backend === 'dsh' && observedJob.transport === 'acp' && evidence.grantWarning,
     workspaceHealth: observedJob?.metadataOnly ? undefined : evidence.workspaceHealth, backend: observedJob?.backend }, observedJob);

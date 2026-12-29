@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isAbsolute, join } from 'node:path';
 import { bindRuntimeModule } from '../../integrations/collaboration-mcp-core/runtime-module.mjs';
-import { codexReviewInstructions, withReviewGuidance } from '../../integrations/collaboration-mcp-core/access.mjs';
+import { codexReadOnlyInstructions, withAccessGuidance } from '../../integrations/collaboration-mcp-core/access.mjs';
 
 const clientModule = import('./acp-client.js');
 const taskClient = await bindRuntimeModule(clientModule, ['openSession', 'prepareTaskSession', 'disposeClient']);
@@ -93,7 +93,7 @@ export function registerRouting(ctx, config, { defineTool, subprocessRunHandle }
       name: `subagent_${backend}`,
       description: `Delegate a standalone task to ${backend}; returns a managed child name immediately and delivers its final response later. No follow-up messages. Explicit model/effort selections are validated against the backend before any prompt; no fallback or automatic retry. Query list_external_agent_models for exact choices.`,
       parameters: {
-        prompt: { type: 'string', required: true, description: 'Self-contained task; the child does not inherit this conversation.' + (backend === 'codex' ? ' ' + codexReviewInstructions : '') },
+        prompt: { type: 'string', required: true, description: 'Self-contained task; the child does not inherit this conversation.' + (backend === 'codex' ? ' ' + codexReadOnlyInstructions : '') },
         description: { type: 'string', required: true, description: 'Short task label in the user’s language.' },
         name: { type: 'string', description: 'Optional unique child name, lowercase letters/digits/hyphens, max 32 characters.' },
         cwd: { type: 'string', description: 'Child working directory; omitted inherits the parent directory.' },
@@ -110,7 +110,7 @@ export function registerRouting(ctx, config, { defineTool, subprocessRunHandle }
         if (!exec.agent) throw new Error('Requires a calling agent');
         for (const key of ['prompt','description']) if (args[key] !== undefined && !args[key].trim()) throw new Error(`${key} cannot be blank`);
         const options = modelOptions(args);
-        const text = backend === 'codex' ? withReviewGuidance({ backend, permissions: 'approve-reads', prompt: args.prompt }).prompt : args.prompt;
+        const text = backend === 'codex' ? withAccessGuidance({ backend, permissions: 'approve-reads', prompt: args.prompt }).prompt : args.prompt;
         const started = await ctx.subagents.startActivation({ provider: providerName, parent: exec.agent, prompt: [{ type: 'text', text }], label: args.description, ...(args.cwd === undefined ? {} : { cwd: args.cwd }), ...(args.name === undefined ? {} : { name: args.name }), ...(Object.keys(options).length ? { agentOptions: options } : {}), signal: exec.signal, delivery: 'parent' });
         return { kind: 'activation', name: started.name };
       },

@@ -9,7 +9,7 @@ import { buildMonitorHtml } from './build-monitor-client.mjs';
 import { publicExecutionSelection } from '../integrations/collab-core/projection.mjs';
 import { summarizeSnapshot, WINDOWS_GRANT_WARNING } from '../integrations/collab-core/observation-details.mjs';
 
-const reviews = ['缺少测试记录，无法判定通过。\n[REVIEW:INSUFFICIENT]', '已核对库存扣减和回滚记录。\n[REVIEW:PASS]', '已整理付款记录。']
+const replies = ['发现问题，请核对库存。\n[REVIEW:FINDINGS]', '缺少测试记录。\n[REVIEW:INSUFFICIENT]', '已整理付款记录。']
   .map(answer => ({ answer, details: summarizeSnapshot({job:{state:'completed'},result:{answer}}) }));
 const diagnosis=(code,state='failed',details)=>({state,observationDetails:summarizeSnapshot({job:{state},
   result:{error:{code,details,message:'PRIVATE_DIAGNOSTIC'}}})});
@@ -30,12 +30,11 @@ const diagnostics = {
   limit:diagnosis('SESSION_OUTCOME_UNKNOWN','unknown',{causeCode:'OUTPUT_LIMIT'}),
   model:diagnosis('MODEL_UNSUPPORTED'),
   grant:diagnosis('WINDOWS_WORKSPACE_GRANT_DENIED'),
-  completed:completedGrant(reviews[2].answer),
-  reviewed:completedGrant(reviews[1].answer),
+  completed:completedGrant(replies[2].answer),
 };
 
 // Serialized into the monitor module. All jobs and both paging APIs are local.
-async function exercise(host, stop, width, reviews, diagnostics, reported) {
+async function exercise(host, stop, width, replies, diagnostics, reported) {
   const failures = [];
   const check = (ok, message) => { if (!ok) failures.push(message); };
   const settle = () => new Promise(resolve => setTimeout(resolve, 200));
@@ -54,9 +53,9 @@ async function exercise(host, stop, width, reviews, diagnostics, reported) {
   if(stop==='editing'){
     for(let i=5;i<85;i++)jobs.push({...jobs[2],jobId:'demo-'+i,channelId:'session-'+i,session:'商城回归-'+i});
   }
-  if(stop==='review'){
-    jobs.length=reviews.length;
-    jobs.forEach((j,i)=>Object.assign(j,{state:'completed',observationDetails:reviews[i].details}));
+  if(stop==='replies'){
+    jobs.length=replies.length;
+    jobs.forEach((j,i)=>Object.assign(j,{state:'completed',observationDetails:replies[i].details}));
   }
   if(stop==='roundalert')Object.assign(jobs[3],diagnostics.generic);
   const longTools=stop==='toolalert'||stop==='toolreading';
@@ -70,7 +69,7 @@ async function exercise(host, stop, width, reviews, diagnostics, reported) {
     '记录 ' + i + ' · 核对订单数量、支付状态和库存变动，确认退款后可以重新下单。').join('\n\n');
   function page({ jobId, afterSeq }, chat) {
     const { createdAt:occurredAt, state } = jobs.find(j => j.jobId === jobId);
-    const report = stop==='review' ? reviews[jobs.findIndex(j=>j.jobId===jobId)].answer :
+    const report = stop==='replies' ? replies[jobs.findIndex(j=>j.jobId===jobId)].answer :
       state === 'running'||stop==='toolreading' ? body : state === 'failed' ? '无法读取仓库记录。' : '测试通过，已核对发货数量和退款记录。';
     const records = [
       { kind: 'message.completed', actor: {role:'user'}, payload: {text:'请核对回归测试结果。'} },
@@ -174,7 +173,7 @@ async function exercise(host, stop, width, reviews, diagnostics, reported) {
   }
   if(stop==='grant'){
     click('[aria-label="1 项需关注"]');await settle();
-    for(const [entry,label] of [[diagnostics.grant,'失败'],[diagnostics.completed,'已完成'],[diagnostics.reviewed,'审查通过']]){
+    for(const [entry,label] of [[diagnostics.grant,'失败'],[diagnostics.completed,'已完成']]){
       jobs[0]={...jobs[0],...entry};
       controller.refresh();await settle();
       const latest=one('.rows .diagnostic');
@@ -261,14 +260,14 @@ async function exercise(host, stop, width, reviews, diagnostics, reported) {
     }
     return failures;
   }
-  if(stop==='review'){
+  if(stop==='replies'){
     const badges=all('.badge');
-    check(badges.map(b=>b.innerText).join('/')==='证据不足/审查通过/已完成'&&badges.every(hit),'审查与普通执行的状态未区分');
-    check(badges[0].classList.contains('warn')&&badges[1].classList.contains('ok')&&hit(one('[aria-label="1 项需关注"]')),'证据不足未单独提醒');
-    check(hit(one('.evidence.fault summary'))&&one('.evidence.fault summary').innerText.includes('执行完成 · 证据不足')&&
-      one('.log').innerText.includes('缺少测试记录')&&!one('.log').innerText.includes('[REVIEW:'),'执行状态、审查结论或正文排版不正确');
+    check(badges.length===3&&badges.every(b=>hit(b)&&b.classList.contains('ok')&&b.innerText==='已完成')&&
+      one('.attention').hidden&&!one('.evidence.fault'),'正文改变了执行状态或触发提醒');
+    const marker='[REVIEW:FINDINGS]';
+    check(one('.log').innerText.includes(marker),'排版隐藏了消息末行');
     click('[aria-label="查看原文"]');
-    check(one('.log').innerText.includes('[REVIEW:INSUFFICIENT]'),'查看原文缺少完整审查标记');
+    check(one('.log').innerText.includes(replies[0].answer),'原文未保留完整消息');
     click('[aria-label="返回排版"]');
     return failures;
   }
@@ -444,7 +443,7 @@ try {
   for(const host of ['codex','antigravity','dsh']){
     cases.push([host,'settlementAuth',355],[host,'settlementAuthWide',980]);
     cases.push([host,'settlement',355],[host,'settlementWide',980],[host,'diagnostic',355],[host,'causes',355],[host,'roundalert',355],[host,'toolalert',355],[host,'toolreading',355],[host,'grant',355],
-      [host,'review'],[host,'live',380],[host,'longalert',355],[host,'layout',980,380],[host,'editing',720,380]);
+      [host,'replies'],[host,'live',380],[host,'longalert',355],[host,'layout',980,380],[host,'editing',720,380]);
   }
   if (shots) cases.push(['codex','board'], ['codex','focus'], ['codex','model',380], ['dsh','model',380], ['antigravity','model',380], ['antigravity','alert'], ['antigravity','small',980,355],
     ['dsh','narrow',720,380], ['dsh','result',720], ['dsh','activity',720]);
@@ -454,7 +453,7 @@ try {
     const reported = publicExecutionSelection(host === 'dsh' ? 'codex' : 'dsh', {
       model:host === 'dsh' ? 'gpt-6.3-astra' : '["private-route","gpt-6.3-astra"]', reasoningEffort:'high'
     });
-    const run = `(${exercise})('${host}', '${stop}', ${width}, ${JSON.stringify(reviews)}, ${JSON.stringify(diagnostics)}, ${JSON.stringify(reported)})
+    const run = `(${exercise})('${host}', '${stop}', ${width}, ${JSON.stringify(replies)}, ${JSON.stringify(diagnostics)}, ${JSON.stringify(reported)})
       .catch(error => [error.message])
       .then(errors => parent.document.body.dataset.result = encodeURIComponent(JSON.stringify(errors)));`;
     // Chrome's outer window includes platform-dependent decorations.

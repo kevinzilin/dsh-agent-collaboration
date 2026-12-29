@@ -15,18 +15,17 @@ export const accessField = {
   type: 'string', enum: ['read', 'review', 'develop', 'full'],
   description: 'Per-turn intent. Check collab_access first. read/review use native read-only or ACP read approvals; develop uses the operator-approved explicit-cwd workspace-write policy (native sandbox for DSH, bounded ACP write approvals for external agents). full remains separately authorized and never follows develop. Never combine with permissions or permissionMode.',
 };
-const reviewResult = 'Respect stricter task restrictions. Report verified evidence and gaps. For code reviews only, finish with one standalone line: [REVIEW:PASS] if verified, [REVIEW:FINDINGS] for concrete issues, or [REVIEW:INSUFFICIENT] if the required evidence is unavailable. Never infer a pass from missing evidence.';
-export const reviewInstructions = 'For read-only reviews, use built-in file listing, reading and search tools. Do not invoke a shell, terminal, scripts or other agents. ' + reviewResult;
-export const codexReviewInstructions = 'For local read-only reviews, Codex may use read-only commands inside the confirmed native read-only sandbox in the requested project, e.g. rg, Get-Content, git --no-pager diff --no-ext-diff --no-textconv and git --no-pager show --no-ext-diff --no-textconv. Do not write, run project scripts, use network or remote repositories, escalate permissions or delegate. ' + reviewResult;
+export const readOnlyInstructions = 'For read-only tasks, use built-in file listing, reading and search tools. Do not invoke a shell, terminal, scripts or other agents. Respect stricter task restrictions.';
+export const codexReadOnlyInstructions = 'For local read-only tasks, Codex may use read-only commands inside the confirmed native read-only sandbox in the requested project, e.g. rg, Get-Content, git --no-pager diff --no-ext-diff --no-textconv and git --no-pager show --no-ext-diff --no-textconv. Do not write, run project scripts, use network or remote repositories, escalate permissions or delegate. Respect stricter task restrictions.';
 
 // Add guidance only to the actual execution, never to stored user text or the
 // request hash. This is a hint; it is not the enforcement boundary.
-export function withReviewGuidance(request, confirmedMode = request.executionConfig?.permissionMode) {
+export function withAccessGuidance(request, confirmedMode = request.executionConfig?.permissionMode) {
   const native = request.backend === 'dsh';
   if (native ? !['read-only', 'workspace-write'].includes(confirmedMode) : request.permissions !== 'approve-reads') return request;
   const hint = native && confirmedMode === 'workspace-write'
     ? 'If Windows reports sandbox-local workspace grant failed (Win32 5), the command did not run. Stop command attempts. Do not escalate, change Windows permissions or switch executors. Report unfinished checks separately from edits and actual test failures.'
-    : 'Collaboration policy: use read-only tools. ' + (request.backend === 'codex' ? codexReviewInstructions : reviewInstructions);
+    : 'Collaboration policy: use read-only tools. ' + (request.backend === 'codex' ? codexReadOnlyInstructions : readOnlyInstructions);
   const prompt = `${hint}\n\n${request.prompt}`;
   return Buffer.byteLength(prompt) <= 1024 * 1024 ? { ...request, prompt } : request;
 }

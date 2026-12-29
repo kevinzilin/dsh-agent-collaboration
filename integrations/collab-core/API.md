@@ -117,10 +117,6 @@ Final `{text}` (or `{answer}`) becomes `result.answer` plus an authoritative ass
 
 Warnings, dynamic limitations and truncation are also surfaced as `observation.gap` events with a safe `reason` and sticky `job.observationGap`, so event-only monitors can display them. The two static generic projection caveats remain in result limitations without flagging every otherwise-successful job as incomplete. Final truncation propagates to `result.truncated` and `message.completed.payload.truncated`.
 
-### Read-only review verdicts
-
-For a completed run, the reader checks the last nonblank line of the separately saved, untruncated answer. An exact `[REVIEW:PASS]`, `[REVIEW:FINDINGS]` or `[REVIEW:INSUFFICIENT]` line sets `observationDetails.reviewVerdict` to `pass`, `findings` or `insufficient`. The field describes the reviewer's conclusion. It is absent for unmarked replies and metadata-only records. It leaves the answer, journal, execution state and delivery evidence untouched.
-
 ### Public failure diagnostics
 
 The service and read-only reader derive `observationDetails` from the same snapshot for `status`, `list` and every `events` page. Service `wait` returns this view in `job`. No extra result request or journal rewrite is needed.

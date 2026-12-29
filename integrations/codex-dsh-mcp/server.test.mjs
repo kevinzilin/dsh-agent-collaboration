@@ -9,7 +9,7 @@ import { createCollaborationService, createCollaborationReader } from '../collab
 import { startCodexDshMcp } from './server.mjs';
 import { boundOperation, sendResult, workerFailure } from './antigravity-worker.mjs';
 import { dispatchAntigravity, workerEnv } from './antigravity.mjs';
-import { reviewInstructions } from '../collaboration-mcp-core/access.mjs';
+import { readOnlyInstructions } from '../collaboration-mcp-core/access.mjs';
 
 async function setup(t, overrides = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'codex-dsh-test-'));
@@ -104,7 +104,7 @@ test('Codex wire keeps the original denied job, does not send on replay, then ac
   const {call} = f.connect({agy:async input=>{
     sent++;
     assert.equal(input.permissions,'approve-reads');
-    assert.ok(input.prompt.includes(reviewInstructions));
+    assert.ok(input.prompt.includes(readOnlyInstructions));
     return {ok:true,stopReason:'end_turn',...(sent === 1 ? {text:'  ',taskFailure:'PERMISSION_DENIED'} : {text:'verified report'})};
   }});
   const name='delegate_to_antigravity', review={...f.request,access:'review'};
@@ -600,6 +600,6 @@ test('standalone Codex checks develop before queueing and restores read approval
   assert.deepEqual(calls.map(c=>c.permissions),['approve-writes','approve-reads']);
   assert.equal(calls[0].session,calls[1].session);
   assert.equal(calls[0].prompt,request.prompt);
-  assert.ok(calls[1].prompt.includes(reviewInstructions));
+  assert.ok(calls[1].prompt.includes(readOnlyInstructions));
   assert.ok(calls[1].prompt.endsWith(request.prompt));
 });

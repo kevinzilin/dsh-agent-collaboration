@@ -30,7 +30,7 @@ import { bindRuntimeModule } from '../collaboration-mcp-core/runtime-module.mjs'
 import { standaloneInstructions, standaloneTools } from '../collaboration-mcp-core/standalone.mjs';
 import { standaloneAccess } from '../collaboration-mcp-core/project-grants.mjs';
 import { modelCatalog, withTemporarySession } from '../collaboration-mcp-core/model-catalog.mjs';
-import { accessField, accessTools, queryAccess, validateExternalApproval, codexReviewInstructions, withReviewGuidance } from '../collaboration-mcp-core/access.mjs';
+import { accessField, accessTools, queryAccess, validateExternalApproval, codexReadOnlyInstructions, withAccessGuidance } from '../collaboration-mcp-core/access.mjs';
 
 const taskClient = await bindRuntimeModule(import('../../plugins/external-agent-routing/acp-client.js'), ['AcpClient', 'prepareTaskSession']);
 const SERVER_VERSION = '1.1.0';
@@ -71,7 +71,7 @@ async function codexModels(args, signal) {
 }
 const projectTools = accessTools('antigravity');
 const codexSendSchema = { type: 'object', additionalProperties: false, properties: {
-  ...senderFields, access: accessField, prompt: { type: 'string', description: 'The task or follow-up message for Codex. ' + codexReviewInstructions },
+  ...senderFields, access: accessField, prompt: { type: 'string', description: 'The task or follow-up message for Codex. ' + codexReadOnlyInstructions },
   requestId: { type: 'string', description: 'Stable request identity managed internally. Reuse only for identical input; never retry uncertain submissions under a new ID.' },
   cwd: { type: 'string', description: 'Required absolute project directory. Do not use the MCP server startup directory implicitly.' },
   session: { type: 'string', description: 'Persistent session label. Defaults to default.' },
@@ -134,7 +134,7 @@ const tools = [
     name: 'codex_exec',
     description: 'One-shot Codex review in a native read-only sandbox. Returns the full public reply up to 16 MiB. It does not use or update a persistent conversation.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
-      prompt: { type: 'string', description: codexReviewInstructions }, cwd: { type: 'string' }, permissions: { type: 'string', enum: ['approve-reads', 'deny-all'] }, timeout: { type: 'integer', minimum: 10, maximum: 1800 },
+      prompt: { type: 'string', description: codexReadOnlyInstructions }, cwd: { type: 'string' }, permissions: { type: 'string', enum: ['approve-reads', 'deny-all'] }, timeout: { type: 'integer', minimum: 10, maximum: 1800 },
     }, required: ['prompt', 'cwd'] },
   },
 ];
@@ -204,7 +204,7 @@ export async function execOnce(args, resolveLauncher = codexCatalogArgv) {
     await withTemporarySession({ AcpClient, cwd, signal, timeoutMs, onUpdate }, argv, async (client, session) => {
       await prepareTaskSession(client, session, { backend: 'codex', permissions, signal });
       sessionId = session.sessionId;
-      const task = withReviewGuidance({ backend: 'codex', permissions, prompt: args.prompt });
+      const task = withAccessGuidance({ backend: 'codex', permissions, prompt: args.prompt });
       const reply = await client.prompt('codex', sessionId, [{ type: 'text', text: task.prompt }]);
       if (reply.stopReason !== 'end_turn') throw error('One-shot Codex did not complete.', 'CODEX_EXEC_FAILED');
     });
@@ -274,7 +274,7 @@ const native = () => nativePromise ??= Promise.resolve().then(() => nativeServic
 }).catch(e => { nativePromise = undefined; throw e; });
 const runnerExecutor = createRunnerExecutor({ run, withSessionLock, projectAccess });
 const execute = async (input, context) => input.backend === 'dsh'
-  ? (await native()).execute(input, context) : runnerExecutor(withReviewGuidance(input), context);
+  ? (await native()).execute(input, context) : runnerExecutor(withAccessGuidance(input), context);
 let readerPromise;
 const monitor = monitorResources ?? monitorModule;
 let closed = false;

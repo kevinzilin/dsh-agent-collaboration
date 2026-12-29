@@ -7,7 +7,7 @@ import { createDshAcpService } from './index.mjs';
 import { createCollaborationReader, createCollaborationService } from '../collab-core/index.mjs';
 import { createNativeDshTools } from '../collaboration-mcp-core/native-dsh.mjs';
 import { createWorkspaceHealth } from '../collaboration-mcp-core/workspace-health.mjs';
-import { queryAccess, withReviewGuidance } from '../collaboration-mcp-core/access.mjs';
+import { queryAccess, withAccessGuidance } from '../collaboration-mcp-core/access.mjs';
 
 const options = (model = 'model-a', effort = 'low') => [{ id: 'model', type: 'select', currentValue: model, options: ['model-a', 'model-b'].map(value => ({ value })) }, ...(model === 'model-a' ? [{ id: 'reasoning_effort', type: 'select', currentValue: effort, options: ['low', 'high'].map(value => ({ value })) }] : [])];
 const nativePolicy = permissionMode => ({ permissionMode, sandboxMode: permissionMode, approvalPolicy: permissionMode === 'danger-full-access' ? 'never' : 'ask' });
@@ -798,7 +798,7 @@ test('v2 rejects unknown task fields, outside snapshot and legacy approval escal
 async function healthSetup(t, flags = {}) {
   const x = await setup(t, flags), checks = [], invalidations = [];
   const create = (trustedConfig = x.config) => x.create(trustedConfig, {
-    preparePrompt: withReviewGuidance,
+    preparePrompt: withAccessGuidance,
     async checkProjectMode(cwd, mode) {
       if (flags.revoked && mode === 'workspace-write') throw Object.assign(new Error('denied'), { code: 'PROJECT_ACCESS_DENIED' });
     },
@@ -895,74 +895,49 @@ test('collab_access observes only a warm matching idle write session without RPC
   assert.equal((await read('other')).status, 'unchecked');
 });
 
-test('preflight: check inherited writes, refresh on upgrade across restart, and skip reads', async t => {
-  const flags = {}, x = await healthSetup(t, flags), { service, request, write, id } = x;
-  const first = await service.execute(request('new', write));
-  assert.deepEqual(first.workspaceHealth, { status: 'healthy', promptSubmitted: true });
-  const { cwd, nativeSessionId } = await service.status(id);
-  assert.deepEqual(x.checks, [{ cwd, nativeSessionId, refresh: true }]);
-  assert.deepEqual(x.calls.find(c => c.method === 'control/probe'), { method: 'control/probe', cwd, sessionId: nativeSessionId });
-  const at = x.methods().indexOf('control/probe');
-  assert.deepEqual(x.methods().slice(at - 1, at + 3), ['control/get', 'control/probe', 'control/get', 'session/prompt']);
-  flags.check = ({ refresh, run }) => refresh ? run() : { status: 'healthy', cached: true };
-  assert.equal((await service.execute(request('cached'))).workspaceHealth.status, 'healthy');
-  assert.equal((await service.execute(request('read', { permissionMode: 'read-only' }))).workspaceHealth, undefined);
-  await service.configure({ ...id, ...write });
+test('command health is diagnostic only for explicit, inherited and resumed writes', async t => {
+  const flags = {}, x = await healthSetup(t, flags), { service, request, id, write } = x;
+  const { nativeSessionId } = await service.configure({ ...id, ...write });
+  flags.probe = () => ({ status: 'permission-blocked', code: 'WINDOWS_WORKSPACE_GRANT_DENIED' });
+  assert.equal((await service.probe(id)).status, 'permission-blocked');
+  const turn = request('first', write);
+  const result = await service.execute(turn);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.workspaceHealth, undefined);
+  const count = x.calls.length;
+  assert.equal((await service.execute(turn)).status, 'unknown');
+  await assert.rejects(service.execute({ ...turn, prompt: 'changed' }), { code: 'DSH_ACP_REQUEST_CONFLICT' });
+  assert.equal(x.calls.length, count);
+  assert.equal((await service.execute(request('inherited'))).status, 'completed');
   await service.dispose();
   const resumed = x.create();
-  assert.equal((await resumed.execute(request('upgraded'))).status, 'completed');
-  await resumed.dispose();
-  assert.equal((await x.create().execute(request('same'))).workspaceHealth.status, 'healthy');
-   assert.ok(x.checks.every(c => c.refresh === true));
-   assert.ok(x.checks.every(c => c.nativeSessionId === nativeSessionId));
-  assert.equal(x.methods().filter(m => m === 'control/probe').length, 4);
-  assert.equal(x.methods().filter(m => m === 'session/new').length, 1);
+  assert.equal((await resumed.execute(request('after-restart'))).status, 'completed');
+  assert.equal((await resumed.execute(request('read', { permissionMode: 'read-only' }))).status, 'completed');
+  assert.equal(x.checks.length, 1);
+  assert.deepEqual(x.calls.filter(c => c.method === 'session/prompt').map(c => c.sessionId), Array(4).fill(nativeSessionId));
 });
 
-test('preflight: definite refusals and store failures are idle but the original request is never replayed', async t => {
-  const flags = {}, x = await healthSetup(t, flags), { service, id, request, write } = x;
-  for (const [name, status, code] of [['denied', 'permission-blocked', 'WINDOWS_WORKSPACE_GRANT_DENIED'], ['runtime', 'runtime-error', 'WORKSPACE_PROBE_FAILED'], ['store', 'runtime-error', 'WORKSPACE_PROBE_FAILED']]) {
-    flags.probe = () => ({ status, code, detail: 'PRIVATE' });
-    if (name === 'store') flags.check = () => { throw Object.assign(new Error('PRIVATE'), { code: 'WORKSPACE_HEALTH_STORE_UNAVAILABLE' }); };
-    const input = request(name, name === 'denied' ? write : undefined);
-    const result = await service.execute(input);
-    assert.equal(result.status, 'failed'); assert.equal(result.ok, false);
-    assert.deepEqual(result.error, { code });
-    assert.deepEqual(result.workspaceHealth, { status, code, promptSubmitted: false });
-    assert.equal((await service.status(id)).state, 'idle');
-    const count = x.calls.length;
-    assert.equal((await service.execute(input)).status, 'unknown');
-    await assert.rejects(service.execute({ ...input, prompt: 'changed' }), { code: 'DSH_ACP_REQUEST_CONFLICT' });
-    assert.equal(x.calls.length, count);
-  }
-  assert.equal(x.methods().includes('session/prompt'), false);
-  assert.doesNotMatch(JSON.stringify((await ledgerEntry(x)).value), /PRIVATE|WINDOWS_WORKSPACE_GRANT_DENIED/);
-  delete flags.check; delete flags.probe;
-  assert.equal((await service.execute(request('fresh'))).status, 'completed');
-});
-
-test('preflight: recheck grant, live identity, permission and selection after cache or probe', async t => {
+test('admission: recheck grant, live identity, permission and selection before submission', async t => {
   for (const change of ['grant', 'identity', 'permission', 'selection']) {
     const flags = {}, x = await healthSetup(t, flags), { service, id, request, write } = x;
     const input = request(change, write);
-    flags.check = () => {
+    flags.subscribe = () => {
       if (change === 'grant') flags.revoked = true;
       if (change === 'identity') flags.responseOverride = { sessionId: 'another-native' };
       if (change === 'permission') Object.assign(x.states.get('native-1'), nativePolicy('read-only'));
       if (change === 'selection') x.states.get('native-1').options = options('model-b');
-      return { status: 'healthy', cached: true };
     };
     if (change === 'identity') {
       const result = await service.execute(input);
-      assert.equal(result.status, 'unknown'); assert.equal(result.workspaceHealth.promptSubmitted, false);
-    } else await assert.rejects(service.execute(input), e => e.code === (change === 'grant' ? 'PROJECT_ACCESS_DENIED' : 'DSH_ACP_CONFIGURATION_MISMATCH') && e.details.workspaceHealth.promptSubmitted === false);
+      assert.equal(result.status, 'unknown'); assert.equal(result.workspaceHealth, undefined);
+    } else await assert.rejects(service.execute(input), e => e.code === (change === 'grant' ? 'PROJECT_ACCESS_DENIED' : 'DSH_ACP_CONFIGURATION_MISMATCH'));
     assert.equal((await service.status(id)).state, change === 'grant' ? 'idle' : change === 'identity' ? 'unknown' : 'configuration_failed');
     assert.equal((await service.execute(input)).status, 'unknown');
     assert.equal(x.methods().includes('session/prompt'), false);
   }
 });
 
-test('preflight: reserve inherited requests before a failing first get, including across explicit repair', async t => {
+test('admission: reserve inherited requests before a failing first get, including across explicit repair', async t => {
   const flags = {}, x = await healthSetup(t, flags), { service, id, request, write } = x;
   await service.configure({ ...id, ...write });
   flags.controlError = { method: 'get', code: 'DSH_ACP_CONTROL_DENIED' };
@@ -973,17 +948,16 @@ test('preflight: reserve inherited requests before a failing first get, includin
   assert.equal(x.checks.length, 0); assert.equal(x.methods().includes('session/prompt'), false);
 });
 
-test('preflight: authorization lost in the cache coordinator is never a runtime failure or a retry', async t => {
-  const flags = {}, x = await healthSetup(t, flags), { service, id, request, write } = x;
-  const input = request('denied', write);
+test('manual probe: coordinator errors cannot grant access or trigger a prompt', async t => {
+  const flags = {}, x = await healthSetup(t, flags);
+  await x.service.configure({ ...x.id, ...x.write });
   for (const code of ['PROJECT_ACCESS_DENIED', 'CONFIGURATION_MISMATCH']) {
     flags.check = () => { throw Object.assign(new Error('policy changed'), { code }); };
-    const turn = { ...input, requestId: code };
-    await assert.rejects(service.execute(turn), { code });
-    await assert.rejects(service.probe(id), { code });
-    assert.equal((await service.status(id)).state, 'idle');
-    assert.equal((await service.execute(turn)).status, 'unknown');
+    await assert.rejects(x.service.probe(x.id), { code });
   }
+  flags.check = () => { throw Object.assign(new Error('store'), { code: 'WORKSPACE_HEALTH_STORE_UNAVAILABLE' }); };
+  assert.equal((await x.service.probe(x.id)).status, 'runtime-error');
+  assert.equal((await x.service.status(x.id)).state, 'idle');
   assert.equal(x.methods().includes('session/prompt'), false);
   assert.equal(x.methods().includes('control/probe'), false);
 });
@@ -999,7 +973,7 @@ test('manual probe: abort before control, deny missing grants, and refresh after
   Object.assign(x.states.get(initial.nativeSessionId), nativePolicy('read-only'));
   await assert.rejects(x.service.probe(x.id), { code: 'DSH_ACP_CONFIGURATION_MISMATCH' });
   await x.service.configure({ ...x.id, ...x.write });
-  assert.equal((await x.service.execute(x.request('after-drift'))).status, 'completed');
+  assert.equal((await x.service.probe(x.id)).status, 'healthy');
   assert.equal(x.checks.at(-1).refresh, true);
   const other = await setup(t);
   await assert.rejects(other.service.probe(other.identity), { code: 'PROJECT_ACCESS_UNSUPPORTED' });
@@ -1007,19 +981,17 @@ test('manual probe: abort before control, deny missing grants, and refresh after
   assert.equal(other.launched(), 0);
 });
 
-test('preflight: lock excludes competing calls, and both cancellation paths stop before submission', async t => {
+test('admission: lock excludes competing calls, and both cancellation paths stop before submission', async t => {
   for (const local of [true, false]) {
-    const controller = new AbortController(), entered = Promise.withResolvers();
-    const x = await healthSetup(t, { async check({ signal }) {
-      entered.resolve();
-      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
-      signal.throwIfAborted();
-    } });
+    const controller = new AbortController(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const flags = { subscribe() { flags.control = async () => { entered.resolve(); await release.promise; }; } };
+    const x = await healthSetup(t, flags);
     const pending = x.service.execute(x.request('cancel', x.write), { signal: controller.signal });
     await entered.promise;
     await assert.rejects(x.service.probe(x.id), { code: 'DSH_ACP_SESSION_BUSY' });
     await assert.rejects(x.service.configure({ ...x.id, ...x.write }), { code: 'DSH_ACP_SESSION_BUSY' });
     if (local) await x.service.cancel(x.id); else controller.abort();
+    release.resolve();
     assert.equal((await pending).status, 'cancelled');
     assert.equal((await x.service.status(x.id)).state, 'idle');
     assert.equal(x.methods().includes('session/prompt'), false);
@@ -1027,7 +999,7 @@ test('preflight: lock excludes competing calls, and both cancellation paths stop
   }
 });
 
-test('preflight: ambiguous control outranks concurrent cancellation and fences the session', async t => {
+test('manual probe: ambiguous control outranks concurrent cancellation and fences the session', async t => {
   for (const code of ['TIMEOUT', 'DSH_ACP_DISCONNECTED', 'DSH_ACP_CONTROL_UNKNOWN', undefined]) {
     const controller = new AbortController();
     const x = await healthSetup(t, { probe() {
@@ -1035,25 +1007,27 @@ test('preflight: ambiguous control outranks concurrent cancellation and fences t
       if (code) throw Object.assign(new Error('PRIVATE'), { code });
       return { status: 'unknown', code: 'WORKSPACE_PROBE_UNKNOWN' };
     } });
-    const result = await x.service.execute(x.request('unknown', x.write), { signal: controller.signal });
-    assert.equal(result.status, 'unknown');
-    assert.deepEqual(result.workspaceHealth, { status: 'unknown', code: 'WORKSPACE_PROBE_UNKNOWN', promptSubmitted: false });
+    await x.service.configure({ ...x.id, ...x.write });
+    const result = await x.service.probe(x.id, { signal: controller.signal });
+    assert.deepEqual(result, { status: 'unknown', code: 'WORKSPACE_PROBE_UNKNOWN' });
     assert.equal((await x.service.status(x.id)).state, 'unknown');
     await assert.rejects(x.service.probe(x.id), { code: 'DSH_ACP_OUTCOME_UNKNOWN' });
     assert.equal(x.methods().at(-1), 'control/probe');
   }
 });
 
-test('remote or mismatched probe binding fences manual and automatic checks without a follow-up get', async t => {
+test('ambiguous probe or write readback fences the original session', async t => {
   for (const code of ['DSH_ACP_CONTROL_MISMATCH', 'DSH_ACP_CONTROL_UNKNOWN']) {
     for (const manual of [true, false]) {
-      const x = await healthSetup(t, { controlError: { method: 'probe', code } });
+      const flags = {}, x = await healthSetup(t, flags);
       await x.service.configure({ ...x.id, ...x.write });
+      if (manual) flags.controlError = { method: 'probe', code };
+      else flags.subscribe = () => { flags.controlError = { method: 'get', code }; };
       const outcome = manual ? await x.service.probe(x.id) : await x.service.execute(x.request('fenced'));
       assert.equal(outcome.status, 'unknown');
       assert.equal((await x.service.status(x.id)).state, 'unknown');
       await assert.rejects(x.service.probe(x.id), { code: 'DSH_ACP_OUTCOME_UNKNOWN' });
-      assert.equal(x.methods().at(-1), 'control/probe');
+      assert.equal(x.methods().at(-1), manual ? 'control/probe' : 'control/get');
       assert.equal(x.methods().includes('session/prompt'), false);
     }
   }
@@ -1104,7 +1078,7 @@ test('manual probe: cold resume with MCP declarations is refused before native r
   assert.equal(nativeSessionId, 'native-1');
 });
 
-test('preflight: final outcomes retain submission evidence, including late Windows grant warnings', async t => {
+test('actual Windows command denials retain submission evidence and invalidate health', async t => {
   for (const ending of ['end_turn', 'max_tokens', 'cancelled', 'disconnect']) {
     const flags = {}, x = await healthSetup(t, flags);
     const { cwd } = await x.service.authorize(x.id);
@@ -1121,19 +1095,19 @@ test('preflight: final outcomes retain submission evidence, including late Windo
     flags.invalidate = () => { throw new Error('PRIVATE'); };
     const result = await x.service.execute(x.request(ending, x.write));
     assert.equal(result.status, { end_turn: 'completed', max_tokens: 'failed', cancelled: 'cancelled', disconnect: 'unknown' }[ending]);
-    assert.equal(result.workspaceHealth.promptSubmitted, true);
     if (ending === 'end_turn') assert.equal(result.answer, 'report');
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
     if (process.platform === 'win32') {
+      assert.equal(result.workspaceHealth.promptSubmitted, true);
       assert.equal(result.workspaceHealth.status, 'permission-blocked');
       assert.equal(result.workspaceHealth.code, 'WINDOWS_WORKSPACE_GRANT_DENIED');
       assert.deepEqual(x.invalidations, [{ cwd, nativeSessionId: (await x.service.status(x.id)).nativeSessionId }]);
       if (ending === 'end_turn') {
         delete flags.prompt;
         await x.service.execute(x.request('after-store-fault'));
-        assert.equal(x.checks.at(-1).refresh, true);
+        assert.equal(x.checks.length, 0);
       }
-    } else assert.equal(result.workspaceHealth.status, 'healthy');
+    } else assert.equal(result.workspaceHealth, undefined);
   }
 });
 
