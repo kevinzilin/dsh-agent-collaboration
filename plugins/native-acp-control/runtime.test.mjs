@@ -248,7 +248,7 @@ test('Codex guard is per agent, survives rebind, and blocks delegation aliases, 
   f.agent.ctx = { tools };
   assert.equal((await f.control.dispatch('bind', f.params)).toolGuard, undefined);
   assert.deepEqual(guards, []); assert.deepEqual(masks, []);
-  const control = createNativeControl({ ...f.options, toolGuard: 'codex' });
+  const control = createNativeControl({ ...f.options, permissionModes: ['read-only', 'workspace-write', 'danger-full-access'], toolGuard: 'codex' });
   for (const method of ['bind', 'bind', 'get']) assert.equal((await control.dispatch(method, f.params)).toolGuard, 'codex');
   assert.equal(guards.length, 1); assert.equal(masks.length, 1);
   const invoke = (name, extra) => guards[0]({ name, agent: f.agent, ...extra });
@@ -260,8 +260,13 @@ test('Codex guard is per agent, survives rebind, and blocks delegation aliases, 
   for (const name of ['read', 'edit', 'pwsh', 'grep', 'apply_patch']) assert.equal(invoke(name), undefined);
   const write = mode => invoke('write', { arguments: { file_path:'proof.txt', content:'ok', sandbox_permissions:mode, justification:'test' } });
   assert.equal(write('workspace-write'), undefined);
+  assert.equal(write('read-only'), undefined);
   for (const invalid of ['danger-full-access', 'unknown', null, '']) assert.ok(write(invalid));
+  await control.dispatch('configure', { ...f.params, permissionMode:'danger-full-access' });
+  for (const ok of ['read-only', 'workspace-write', 'danger-full-access']) assert.equal(write(ok), undefined);
+  for (const invalid of ['unknown', null, '']) assert.ok(write(invalid));
   await control.dispatch('configure', { ...f.params, permissionMode:'read-only' });
+  assert.equal(write('read-only'), undefined);
   assert.ok(write('workspace-write'));
   assert.ok(invoke('pwsh', { arguments: { sandbox_permissions: 'danger-full-access' } }));
   assert.ok(invoke('read', { definition: { origin: { name: 'external_session' } } }));

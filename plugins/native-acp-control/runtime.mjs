@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path';
 import { probeWorkspace } from './workspace-probe.mjs';
 
 const MODES = Object.freeze({ 'read-only': ['read-only', 'ask'], 'workspace-write': ['workspace-write', 'ask'], 'danger-full-access': ['danger-full-access', 'never'] });
+const RANK = Object.freeze({ 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 });
 const fail = (suffix, message) => Object.assign(new Error(message), { code: `DSH_ACP_CONTROL_${suffix}` });
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value, keys) => object(value) && Object.keys(value).every(key => keys.includes(key));
@@ -46,12 +47,13 @@ export function createNativeControl({ ctx, permissionModes, toolGuard, canonical
           !localTools.has(exec.name) || (exec.definition?.origin && !localTools.has(exec.definition.origin.name))) {
         return 'Codex-delegated ACP sessions cannot delegate, escalate or use unapproved tools.';
       }
-      // DSH treats repeating the effective mode as an ordinary tool call.
-      // Never grant an override, including one wider than a parent execution.
+      // Never grant a sandbox override wider than the active policy or preset.
       if (object(exec.arguments) && Object.hasOwn(exec.arguments, 'sandbox_permissions')) {
         const requested = exec.arguments.sandbox_permissions;
         const policy = ctx.sandboxPolicy.resolve({ session: entry.session, parent: exec.parent?.token });
-        if (!allowed.has(requested) || requested !== policy.mode || requested !== ctx.permissionPresets.current(entry.session))
+        const current = ctx.permissionPresets.current(entry.session);
+        if (!Object.hasOwn(RANK, requested) || !Object.hasOwn(RANK, policy.mode) || !Object.hasOwn(RANK, current) ||
+            RANK[requested] > RANK[policy.mode] || RANK[requested] > RANK[current])
           return 'Codex-delegated ACP sessions cannot escalate. Use the current sandbox without requesting an override.';
       }
     });
