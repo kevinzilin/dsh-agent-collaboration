@@ -296,6 +296,8 @@ test('MCP advertises legacy and async tools and serves real monitor resources wi
   assert.match(init.result.instructions, /explicitly requests an existing desktop conversation/);
   assert.match(init.result.instructions, /rather than silently falling back/);
   assert.match(init.result.instructions, /never require tool names/i);
+  assert.ok(init.result.instructions.includes('node integrations/collab-core/wait-jobs.mjs --mode all|any --job <jobId>'));
+  assert.match(init.result.instructions, /wakes you on exit.*collab_result/);
   const listing = await h.request('tools/list');
   assert.ok(listing.result.tools.some(x => x.name === 'delegate_to_codex'));
   assert.ok(listing.result.tools.some(x => x.name === 'collab_send'));

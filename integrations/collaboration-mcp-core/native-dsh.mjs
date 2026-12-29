@@ -35,6 +35,11 @@ export const codexNativeTools = nativeDshTools.map(tool => {
   }
   return copy;
 });
+export const antigravityWaitInstructions = 'After ACP dispatch, you can run a one-shot background command instead of polling: `node integrations/collab-core/wait-jobs.mjs --mode all|any --job <jobId>` (choose all or any; repeat --job per job). '
+  + 'Antigravity wakes you on exit. On completion notification, read the answer with collab_result. An observation timeout does not cancel the job; never resubmit automatically.';
+// Append after cloning so Codex keeps its own waiting guidance.
+nativeDshTools.find(tool => tool.name === 'delegate_to_dsh').description += ' ' + antigravityWaitInstructions;
+
 function validate(name, args, codex) {
   const schema = (codex ? codexNativeTools : nativeDshTools).find(t => t.name === name)?.inputSchema;
   if (!schema || !args || typeof args !== 'object' || Array.isArray(args)) throw fail('INVALID_INPUT', 'Invalid DSH tool arguments.');

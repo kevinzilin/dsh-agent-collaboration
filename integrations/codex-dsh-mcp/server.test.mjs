@@ -46,8 +46,8 @@ async function setup(t, overrides = {}) {
       pending.set(id, resolve);
       input.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
     });
-    async function call(name, args = {}) {
-      const { result, error } = await rpc('tools/call', { name, arguments: args });
+    async function call(name, args = {}, _meta) {
+      const { result, error } = await rpc('tools/call', { name, arguments: args, _meta });
       if (error) return error;
       return result.isError ? JSON.parse(result.content[0].text) : result.structuredContent;
     }
@@ -153,8 +153,8 @@ test('stdio discovery is lazy, only fixed DSH and Antigravity tools are callable
   const { rpc, call } = f.connect({ nativeFactory: () => { opened++; throw Error('private token'); } });
   assert.equal((await rpc('initialize', { protocolVersion: '2025-06-18' })).result.serverInfo.name, 'codex-dsh');
   const { tools } = (await rpc('tools/list')).result;
-  assert.deepEqual(tools.filter(t => !t.name.startsWith('dsh_desktop_')).map(t => t.name).sort(), ['antigravity_session','collab_access','collab_app_events','collab_app_snapshot','collab_cancel','collab_check_workspace','collab_events','collab_inspect','collab_open_monitor','collab_result','collab_status','collab_wait','delegate_to_antigravity','delegate_to_dsh','dsh_session']);
-  assert.equal(tools.length, 24);
+  assert.deepEqual(tools.filter(t => !t.name.startsWith('dsh_desktop_')).map(t => t.name).sort(), ['antigravity_session','collab_access','collab_app_events','collab_app_snapshot','collab_cancel','collab_check_workspace','collab_events','collab_inspect','collab_notify','collab_open_monitor','collab_result','collab_status','collab_wait','delegate_to_antigravity','delegate_to_dsh','dsh_session']);
+  assert.equal(tools.length, 25);
   assert.equal(tools.find(t => t.name === 'collab_check_workspace').annotations.readOnlyHint, false);
   assert.equal((await call('collab_check_workspace',{cwd:f.cwd,backend:'dsh',command:'forbidden'})).code,'INVALID_INPUT');
   for (const name of ['delegate_to_codex', 'collab_send', 'codex_exec', 'constructor']) assert.equal((await call(name)).code, -32602);
@@ -163,6 +163,49 @@ test('stdio discovery is lazy, only fixed DSH and Antigravity tools are callable
   assert.equal((await call('dsh_desktop_send', { clientId: 'antigravity' })).code, 'INVALID_INPUT');
   const unavailable = await call('delegate_to_dsh', f.request);
   assert.equal(unavailable.code, 'DSH_ACP_FAILED'); assert.doesNotMatch(JSON.stringify(unavailable), /private token/);
+});
+
+test('collab_notify accepts only host thread metadata and checks every job before registering', { timeout: 5000 }, async t => {
+  const f = await setup(t), delivered = Promise.withResolvers(), sent = [];
+  const { call, rpc } = f.connect({ enqueue: item => { sent.push(item); delivered.resolve(item); } });
+  const schema = (await rpc('tools/list')).result.tools.find(tool => tool.name === 'collab_notify').inputSchema;
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['jobIds', 'mode', 'timeoutMs']);
+  assert.match((await rpc('initialize', {})).result.instructions, /collab_notify.*collab_result/);
+  const { jobId } = await call('delegate_to_dsh', f.request);
+  await call('collab_wait', { jobId, timeoutMs: 3000 });
+  const threadId = randomUUID(), meta = { 'x-codex-turn-metadata': JSON.stringify({ thread_id: threadId }) };
+  const args = { jobIds: [jobId], mode: 'any', timeoutMs: 1000 };
+  for (const bad of [{ threadId: randomUUID() }, { command: 'queue' }, { url: 'http://example.invalid' },
+    { jobIds: [] }, { jobIds: Array(17).fill(jobId) }, { jobIds: [1] }, { mode: 'ANY' },
+    { timeoutMs: 999 }, { timeoutMs: 1800001 }, { timeoutMs: 1000.5 }])
+    assert.equal((await call('collab_notify', { ...args, ...bad }, meta)).code, 'INVALID_INPUT');
+  for (const invalid of [undefined, { threadId: 'bad' }])
+    assert.equal((await call('collab_notify', args, invalid)).code, 'THREAD_UNAVAILABLE');
+  assert.equal((await call('collab_notify', { ...args, jobIds: [jobId, 'job-' + randomUUID()] }, meta)).code, 'JOB_NOT_FOUND');
+  assert.deepEqual(await call('collab_notify', args, meta), { registered: true, ...args });
+  const item = await delivered.promise;
+  assert.equal(item.threadId, threadId);
+  assert.deepEqual(item.notifications.map(n => n.jobId), [jobId]);
+  f.adapter.authorize = async () => { throw Object.assign(Error(), { code: 'DSH_ACP_POLICY_DENIED' }); };
+  assert.equal((await call('collab_notify', args, meta)).code, 'DSH_ACP_POLICY_DENIED');
+  assert.equal(sent.length, 1);
+});
+
+test('closing the observing MCP aborts notification without cancelling the original job', { timeout: 6000 }, async t => {
+  const finish = Promise.withResolvers(), sent = [];
+  const f = await setup(t);
+  const owner = f.connect({ agy: () => finish.promise });
+  const observer = f.connect({ standalone: true, enqueue: item => sent.push(item) });
+  const { jobId } = await owner.call('delegate_to_antigravity', f.request);
+  try {
+    const receipt = await observer.call('collab_notify', { jobIds: [jobId], timeoutMs: 1000 }, { threadId: randomUUID() });
+    assert.equal(receipt.registered, true);
+    await observer.close();
+  } finally { finish.resolve({ ok: true, stopReason: 'end_turn', text: 'private answer' }); }
+  assert.equal((await owner.call('collab_wait', { jobId, timeoutMs: 3000 })).job.state, 'completed');
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.deepEqual(sent, []);
 });
 
 test('both Codex modes serve the MCP App without creating a store or opening an executor', async t => {
@@ -362,11 +405,12 @@ test('Codex control, execution, idempotent receipts and scoped history survive M
 });
 
 test('forged prefix or foreign origin alone cannot read or cancel a job', async t => {
-  const f = await setup(t), { call } = f.connect();
+  const f = await setup(t), { call } = f.connect({ enqueue: t.mock.fn() });
   for (const [sourceBackend, session, transport = 'acp'] of [['antigravity', 'cdx-test'], ['codex', 'agy-test'], [undefined, 'cdx-legacy'], ['codex', 'cdx-desktop', 'desktop-bridge']]) {
     const foreign = createCollaborationService({ root: f.root, execute: async () => ({ text: 'other' }), trustedContext: { sourceBackend, transport } });
     const { jobId } = await foreign.send({ backend: 'dsh', ...f.request, session, permissions: 'deny-all' });
     const { job } = await foreign.wait(jobId, 3000);
+    assert.equal((await call('collab_notify', { jobIds: [jobId] }, { threadId: randomUUID() })).code, 'JOB_NOT_FOUND');
     for (const name of ['collab_status','collab_events','collab_wait','collab_result','collab_cancel','collab_open_monitor','collab_app_snapshot','collab_app_events']) assert.equal((await call(name, { jobId, ...(name === 'collab_cancel' ? { expectedVersion: job.version } : {}) })).code, 'JOB_NOT_FOUND');
     if (!sourceBackend) assert.equal((await call('delegate_to_dsh', { ...f.request, session: 'legacy' })).code, 'REQUEST_CONFLICT');
     await foreign.close();

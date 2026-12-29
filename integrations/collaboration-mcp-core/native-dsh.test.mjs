@@ -6,6 +6,12 @@ import { join } from 'node:path';
 import { createCollaborationService } from '../collab-core/index.mjs';
 import { codexNativeTools, createNativeDshTools, nativeDshTools } from './native-dsh.mjs';
 
+test('only Antigravity advertises background wakeup for native DSH jobs', () => {
+  const description = tools => tools.find(tool => tool.name === 'delegate_to_dsh').description;
+  assert.match(description(nativeDshTools), /background command.*wait-jobs\.mjs.*collab_result/);
+  assert.doesNotMatch(description(codexNativeTools), /Antigravity wakes/);
+});
+
 for (const [caller, tools, prefix] of [['antigravity', nativeDshTools, 'agy'], ['codex', codexNativeTools, 'cdx']]) {
   test(`${caller} submits native settings with the durable job, not a separate configure or prompt instruction`, async t => {
     const schema = tools.find(tool => tool.name === 'delegate_to_dsh').inputSchema;

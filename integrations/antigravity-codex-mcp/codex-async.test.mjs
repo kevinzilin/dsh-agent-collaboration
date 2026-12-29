@@ -9,6 +9,10 @@ test('Codex returns job receipt without waiting or attaching request cancellatio
   assert.deepEqual(observation, { declared: { model: 'caller', reasoningEffort: 'low' } });
   assert.equal(seen.sender_model, undefined);
   assert.equal(result.asynchronous, true); assert.equal(result.answer, ''); assert.equal(result.jobId, 'job-1');
+  assert.match(result.note, /one-shot background command instead of polling/);
+  assert.match(result.note, /wait-jobs\.mjs.*completion notification.*collab_result/);
+  assert.match(result.note, /timeout does not cancel the job; never resubmit automatically/);
+  assert.doesNotMatch(result.note, /Poll collab_status/i);
   assert.deepEqual(seen.executionConfig, { model: 'm', reasoningEffort: 'xhigh' });
   assert.equal(seen.timeout, 180); assert.equal(seen.signal, undefined); assert.equal(seen.executionTimeout, undefined);
 });

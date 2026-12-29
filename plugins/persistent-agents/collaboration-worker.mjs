@@ -85,8 +85,9 @@ export async function runCollaboration(a, deps = {}) {
       prompt: a.prompt, permissions: a.permissions ?? 'approve-reads', timeout: a.timeout ?? 180,
       ...(executionConfig === undefined ? {} : { executionConfig }),
     }, { sender, hostSessionId });
-    refs = { jobId: job.jobId, channelId: job.channelId, requestId: a.requestId,
+    refs = { jobId: job.jobId, jobState: 'unknown', channelId: job.channelId, requestId: a.requestId,
       ...(metadataOnly ? { monitorUnavailable: unavailable, metadataOnly: true } : {}) };
+    deps.onAccepted?.(job.jobId);
     if (a.signal?.aborted) onAbort();
     // This worker owns execution, not an MCP response deadline. A caller's
     // observation timeout must never fall through finally and cancel the turn.
@@ -155,10 +156,21 @@ export async function handleCollaborationRequest(line, options = {}) {
     if (a.action !== 'send' || a.requestId === undefined || a.stream === true || Object.keys(a).some(key => !wireFields.has(key))) {
       throw errorWith('INVALID_INPUT', 'Worker accepts single-result send requests with a requestId only');
     }
-    const result = await (options.runCollaboration ?? runCollaboration)({ ...a, signal: options.signal });
+    const result = await (options.runCollaboration ?? runCollaboration)({ ...a, signal: options.signal }, { onAccepted: options.onAccepted });
     await write(result);
     return true;
-  } catch (error) { await write(serializeError(error)); return false; }
+  } catch (error) {
+    const frame = serializeError(error);
+    if (frame.details?.jobId) {
+      frame.jobId = frame.details.jobId;
+      frame.jobState = frame.details.jobState ?? 'unknown';
+    }
+    await write(frame);
+    return false;
+  }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) serveRequest(handleCollaborationRequest);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const onAccepted = process.argv[2] === '--receipt' ? id => process.stderr.write('accepted:' + id + '\n') : undefined;
+  serveRequest((line, options) => handleCollaborationRequest(line, { ...options, onAccepted }));
+}

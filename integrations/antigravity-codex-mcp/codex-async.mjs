@@ -3,6 +3,7 @@ import { publicOperationError } from '../collab-core/projection.mjs';
 import { randomUUID } from 'node:crypto';
 import { senderFields, senderObservation } from '../collaboration-mcp-core/sender.mjs';
 import { authorizeExternalAccess } from '../collaboration-mcp-core/access.mjs';
+import { antigravityWaitInstructions } from '../collaboration-mcp-core/native-dsh.mjs';
 const fail = (code, message) => Object.assign(new Error(message), { code });
 export const codexConfigureTool = {
   name: 'codex_configure',
@@ -37,7 +38,7 @@ export async function submitCodex(args, { service, projectAccess, hostSessionId 
   const id = parsed(args);
   const selection=codexSelection(args);
   const job = await (await service()).send({ backend: 'codex', ...id, requestId: args.requestId ?? randomUUID(), prompt: args.prompt, permissions: args.permissions ?? 'approve-reads', timeout: args.timeout ?? 180, ...selection }, senderObservation(args, undefined, hostSessionId));
-  return { ...job, agent: 'codex', persistent: true, asynchronous: true, answer: '', note: 'Task admitted. Poll collab_status/events/result or collab_wait using this jobId. Wait expiration or MCP request cancellation does not cancel execution. Use collab_cancel for this job or codex_cancel for the active task in this session, then verify job state. Do not resubmit after timeout.' };
+  return { ...job, agent: 'codex', persistent: true, asynchronous: true, answer: '', note: `Task admitted. ${antigravityWaitInstructions} MCP request cancellation does not cancel execution. Use collab_cancel for this job or codex_cancel for the active task in this session, then verify job state.` };
 }
 export async function configureCodex(args, { run, withSessionLock, service }) {
   const id = parsed(args, true);
