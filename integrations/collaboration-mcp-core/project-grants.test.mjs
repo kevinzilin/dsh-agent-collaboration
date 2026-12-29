@@ -75,10 +75,9 @@ test('rejects malformed CLI, excessive TTL, unsupported directions, overbroad ro
   for (const argv of [
     ['list', '--yes'], ['grant'], ['allow'], [...grant, '--cwd', cwd], [...grant, '--yes'], [...grant, '--root', root],
     [...args('revoke', id), '--ttl-minutes', '1'], args('grant', id, 'all'),
-    args('grant', id, 'full', 61), args('grant', toDsh, 'full'), args('grant', toDsh, 'develop', 1441),
+    args('grant', id, 'full', 61), args('grant', toDsh, 'develop', 1441),
     ...[0, -1, 1.5, '10e2', ' 1', '01', '1m', 10081].map(value => args('grant', id, 'review', value)),
     ...['*', 'dsh', 'Codex', 'unknown'].map(backend => args('grant', { ...id, backend })),
-    args('grant', { ...id, sourceBackend: 'antigravity' }, 'full'),
   ]) await assert.rejects(run(argv), invalid);
   await assert.rejects(run(grant, async () => 'yes'), invalid);
   const file = join(cwd, 'fixture');
@@ -207,4 +206,32 @@ test('mixed-mode defaults never override revocation, expiry or a replaced projec
   assert.equal((await runProjectAccess(['list','--standalone'],{root:independent.root})).length,2);
   await writeFile(policyPath,'bad DSH file');
   assert.equal((await projectAccess({...route,backend:'codex'}, {...independent,root:join(base,'empty')})).develop,false);
+});
+
+test('operator policy can enable permanent unsandboxed develop across all six directions while supporting per-project revoke', async t => {
+  const { base, cwd, root } = await fixture(t);
+  const policyPath = join(base, 'operator-full.json');
+  await writeFile(policyPath, JSON.stringify({
+    schemaVersion: 2, approved: true, workspacePolicy: { mode: 'explicit-cwd' },
+    permissionModes: ['read-only', 'workspace-write', 'danger-full-access'],
+    defaultPermissionMode: 'danger-full-access',
+    collaboration: { defaultAccess: 'full', mutualDispatch: true, unsandboxedDevelop: true },
+  }));
+  const options = { root, policyPath };
+  const route = { cwd, sourceBackend: 'antigravity', backend: 'codex' };
+  const initial = await projectAccess(route, options);
+  assert.equal(initial.develop, true);
+  assert.equal(initial.full, true);
+  assert.equal(initial.unsandboxedDevelop, true);
+  await operatorProjectAccess('revoke', { ...route, scope: 'full' }, yes, options);
+  const afterRevoke = await projectAccess(route, options);
+  assert.equal(afterRevoke.develop, true);
+  assert.equal(afterRevoke.full, false);
+  assert.equal(afterRevoke.unsandboxedDevelop, undefined);
+  const dshRoute = { cwd, sourceBackend: 'antigravity', backend: 'dsh' };
+  await operatorProjectAccess('revoke', { ...dshRoute, scope: 'develop' }, yes, options);
+  const afterDevRevoke = await projectAccess(dshRoute, options);
+  assert.equal(afterDevRevoke.develop, false);
+  assert.equal(afterDevRevoke.full, true);
+  assert.equal(afterDevRevoke.unsandboxedDevelop, undefined);
 });

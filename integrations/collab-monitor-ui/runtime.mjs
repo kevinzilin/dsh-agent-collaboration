@@ -18,6 +18,9 @@ export function updateJobSelection(state = {}, action, jobs = []) {
   const next = { selected: '', requestedJob: '', lastHostJob: '', origin: 'initial', mode: 'auto', suspended: false, pendingJob: '', scopeJob: null, ...state };
   const choose = (job, origin) => {
     next.selected = job.jobId; next.scopeJob = job; next.origin = origin; next.pendingJob = '';
+    // Manual and host selections survive catalog replay, but can follow new work.
+    next.followAfter = origin === 'host' || origin === 'manual'
+      ? jobCreatedTime(latestJob([job, ...sameScopeJobs(jobs, job)])) : undefined;
   };
   if (action.type === 'host') {
     const jobId = safeText(action.jobId);
@@ -27,14 +30,14 @@ export function updateJobSelection(state = {}, action, jobs = []) {
   } else if (action.type === 'manual') {
     const jobId = safeText(action.jobId);
     choose(jobs.find(job => job.jobId === jobId) || { jobId }, 'manual');
-    next.requestedJob = ''; next.mode = 'fixed'; next.suspended = false;
+    next.requestedJob = ''; next.suspended = false;
   } else if (action.type === 'fixed') {
-    next.mode = 'fixed'; next.requestedJob = ''; next.pendingJob = ''; next.origin = 'manual';
+    next.mode = 'fixed'; next.requestedJob = ''; next.pendingJob = ''; next.suspended = false;
   } else if (action.type === 'reading') {
     // Returning to the message bottom does NOT implicitly resume task switching.
-    next.suspended = true;
+    if (next.mode === 'auto') next.suspended = true;
   } else if (action.type === 'auto') {
-    next.mode = 'auto'; next.suspended = false; next.origin = 'auto';
+    next.mode = 'auto'; next.suspended = false; next.origin = 'auto'; next.followAfter = undefined;
   }
   if (action.type === 'snapshot' || (action.type === 'auto' && !action.paused)) {
     const current = jobs.find(job => job.jobId === next.selected);
@@ -44,8 +47,6 @@ export function updateJobSelection(state = {}, action, jobs = []) {
       if (requested && !next.suspended) {
         choose(requested, 'host');
         next.requestedJob = '';
-        // Replaying the catalog must not immediately undo a historical link.
-        next.followAfter = jobCreatedTime(latestJob([requested, ...sameScopeJobs(jobs, requested)]));
       }
       else next.pendingJob = requested?.jobId || '';
       return next; // Never fall back to a different project while awaiting host intent.
@@ -55,7 +56,7 @@ export function updateJobSelection(state = {}, action, jobs = []) {
       if (initial) choose(initial, 'initial');
     } else {
       // Keep the last known scope even if a partial catalog omits the selected job.
-      const target = followJob(jobs, next.scopeJob, next.origin === 'host' ? next.followAfter : undefined);
+      const target = followJob(jobs, next.scopeJob, next.followAfter);
       next.pendingJob = target?.jobId || '';
       if (target && next.mode === 'auto' && !next.suspended) choose(target, 'auto');
     }

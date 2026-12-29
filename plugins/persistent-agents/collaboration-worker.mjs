@@ -9,7 +9,7 @@ import { run, validate, assertNotAborted, withSessionLock, serializeError } from
 const unavailable = 'approve-all: only admission and job state are recorded; no monitored prompt, events, answer or new compatibility trace. A prior trace may be older.';
 const terminal = new Set(['completed', 'failed', 'cancelled', 'unknown']);
 const wireFields = new Set(['action', 'backend', 'cwd', 'session', 'requestId', 'prompt', 'permissions',
-  'autoEnsure', 'timeout', 'executionTimeout', 'executionConfig', 'sender', 'hostSessionId', 'stream']);
+  'autoEnsure', 'timeout', 'executionTimeout', 'executionConfig', 'sender', 'hostSessionId', 'stream', 'monitorFull']);
 const errorWith = (code, message) => Object.assign(new Error(message), { code });
 
 /** One activation per process. Raw runner results/errors remain in memory only;
@@ -27,30 +27,31 @@ export async function runCollaboration(a, deps = {}) {
   // replay protection. Only this DSH activation constructs the private mode;
   // it is not a wire option or a capability available to another MCP caller.
   const sourceBackend = deps.sourceBackend ?? 'dsh';
-  const metadataOnly = a.permissions === 'approve-all';
-  if (metadataOnly && sourceBackend !== 'dsh') throw errorWith('INVALID_INPUT', 'Unrestricted approvals require the DSH activation route');
-  const { executionConfig, sender, hostSessionId, ...activation } = a;
+  const fullApproval = a.permissions === 'approve-all';
+  const metadataOnly = fullApproval && a.monitorFull !== true;
+  if (fullApproval && sourceBackend !== 'dsh') throw errorWith('INVALID_INPUT', 'Unrestricted approvals require the DSH activation route');
+  const { executionConfig, sender, hostSessionId, monitorFull: _monitorFull, ...activation } = a;
   let rawResult, rawError, operationError, response, invoked = false, job, cancellationWarning;
   let cancelWork = Promise.resolve();
   const local = new AbortController();
   const signal = local.signal;
   const service = (deps.createService ?? createCollaborationService)({
     root: deps.root ?? process.env.DSH_COLLAB_ROOT ?? join(homedir(), '.acpx', 'collaboration-v1'),
-    trustedContext: { sourceBackend, transport: 'acp', ...(metadataOnly ? { metadataOnly: true } : {}) },
+    trustedContext: { sourceBackend, transport: 'acp', ...(metadataOnly ? { metadataOnly: true } : fullApproval ? { allowFullApproval: true } : {}) },
     execute: async (input, context) => {
       invoked = true;
       // Execute the exact model choice admitted and hashed by the core.
       const args = { ...activation, ...input, signal: AbortSignal.any([signal, context.signal]),
         onEvent: metadataOnly ? undefined : context.onEvent, onEvents: metadataOnly ? undefined : context.onEvents,
         onSelection: metadataOnly ? undefined : context.onSelection };
-      if (metadataOnly !== (args.permissions === 'approve-all')) throw errorWith('INVALID_INPUT', 'Admission changed the approval policy');
+      if (fullApproval !== (args.permissions === 'approve-all')) throw errorWith('INVALID_INPUT', 'Admission changed the approval policy');
       try {
         // A cancellation arriving during durable admission must not reach CLI,
         // even before the job receipt is available for its CAS cancel.
         assertNotAborted(a);
         assertNotAborted(args);
         rawResult = await lock(args, async () => {
-          if (metadataOnly) await (deps.authorizeFullApproval ?? authorizeFullApproval)(args.cwd, args.backend);
+          if (fullApproval) await (deps.authorizeFullApproval ?? authorizeFullApproval)(args.cwd, args.backend, deps.projectAccess ? { projectAccess: deps.projectAccess } : undefined, sourceBackend);
           if (args.permissions === 'approve-writes') await authorizeWriteApproval(sourceBackend, args.backend, args.cwd, deps.projectAccess);
           assertNotAborted(a);
           assertNotAborted(args);

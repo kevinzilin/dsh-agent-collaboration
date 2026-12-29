@@ -285,9 +285,10 @@ test('Codex guard is per agent, survives rebind, and blocks delegation aliases, 
 
 test('Codex guard fails closed on unsupported hosts, unsafe presets and unknown guard names', async () => {
   const f = fixture(); const options = { ...f.options, toolGuard: 'codex' };
-  for (const change of [{ toolGuard: 'unknown' }, { permissionModes: ['workspace-write'] }, { permissionModes: ['read-only', 'danger-full-access'] }]) {
+  for (const change of [{ toolGuard: 'unknown' }, { permissionModes: ['workspace-write'] }, { permissionModes: ['danger-full-access'] }]) {
     assert.throws(() => createNativeControl({ ...options, ...change }), code('DENIED'));
   }
+  assert.ok(createNativeControl({ ...options, permissionModes: ['read-only', 'danger-full-access'] }));
   const control = createNativeControl(options);
   await assert.rejects(control.dispatch('bind', f.params), code('INVALID'));
   await assert.rejects(control.dispatch('get', f.params), code('MISMATCH'));

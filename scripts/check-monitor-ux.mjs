@@ -50,6 +50,7 @@ async function exercise(host, stop, width, replies, diagnostics, reported) {
     createdAt: '2026-01-01T08:0' + (4-i) + ':00Z',
     ...(i === 1 && { observationDetails: { schemaVersion: 1, failureCode: 'PERMISSION_DENIED' } }),
   }));
+  if(stop==='selection')jobs[1].state='running';
   if(stop==='editing'){
     for(let i=5;i<85;i++)jobs.push({...jobs[2],jobId:'demo-'+i,channelId:'session-'+i,session:'商城回归-'+i});
   }
@@ -346,6 +347,37 @@ async function exercise(host, stop, width, replies, diagnostics, reported) {
   for (const [i, title] of all('.choose').entries()) {
     check(title.title === jobs[i].session && suffixVisible(title),'栏标题后缀不可见 ' + title.title);
   }
+  if(stop==='selection'){
+    const mid=()=>all('.panel')[1], tool=()=>mid().querySelector('.tools button:last-child');
+    const checkPin=(fixed,step)=>check(hit(tool())&&tool().dataset.glyph===(fixed?'PinOff':'Pin')
+      &&tool().getAttribute('aria-pressed')===String(fixed),step+' 图钉状态错误');
+    mid().querySelector('.turn-picker').click();
+    click('.results .option[aria-pressed="false"]');
+    controller.refresh();await settle();
+    checkPin(false,'手选历史轮');
+    check(mid().querySelector('.turn-picker').innerText.includes('1 / 2')&&!hit(mid().querySelector('.selection-hint')),'刷新抢回手选轮次或误提示固定');
+    mid().querySelector('.turn-picker').click();
+    click('.results .option[aria-pressed="false"]');await settle();
+    const panel=mid(), scroller=panel.querySelector('.scroll');
+    checkPin(false,'初始');
+    const paragraph=[...panel.querySelectorAll('.md p')].find(p=>p.textContent.startsWith('记录 25 '));
+    paragraph.scrollIntoView({block:'center'});scroller.dispatchEvent(new Event('scroll'));
+    controller.refresh();await settle();
+    checkPin(false,'回看后刷新');
+    const hint=()=>mid().querySelector('.selection-hint');
+    check(hit(paragraph)&&hit(hint())&&hint().innerText.includes('恢复'),'中栏回看缺少原段落或恢复入口');
+    const tops=all('.scroll').map(el=>el.getBoundingClientRect().top);
+    check(Math.max(...tops)-Math.min(...tops)<1,'并排正文起点错位 '+tops);
+    tool().click();checkPin(true,'阅读中固定');
+    check(hit(hint())&&hint().innerText.includes('取消固定'),'无法明确解除固定');
+    tool().click();checkPin(false,'取消固定');
+    panel.querySelector('.jump').click();
+    scroller.dispatchEvent(new KeyboardEvent('keydown',{key:'PageUp'}));
+    paragraph.scrollIntoView({block:'center'});scroller.dispatchEvent(new Event('scroll'));
+    checkPin(false,'键盘回看');
+    check(hit(hint())&&hint().innerText.includes('恢复')&&hit(paragraph),'键盘回看应保留原文与恢复入口');
+    return failures;
+  }
   if (stop === 'board') return failures;
   if (stop === 'lookup') {
     resize(355);
@@ -443,7 +475,7 @@ try {
   for(const host of ['codex','antigravity','dsh']){
     cases.push([host,'settlementAuth',355],[host,'settlementAuthWide',980]);
     cases.push([host,'settlement',355],[host,'settlementWide',980],[host,'diagnostic',355],[host,'causes',355],[host,'roundalert',355],[host,'toolalert',355],[host,'toolreading',355],[host,'grant',355],
-      [host,'replies'],[host,'live',380],[host,'longalert',355],[host,'layout',980,380],[host,'editing',720,380]);
+      [host,'selection'],[host,'replies'],[host,'live',380],[host,'longalert',355],[host,'layout',980,380],[host,'editing',720,380]);
   }
   if (shots) cases.push(['codex','board'], ['codex','focus'], ['codex','model',380], ['dsh','model',380], ['antigravity','model',380], ['antigravity','alert'], ['antigravity','small',980,355],
     ['dsh','narrow',720,380], ['dsh','result',720], ['dsh','activity',720]);

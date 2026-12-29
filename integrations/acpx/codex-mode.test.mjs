@@ -4,7 +4,7 @@ import { confirmCodexMode } from './codex-mode.mjs';
 
 test('per-turn ACP approval never implicitly enables unrestricted Codex access', async () => {
   for (const [permissions, expected] of [[undefined,'read-only'],['deny-all','read-only'],
-    ['approve-reads','read-only'],['approve-writes','workspace-write'],['approve-all','agent']]) {
+    ['approve-reads','read-only'],['approve-writes','workspace-write'],['approve-all','agent-full-access']]) {
     const response = { configOptions: [{ id:'mode', currentValue:expected }] };
     let requested;
     assert.equal(await confirmCodexMode({ permissions, setMode:value => { requested=value; return response; } }), response);

@@ -7,6 +7,8 @@ function classify(text) {
   if (/CreateProcessAsUserW failed:\s*5(?=\W)/i.test(text)) return 'WINDOWS_PROCESS_DENIED';
   if (/PermissionError:\s*\[WinError 5\][^\n]{0,512}[\\/](?:Temp|tmp)[\\/]/i.test(text)) return 'WINDOWS_TEMP_DENIED';
   if (/Access to the path ['"]\\\\\.\\pipe\\[^\r\n]{1,512} is denied/i.test(text)) return 'WINDOWS_PIPE_DENIED';
+  if (/PermissionError:\s*\[WinError 5\][^\r\n]{0,512}(?:\\\\\.\\pipe\\|\\\\\\\\\.\\\\pipe\\\\)/i.test(text)) return 'WINDOWS_PIPE_DENIED';
+  if (/(?:asyncio[\\/]windows_utils\.py|multiprocessing[\\/]connection\.py)[\s\S]{0,1024}PermissionError:\s*\[WinError 5\]/i.test(text)) return 'WINDOWS_PIPE_DENIED';
 }
 
 export function createWindowsEvidence() {
@@ -29,7 +31,7 @@ export function createWindowsEvidence() {
       if (typeof data === 'string' && !current.code) {
         const text = (current.tail ?? '') + data;
         current.code = classify(text);
-        current.tail = text.slice(-640);
+        current.tail = text.slice(-1280);
       }
       if (u.status === 'completed' || u.status === 'failed') {
         // A successful command can print source code or search matches.

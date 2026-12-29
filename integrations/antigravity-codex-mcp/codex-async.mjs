@@ -18,7 +18,7 @@ function parsed(args, configure = false) {
   if (!configure && (typeof args.prompt !== 'string' || !args.prompt.trim())) throw fail('INVALID_INPUT', 'Prompt required.');
   if (configure && args.model === undefined && args.reasoning_effort === undefined) throw fail('INVALID_INPUT', 'Supply model or reasoning_effort.');
   if (args.timeout !== undefined && (!Number.isSafeInteger(args.timeout) || args.timeout < 10 || args.timeout > 1800)) throw fail('INVALID_INPUT', 'timeout must be 10..1800 seconds (observation hint only).');
-  if (args.permissions !== undefined && !['deny-all', 'approve-reads', 'approve-writes'].includes(args.permissions)) throw fail('INVALID_INPUT', 'Unsupported approval mode.');
+  if (args.permissions !== undefined && !['deny-all', 'approve-reads', 'approve-writes', 'approve-all'].includes(args.permissions)) throw fail('INVALID_INPUT', 'Unsupported approval mode.');
   if (args.requestId !== undefined && (typeof args.requestId !== 'string' || !/^[\w.:-]{1,128}$/.test(args.requestId))) throw fail('INVALID_INPUT', 'Invalid requestId.');
   return { cwd: resolve(args.cwd), session: `agy-${args.session ?? 'default'}` };
 }

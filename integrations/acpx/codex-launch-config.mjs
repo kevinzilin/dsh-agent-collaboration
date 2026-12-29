@@ -24,5 +24,8 @@ export function configureCodexLaunch(value = {}) {
       servers[name].command = '';
     }
   }
+  // Isolate MSIX desktop notify hooks (e.g. WindowsApps codex-computer-use.exe)
+  // that fail with missing package identity under the standalone npm Codex CLI.
+  if (result.notify === undefined) result.notify = [];
   return { ...result, mcp_servers: servers };
 }

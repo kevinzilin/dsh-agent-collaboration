@@ -47,10 +47,15 @@ test('new host intent selects exact job once then auto follows same scope, repla
   assert.equal(state.selected, fresh.jobId, 'follow newly arrived work only in the same scope');
 });
 
-test('manual history is fixed until explicit auto; resuming changes mode copy even without a newer job', () => {
+test('manual selection survives replay and follows new arrivals unless explicitly pinned', () => {
   let state = updateJobSelection({}, { type: 'manual', jobId: old.jobId }, [old, newer]);
   state = snapshot(state, [old, newer, unrelated]);
-  assert.equal(state.mode, 'fixed'); assert.equal(state.selected, old.jobId);
+  assert.equal(state.mode, 'auto'); assert.equal(state.selected, old.jobId);
+  const fresh = {...newer, jobId:'fresh', createdAt:'2026-12-11T07:30:00Z'};
+  assert.equal(snapshot(state,[fresh,newer,old]).selected, fresh.jobId);
+  state = updateJobSelection(state, { type: 'fixed' });
+  assert.equal(snapshot(state,[fresh,newer,old]).selected, old.jobId);
+  assert.match(selectionNotice(state, [old]), /已固定/);
   state = updateJobSelection(state, { type: 'auto' }, [old]);
   assert.equal(state.mode, 'auto'); assert.doesNotMatch(selectionNotice(state, [old]), /固定查看/);
   state = snapshot(state, [newer, old]);

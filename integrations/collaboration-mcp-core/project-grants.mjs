@@ -17,7 +17,7 @@ const normalize = path => windows ? resolve(path).toLowerCase() : resolve(path);
 const contains = (parent, path) => parent === path || path.startsWith(parent + sep);
 const validDirection = (from, to) => backends.includes(from) && backends.includes(to) && from !== to;
 const allowed = ({ sourceBackend, backend, scope }) => validDirection(sourceBackend, backend) &&
-  (scope === 'review' || scope === 'develop' || (scope === 'full' && sourceBackend === 'dsh'));
+  (scope === 'review' || scope === 'develop' || scope === 'full');
 const sameRoute = (a, b) => a.cwd === b.cwd && a.sourceBackend === b.sourceBackend && a.backend === b.backend;
 const sameGrant = (a, b) => sameRoute(a, b) && a.scope === b.scope;
 const identity = st => `${st.dev}:${st.ino}:${st.birthtimeNs}`;
@@ -26,7 +26,7 @@ const direct = input => input?.sourceBackend !== 'dsh' && input?.backend !== 'ds
 const defaultRoot = external => external ? join(home(), '.acpx', 'project-access') : join(home(), '.dsh', 'collaboration', 'project-access');
 const operatorPolicy = () => process.env.DSH_ACP_CONFIG ?? join(home(), '.dsh', 'collaboration', 'acp-policy.json');
 
-async function defaultDevelop(input, options) {
+async function operatorDefaults(input, options) {
   if (options.standalone || options.disableDefaultDevelop === true) return undefined;
   const path = options.root === undefined ? operatorPolicy() : options.policyPath;
   if (path === undefined) return undefined;
@@ -36,15 +36,22 @@ async function defaultDevelop(input, options) {
     if (!st.isFile() || st.isSymbolicLink() || st.size > 128 * 1024) throw unsafe();
     const text = await readFile(path, 'utf8');
     const policy = JSON.parse(text);
+    const defaultAccess = policy.collaboration?.defaultAccess;
+    const validAccess = defaultAccess === 'develop' || defaultAccess === 'full';
     if (policy.schemaVersion !== 2 || policy.approved !== true ||
         policy.workspacePolicy?.mode !== 'explicit-cwd' ||
-        policy.defaultPermissionMode !== 'workspace-write' ||
-        policy.collaboration?.defaultAccess !== 'develop' ||
-        policy.collaboration?.mutualDispatch !== true) return undefined;
+        !['workspace-write', 'danger-full-access'].includes(policy.defaultPermissionMode) ||
+        !validAccess || policy.collaboration?.mutualDispatch !== true) return undefined;
+    if (defaultAccess === 'full' && (!Array.isArray(policy.permissionModes) || !policy.permissionModes.includes('danger-full-access'))) return undefined;
     const cwd = normalize(input.cwd);
     const directory = await project(input, options.root ?? defaultRoot());
     if (directory.cwd !== cwd) throw unsafe();
-    return [directory.cwd, directory.directoryId, 'operator-default', createHash('sha256').update(text).digest('hex')];
+    const generation = [directory.cwd, directory.directoryId, 'operator-default', createHash('sha256').update(text).digest('hex')];
+    return {
+      develop: generation,
+      full: defaultAccess === 'full' ? generation : undefined,
+      unsandboxedDevelop: defaultAccess === 'full' && policy.collaboration?.unsandboxedDevelop === true,
+    };
   } catch (error) {
     if (error?.code === 'ENOENT') return undefined;
     if (error?.code === 'PROJECT_GRANTS_INVALID') throw error;
@@ -177,8 +184,12 @@ async function readAccess(input, options) {
   const id = await project(input, store.root);
   const rows = (await readLedger(store)).filter(row => sameRoute(id, row));
   // An explicit project decision owns this direction until an operator re-grants it.
-  const defaultGeneration = rows.some(row => row.scope === 'develop') ? undefined : await defaultDevelop(input, options);
-  const access = { cwd: id.cwd, review: false, develop: !!defaultGeneration, full: false, managed: rows.length > 0 || !!defaultGeneration };
+  const hasDevelopRow = rows.some(row => row.scope === 'develop');
+  const hasFullRow = rows.some(row => row.scope === 'full');
+  const defaults = hasDevelopRow && hasFullRow ? undefined : await operatorDefaults(input, options);
+  const defaultGeneration = hasDevelopRow ? undefined : defaults?.develop;
+  const defaultFull = hasFullRow ? undefined : defaults?.full;
+  const access = { cwd: id.cwd, review: false, develop: !!defaultGeneration, full: !!defaultFull, managed: rows.length > 0 || !!defaultGeneration || !!defaultFull };
   if ((await project(id, store.root)).directoryId !== id.directoryId) throw unsafe();
   const now = Date.now();
   let generation = defaultGeneration;
@@ -186,6 +197,7 @@ async function readAccess(input, options) {
     access[row.scope] = true;
     if (row.scope === 'develop') generation = [id.cwd, id.directoryId, row.issuedAt, row.expiresAt];
   }
+  if (defaults?.unsandboxedDevelop && access.develop && access.full) access.unsandboxedDevelop = true;
   return { access, generation };
 }
 
@@ -266,7 +278,8 @@ export async function operatorProjectAccess(action, input, confirm, options = {}
       if (index !== -1) rows[index].revoked = true;
       else {
         // A default-only permission has no ledger row to mark revoked.
-        if (scope !== 'develop' || !await defaultDevelop(input, options)) throw invalid('No matching project grant to revoke.');
+        const defaults = await operatorDefaults(input, options);
+        if (!((scope === 'develop' && defaults?.develop) || (scope === 'full' && defaults?.full))) throw invalid('No matching project grant to revoke.');
         const issuedAt = Date.now();
         rows.push({ ...await project(input, store.root), scope, issuedAt, expiresAt: issuedAt, revoked: true });
       }

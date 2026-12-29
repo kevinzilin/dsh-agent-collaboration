@@ -101,14 +101,14 @@ test('Antigravity control cancellation releases only reservations whose worker n
 
 test('Codex wire keeps the original denied job, does not send on replay, then accepts a report on the same channel',async t => {
   const f = await setup(t); let sent = 0;
-  const {call} = f.connect({agy:async input=>{
+  const {call} = f.connect({projectAccess: async ({ cwd }) => ({ cwd, review: false, develop: false, full: false, managed: false }), agy:async input=>{
     sent++;
     assert.equal(input.permissions,'approve-reads');
     assert.ok(input.prompt.includes(readOnlyInstructions));
     return {ok:true,stopReason:'end_turn',...(sent === 1 ? {text:'  ',taskFailure:'PERMISSION_DENIED'} : {text:'verified report'})};
   }});
   const name='delegate_to_antigravity', review={...f.request,access:'review'};
-  assert.equal((await call(name,{...review,access:'full'})).code,'PROJECT_ACCESS_UNSUPPORTED');
+  assert.equal((await call(name,{...review,access:'full'})).code,'PROJECT_ACCESS_DENIED');
   assert.equal((await call('collab_access',{cwd:f.cwd,backend:'dsh',scope:'full'})).code,'INVALID_INPUT');
   const first=await call(name,review);
   await call('collab_wait',{jobId:first.jobId,timeoutMs:5000});
@@ -145,7 +145,7 @@ test('stdio discovery is lazy, only fixed DSH and Antigravity tools are callable
   assert.equal(tools.find(t => t.name === 'collab_check_workspace').annotations.readOnlyHint, false);
   assert.equal((await call('collab_check_workspace',{cwd:f.cwd,backend:'dsh',command:'forbidden'})).code,'INVALID_INPUT');
   for (const name of ['delegate_to_codex', 'collab_send', 'codex_exec', 'constructor']) assert.equal((await call(name)).code, -32602);
-  for (const bad of [{ cwd: '.' }, { session: '../x' }, { sourceBackend: 'codex' }, { namespace: 'agy' }, { permissionMode: 'danger-full-access' }, { executionConfig: {} }]) assert.equal((await call('delegate_to_dsh', { ...f.request, ...bad })).code, 'INVALID_INPUT');
+  for (const bad of [{ cwd: '.' }, { session: '../x' }, { sourceBackend: 'codex' }, { namespace: 'agy' }, { permissionMode: 'unknown-mode' }, { executionConfig: {} }]) assert.equal((await call('delegate_to_dsh', { ...f.request, ...bad })).code, 'INVALID_INPUT');
   assert.equal(opened, 0);
   assert.equal((await call('dsh_desktop_send', { clientId: 'antigravity' })).code, 'INVALID_INPUT');
   const unavailable = await call('delegate_to_dsh', f.request);

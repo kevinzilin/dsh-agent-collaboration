@@ -18,7 +18,7 @@ test('Codex derives a guarded read-only default without modifying operator polic
   assert.deepEqual(resolved, original);
   assert.equal(guarded.defaultPermissionMode, 'read-only');
   assert.equal(guarded.launch.env.DSH_PERMISSION_MODE, 'read-only');
-  assert.deepEqual(guarded.launch.control, { permissionModes: ['read-only', 'workspace-write'], toolGuard: 'codex' });
+  assert.deepEqual(guarded.launch.control, { permissionModes: ['read-only', 'workspace-write', 'danger-full-access'], toolGuard: 'codex' });
   assert.deepEqual(guarded.permissionModes, guarded.launch.control.permissionModes);
   assert.deepEqual(guarded.mcpServers, []);
   for (const field of ['allowedSelections', 'defaultSelection', 'workspacePolicy']) assert.deepEqual(guarded[field], original[field]);

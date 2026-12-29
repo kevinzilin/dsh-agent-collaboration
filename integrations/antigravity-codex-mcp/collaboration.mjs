@@ -4,7 +4,7 @@ import { codexSelection } from './codex-async.mjs';
 import { senderFields, senderInstructions, senderObservation } from '../collaboration-mcp-core/sender.mjs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { monitorToolMeta } from '../collab-monitor-ui/resources.mjs';
-import { accessField, authorizeExternalAccess, authorizeWriteApproval } from '../collaboration-mcp-core/access.mjs';
+import { accessField, authorizeExternalAccess, authorizeFullApproval, authorizeWriteApproval } from '../collaboration-mcp-core/access.mjs';
 
 const object = (properties, required = []) => ({ type: 'object', additionalProperties: false, properties, required });
 const str = { type: 'string', minLength: 1 };
@@ -82,6 +82,9 @@ export function createRunnerExecutor({ run, withSessionLock, projectAccess }) {
       signal.throwIfAborted();
       if (a.permissions === 'approve-writes') {
         await authorizeWriteApproval('antigravity', 'codex', a.cwd, projectAccess);
+        signal.throwIfAborted();
+      } else if (a.permissions === 'approve-all') {
+        await authorizeFullApproval(a.cwd, 'codex', { projectAccess }, 'antigravity');
         signal.throwIfAborted();
       }
       // Creation, mode confirmation and the first prompt must use one client.

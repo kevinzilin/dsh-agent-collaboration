@@ -94,7 +94,7 @@ test('unpinning a paused column only restores automatic selection after resume',
   b.updateCatalog(snapshot);
   b.intent('x','auto');
   assert.deepEqual(b.visible(),['x']);
-  assert.equal(b.state.slots[0].pinned,false);
+  assert.equal(b.state.slots[0].mode,'auto');
   b.updateCatalog(snapshot);
   assert.deepEqual(b.visible(),['x']);
   b.pane('x').paused=false;
@@ -179,7 +179,7 @@ test('opening the visible task preserves pins, reading and pause protection',()=
     b.host('a');
     b.updateCatalog({jobs:[job('fresh',4),...jobs]});
     assert.deepEqual(b.visible(),['a']);
-    if(protection==='fixed')assert.equal(b.state.slots[0].pinned,true);
+    if(protection==='fixed')assert.equal(b.state.slots[0].mode,'fixed');
     if(protection==='reading')assert.equal(b.state.slots[0].suspended,true);
   }
 });
@@ -398,6 +398,9 @@ test('an explicit title selection can be changed again, while the pin button loc
   const b=createBoard();b.updateCatalog({jobs});
   assert.equal(b.choose('b',0),true);
   assert.equal(b.choose('c',0),true);
+  b.updateCatalog({jobs});
+  assert.deepEqual(b.visible(),['c']);
+  assert.equal(b.state.slots[0].mode,'auto');
   b.intent('c','fixed');
   assert.equal(b.choose('a',0),false);
   assert.deepEqual(b.visible(),['c']);
@@ -531,7 +534,7 @@ test('a hidden pinned task keeps its lock when moved to the visible column',()=>
   const b=createBoard();
   b.state.capacity=3;b.updateCatalog({jobs});b.intent('c','fixed');
   b.state.capacity=1;b.choose('c',0);
-  assert.equal(b.state.slots[0].pinned,true);
+  assert.equal(b.state.slots[0].mode,'fixed');
   assert.equal(b.choose('a',0),false);
 });
 

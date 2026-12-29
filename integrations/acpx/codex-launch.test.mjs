@@ -26,10 +26,11 @@ test('pure launch configuration isolates startup dependencies and the reverse MC
 });
 test('pure defaults are deterministic without environment mutation', () => {
   const before = { ...process.env };
-  assert.deepEqual(configureCodexLaunch(''), { mcp_servers: {
+  assert.deepEqual(configureCodexLaunch(''), { notify: [], mcp_servers: {
     node_repl: { enabled: false }, openaiDeveloperDocs: { enabled: false }, dsh: { enabled: false, command: '' },
     'codex-antigravity': { enabled: false, command: '' },
   } });
+  assert.deepEqual(configureCodexLaunch({ notify: ['custom'] }).notify, ['custom']);
   assert.equal(JSON.stringify({ ...process.env }), JSON.stringify(before), 'configuration helper must not mutate environment');
   assert.deepEqual(configureCodexLaunch('{}'), configureCodexLaunch());
 });

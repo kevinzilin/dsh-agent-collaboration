@@ -40,8 +40,10 @@ for (const [caller, tools, prefix] of [['antigravity', nativeDshTools, 'agy'], [
     assert.equal(configs.length, 0);
     await call('dsh_session', { cwd, session: 'review', action: 'configure', ...options });
     assert.deepEqual(configs, [{ ...id, ...options }]);
-    for (const extra of [{ model: ' ' }, { reasoningEffort: '\nhigh' }, { reasoningEffort: 1 }, { model: 'x'.repeat(257) }, { executionConfig: options }, { namespace: 'other' }])
+    for (const extra of [{ model: ' ' }, { reasoningEffort: '\nhigh' }, { reasoningEffort: 1 }, { model: 'x'.repeat(257) }, { executionConfig: options }, { namespace: 'other' }, { permissionMode: 'unexpected-mode' }])
       await assert.rejects(call('delegate_to_dsh', { ...input, ...extra }), { code: 'INVALID_INPUT' });
-    if (caller === 'codex') await assert.rejects(call('delegate_to_dsh', { ...input, ...options, permissionMode: 'danger-full-access' }), { code: 'INVALID_INPUT' });
+    const full = await call('delegate_to_dsh', { ...input, requestId: 'seven', access: 'full' });
+    assert.equal((await jobs.wait(full.jobId, 5000)).job.state, 'completed');
+    assert.deepEqual(executions.at(-1).executionConfig, { permissionMode: 'danger-full-access' });
   });
 }

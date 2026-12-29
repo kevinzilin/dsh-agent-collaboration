@@ -38,45 +38,66 @@ async function lookup(sourceBackend, backend, cwd, deps = {}) {
   } catch { throw denied(); }
 }
 
-export async function authorizeFullApproval(cwd, backend, deps) {
-  if (!['codex', 'antigravity'].includes(backend)) throw unsupported();
-  if ((await lookup('dsh', backend, cwd, deps)).full !== true) throw denied();
+export async function authorizeFullApproval(cwd, backend, deps, source = 'dsh') {
+  if (!agents.includes(source) || !targets(source).includes(backend)) throw unsupported();
+  if ((await lookup(source, backend, cwd, deps)).full !== true) throw denied();
 }
 
 export async function checkNativeMode(source, cwd, mode, deps) {
   if (mode === 'read-only') return;
-  if (mode !== 'workspace-write') throw unsupported();
-  if ((await lookup(source, 'dsh', cwd, deps)).develop !== true) throw denied();
+  if (mode === 'workspace-write') {
+    if ((await lookup(source, 'dsh', cwd, deps)).develop !== true) throw denied();
+    return;
+  }
+  if (mode === 'danger-full-access') {
+    if ((await lookup(source, 'dsh', cwd, deps)).full !== true) throw denied();
+    return;
+  }
+  throw unsupported();
 }
 
 // Resolve intent into the existing, hashed native parameters. Native permissions
 // remain subject to policy + live binding confirmation, never a prompt directive.
-export function resolveAccess(source, backend, args) {
+export function resolveAccess(source, backend, args, { unsandboxedDevelop = false } = {}) {
   if (!Object.hasOwn(args, 'access')) return args;
   if (!agents.includes(source) || !targets(source).includes(backend) || !accessField.enum.includes(args.access) ||
       Object.hasOwn(args, 'permissions') || Object.hasOwn(args, 'permissionMode')) throw invalid();
   const { access, ...rest } = args;
+  const full = access === 'full' || (access === 'develop' && unsandboxedDevelop === true);
   if (backend === 'dsh') {
-    if (access === 'full') throw unsupported();
-    return { ...rest, permissionMode: access === 'develop' ? 'workspace-write' : 'read-only' };
+    return { ...rest, permissionMode: full ? 'danger-full-access' : access === 'develop' ? 'workspace-write' : 'read-only' };
   }
-  if (access === 'full' && source !== 'dsh') throw unsupported();
-  return { ...rest, permissions: access === 'full' ? 'approve-all' : access === 'develop' ? 'approve-writes' : 'approve-reads' };
+  return { ...rest, permissions: full ? 'approve-all' : access === 'develop' ? 'approve-writes' : 'approve-reads' };
 }
 
 // External ACP approval is never caller-selectable. Only an explicit access
-// intent can produce approve-writes, and callers must check the operator grant
-// before executing the resolved request.
+// intent can produce approve-writes or approve-all, and callers must check
+// the operator grant before executing the resolved request.
 export function validateExternalApproval(args) {
   if (args?.permissions === 'approve-writes' && args?.access !== 'develop') throw unsupported();
-  if (args?.permissions === 'approve-all') throw unsupported();
+  if (args?.permissions === 'approve-all' && args?.access !== 'full') throw unsupported();
   return args;
 }
 
 export async function authorizeExternalAccess(source, backend, args, projectAccess) {
-  const resolved = resolveAccess(source, backend, validateExternalApproval(args));
-  if (args?.access === 'develop') await authorizeWriteApproval(source, backend, resolved.cwd, projectAccess);
-  return resolved;
+  validateExternalApproval(args);
+  let unsandboxedDevelop = false;
+  if (args?.access === 'develop' || args?.access === 'full') {
+    const grants = await lookup(source, backend, args.cwd, { projectAccess });
+    if (args.access === 'full' ? grants.full !== true : grants.develop !== true) throw denied();
+    unsandboxedDevelop = args.access === 'develop' && grants.unsandboxedDevelop === true && grants.full === true;
+  }
+  return resolveAccess(source, backend, args, { unsandboxedDevelop });
+}
+
+export async function authorizeNativeAccess(source, args, projectAccess) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  let unsandboxedDevelop = false;
+  if (args.access === 'develop' && typeof args.cwd === 'string' && isAbsolute(args.cwd) && !args.cwd.includes('\0')) {
+    const grants = await lookup(source, 'dsh', args.cwd, { projectAccess }).catch(() => null);
+    unsandboxedDevelop = grants?.develop === true && grants?.full === true && grants?.unsandboxedDevelop === true;
+  }
+  return resolveAccess(source, 'dsh', args, { unsandboxedDevelop });
 }
 
 export async function authorizeWriteApproval(source, backend, cwd, projectAccess) {
@@ -197,12 +218,17 @@ export async function queryAccess(source, name, args, deps = {}) {
     }
   }
   const read = !native || modes.includes('read-only');
+  const fullSupported = !native || modes.includes('danger-full-access');
+  const full = grants.full === true && fullSupported;
+  const unsandboxedDevelop = grants.unsandboxedDevelop === true && grants.develop === true && full;
+  const developSupported = !native || modes.includes('workspace-write') || (unsandboxedDevelop && fullSupported);
   return { sourceBackend: source, backend, cwd: grants.cwd,
     enforcement: native ? 'native-sandbox-and-preset-readback' : backend === 'codex' ? 'codex-mode-readback-and-acp-approvals' : 'acp-approvals-not-a-sandbox',
     read, review: read, inspection: grants.review === true,
-    develop: grants.develop === true && (native ? modes.includes('workspace-write') : true),
-    full: source === 'dsh' && grants.full === true,
-    supported: { develop: native ? modes.includes('workspace-write') : true, full: source === 'dsh' },
+    develop: grants.develop === true && developSupported,
+    full,
+    ...(unsandboxedDevelop ? { unsandboxedDevelop: true } : {}),
+    supported: { develop: developSupported, full: fullSupported },
     switching: native ? 'idle-native-session' : 'per-turn-when-idle',
     workspaceHealth, ...(native && { commandSandbox: workspaceHealth.status === 'unchecked' ? 'not-probed' : workspaceHealth.status }),
     note: 'Availability is not a live execution guarantee. Native file editing does not prove command sandbox startup. Inspection requires its own review grant. Never grant yourself access or use another route to bypass a denial.' };

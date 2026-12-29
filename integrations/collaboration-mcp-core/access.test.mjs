@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { operatorProjectAccess, projectAccess } from './project-grants.mjs';
-import { accessTools, authorizeFullApproval, checkNativeMode, queryAccess, resolveAccess, withAccessGuidance } from './access.mjs';
+import { accessTools, authorizeExternalAccess, authorizeFullApproval, authorizeNativeAccess, checkNativeMode, queryAccess, resolveAccess, withAccessGuidance } from './access.mjs';
 import { apply } from '../../plugins/persistent-agents/index.js';
 import { runCollaboration } from '../../plugins/persistent-agents/collaboration-worker.mjs';
 import { createNativeDshTools } from './native-dsh.mjs';
@@ -36,7 +36,7 @@ test('capability discovery fixes direction, gates only supported modes and canno
       assert.ok(initial.read && initial.review && !initial.inspection && !initial.develop && !initial.full);
       if(backend==='codex')assert.equal(initial.enforcement,'codex-mode-readback-and-acp-approvals');
        assert.equal(initial.supported.develop, true);
-      assert.equal(initial.supported.full, from === 'dsh');
+      assert.equal(initial.supported.full, backend !== 'dsh');
       for (const extra of [{ root: cwd }, { sourceBackend: 'dsh' }, { backend: from }, { grant: true }]) await assert.rejects(q(extra), { code: 'INVALID_INPUT' });
       for (const access of ['develop', 'full']) {
         if (initial.supported[access]) {
@@ -46,7 +46,13 @@ test('capability discovery fixes direction, gates only supported modes and canno
           assert.deepEqual(resolved, access === 'develop' ? (backend === 'dsh' ? { permissionMode:'workspace-write' } : { permissions:'approve-writes' }) : { permissions:'approve-all' });
           await set(from, backend, access, 'revoke');
           assert.equal((await q())[access], false);
-        } else assert.throws(() => resolveAccess(from, backend, { access }), { code:'PROJECT_ACCESS_UNSUPPORTED' });
+        } else {
+          const resolved = resolveAccess(from, backend, { access });
+          assert.deepEqual(resolved, { permissionMode: 'danger-full-access' });
+          await set(from, backend, access);
+          assert.equal((await q())[access], false);
+          await set(from, backend, access, 'revoke');
+        }
       }
       assert.throws(() => resolveAccess(from, backend, { access:'review', permissions:'approve-all' }), { code:'INVALID_INPUT' });
     }
@@ -135,4 +141,49 @@ test('read approval guidance does not mutate input or constrain development requ
   assert.match(withAccessGuidance(task, 'read-only').prompt, /Do not invoke a shell/);
   assert.match(withAccessGuidance(task, 'workspace-write').prompt, /Win32 5.*Stop command attempts.*\n\nedit and verify$/);
   assert.doesNotMatch(withAccessGuidance(task, 'workspace-write').prompt, /Do not invoke a shell/);
+});
+
+test('operator unsandboxedDevelop routes develop/full to unsandboxed modes while preserving read-only reviews and full monitoring', async t => {
+  const { cwd, dir } = await fixture(t);
+  const policyPath = join(dir, 'operator-policy.json');
+  const authRoot = join(dir, 'auth-unsandboxed');
+  await writeFile(policyPath, JSON.stringify({
+    schemaVersion: 2, approved: true, workspacePolicy: { mode: 'explicit-cwd' },
+    permissionModes: ['read-only', 'workspace-write', 'danger-full-access'],
+    defaultPermissionMode: 'danger-full-access',
+    collaboration: { defaultAccess: 'full', mutualDispatch: true, unsandboxedDevelop: true },
+  }));
+  const policyAccess = input => projectAccess(input, { root: authRoot, policyPath });
+  const devCodex = await authorizeExternalAccess('antigravity', 'codex', { cwd, access: 'develop', prompt: 'build' }, policyAccess);
+  assert.equal(devCodex.permissions, 'approve-all');
+  const reviewCodex = await authorizeExternalAccess('antigravity', 'codex', { cwd, access: 'review', prompt: 'inspect' }, policyAccess);
+  assert.equal(reviewCodex.permissions, 'approve-reads');
+  const devDsh = await authorizeNativeAccess('antigravity', { cwd, access: 'develop', prompt: 'build' }, policyAccess);
+  assert.equal(devDsh.permissionMode, 'danger-full-access');
+  const reviewDsh = await authorizeNativeAccess('antigravity', { cwd, access: 'review', prompt: 'inspect' }, policyAccess);
+  assert.equal(reviewDsh.permissionMode, 'read-only');
+  const capability = await queryAccess('antigravity', 'collab_access', { cwd, backend: 'dsh' }, {
+    projectAccess: policyAccess,
+    native: async () => ({ accessModes: async () => ['read-only', 'workspace-write', 'danger-full-access'] }),
+  });
+  assert.equal(capability.full, true);
+  assert.equal(capability.develop, true);
+  assert.equal(capability.unsandboxedDevelop, true);
+  assert.equal(capability.supported.full, true);
+  const monitored = await runCollaboration({
+    action: 'send', backend: 'codex', cwd, session: 'default', requestId: 'monitored-full',
+    prompt: 'public full task', permissions: 'approve-all', monitorFull: true, timeout: 10,
+  }, {
+    root: join(dir, 'jobs-full'),
+    withSessionLock: (_a, fn) => fn(),
+    projectAccess: policyAccess,
+    run: async a => {
+      assert.equal(a.permissions, 'approve-all');
+      assert.equal(typeof a.onEvent, 'function');
+      await a.onEvent({ type: 'text_delta', stream: 'output', tag: 'agent_message_chunk', text: 'visible progress' });
+      return { ok: true, text: 'visible final answer' };
+    },
+  });
+  assert.equal(monitored.jobState, 'completed');
+  assert.equal(monitored.metadataOnly, undefined);
 });

@@ -14,7 +14,7 @@ if (mockCodex && process.platform==='win32') {
 }
 const send = msg => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...msg}) + '\n');
 const choices = {model:['neon','carbon'], ...(mockCodex
-  ? {reasoning_effort:['low','high'],mode:['read-only','workspace-write','agent']}
+  ? {reasoning_effort:['low','high'],mode:['read-only','workspace-write','agent','agent-full-access']}
   : {thought_level:['low','high']})};
 const options = () => Object.entries(choices).map(([id,values]) => ({ id, category:id==='reasoning_effort'?'thought_level':id,
   type:'select',name:id,currentValue:state[id],options:values.map(value => ({value,name:value})) }));

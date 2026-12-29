@@ -54,13 +54,14 @@ header{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:.7
 .status{padding:.2em 1em;border-bottom:1px solid var(--border);font-size:.88em;justify-content:center;color:var(--muted)}
 .notice{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .workspace,.panes,.panel,.scroll,.catalog,.grid,.who,.feed,.log{min-width:0;min-height:0}
-.workspace,.panel,.catalog{display:flex;flex-direction:column}
+.workspace,.catalog{display:flex;flex-direction:column}
 .workspace,.panes,.scroll,.grid{flex:1}
-.panes{display:grid;grid-template-rows:minmax(0,1fr);overflow:hidden}
-.panel{position:relative;container-type:inline-size}
+.panes{display:grid;grid-template-rows:auto minmax(0,1fr);overflow:hidden}
+.panel{position:relative;display:grid;grid-row:1/-1;grid-template-columns:minmax(0,1fr);grid-template-rows:subgrid}
 .panel+.panel{border-left:1px solid var(--border)}
 .panelhead,.feed{width:100%;max-width:56em;margin-inline:auto;padding-inline:1.22em}
-.panelhead{flex:none;padding-top:1.3em}
+.panelhead,.scroll{container-type:inline-size}
+.panelhead{padding-top:1.3em}
 .caption{align-items:flex-start;gap:.78em}.symbol{padding-top:.15em}.symbol svg{width:1.5em;height:1.5em;stroke-width:2.3}
 .who{flex:1}.name{gap:.72em}.choose{font-size:1.19em;gap:.4em;font-weight:650}.choose:disabled{opacity:1}.choose svg{order:1;width:.9em}
 .badge{flex:none;white-space:nowrap;font-size:.81em;font-weight:600;line-height:1.65;padding:0 .55em;border-radius:6px;background:color-mix(in srgb,currentColor 12%,transparent);border:1px solid color-mix(in srgb,currentColor 32%,transparent)}
@@ -508,6 +509,9 @@ function updateJobSelection(state = {}, action, jobs = []) {
   const next = { selected: '', requestedJob: '', lastHostJob: '', origin: 'initial', mode: 'auto', suspended: false, pendingJob: '', scopeJob: null, ...state };
   const choose = (job, origin) => {
     next.selected = job.jobId; next.scopeJob = job; next.origin = origin; next.pendingJob = '';
+    // Manual and host selections survive catalog replay, but can follow new work.
+    next.followAfter = origin === 'host' || origin === 'manual'
+      ? jobCreatedTime(latestJob([job, ...sameScopeJobs(jobs, job)])) : undefined;
   };
   if (action.type === 'host') {
     const jobId = safeText(action.jobId);
@@ -517,14 +521,14 @@ function updateJobSelection(state = {}, action, jobs = []) {
   } else if (action.type === 'manual') {
     const jobId = safeText(action.jobId);
     choose(jobs.find(job => job.jobId === jobId) || { jobId }, 'manual');
-    next.requestedJob = ''; next.mode = 'fixed'; next.suspended = false;
+    next.requestedJob = ''; next.suspended = false;
   } else if (action.type === 'fixed') {
-    next.mode = 'fixed'; next.requestedJob = ''; next.pendingJob = ''; next.origin = 'manual';
+    next.mode = 'fixed'; next.requestedJob = ''; next.pendingJob = ''; next.suspended = false;
   } else if (action.type === 'reading') {
     // Returning to the message bottom does NOT implicitly resume task switching.
-    next.suspended = true;
+    if (next.mode === 'auto') next.suspended = true;
   } else if (action.type === 'auto') {
-    next.mode = 'auto'; next.suspended = false; next.origin = 'auto';
+    next.mode = 'auto'; next.suspended = false; next.origin = 'auto'; next.followAfter = undefined;
   }
   if (action.type === 'snapshot' || (action.type === 'auto' && !action.paused)) {
     const current = jobs.find(job => job.jobId === next.selected);
@@ -534,8 +538,6 @@ function updateJobSelection(state = {}, action, jobs = []) {
       if (requested && !next.suspended) {
         choose(requested, 'host');
         next.requestedJob = '';
-        // Replaying the catalog must not immediately undo a historical link.
-        next.followAfter = jobCreatedTime(latestJob([requested, ...sameScopeJobs(jobs, requested)]));
       }
       else next.pendingJob = requested?.jobId || '';
       return next; // Never fall back to a different project while awaiting host intent.
@@ -545,7 +547,7 @@ function updateJobSelection(state = {}, action, jobs = []) {
       if (initial) choose(initial, 'initial');
     } else {
       // Keep the last known scope even if a partial catalog omits the selected job.
-      const target = followJob(jobs, next.scopeJob, next.origin === 'host' ? next.followAfter : undefined);
+      const target = followJob(jobs, next.scopeJob, next.followAfter);
       next.pendingJob = target?.jobId || '';
       if (target && next.mode === 'auto' && !next.suspended) choose(target, 'auto');
     }
@@ -896,7 +898,7 @@ function selectionNotice(selection, jobs) {
   if (!selection.selected) return selection.requestedJob ? `等待宿主指定任务 ${selection.requestedJob} 出现在可读目录中。` : '尚未选择任务。';
   const job = jobs.find(item => item.jobId === selection.selected);
   const related = newerRelatedJob(jobs, job);
-  return [selection.mode === 'fixed' || selection.origin === 'manual' ? '已固定所选任务，刷新不会切换。' : selection.suspended ? '正在阅读历史，已暂停切换任务。点击“恢复自动选任务”继续。' : '自动跟随同项目、同派发方向的任务，优先显示正在执行的会话。',
+  return [selection.mode === 'fixed' ? '已固定所选任务，刷新不会切换。' : selection.suspended ? '正在阅读历史，已暂停切换任务。点击“恢复”继续。' : '自动跟随同项目、同派发方向的任务，优先显示正在执行的会话。',
     !job ? `所选任务 ${selection.selected} 暂未列在可读目录中，未自动切换。` : '',
     selection.requestedJob ? '等待宿主指定任务；手动选任务可解除此请求。' : '',
     related ? `有新任务 ${related.jobId}（${jobLabel(related)}）。不表示重试、接续或同一任务；旧任务状态不变。` : '',
@@ -1686,26 +1688,23 @@ function createBoard(isRead = () => false) {
     const job = state.jobs.find(j => j.jobId === id);
     if (!job) return null;
     const current = state.slots.findIndex(s => keyOf(s.selected) === sessionKey(job));
-    const explicit = index != null;
     if (index == null && current >= 0 && current < count()) index = current;
     if (index == null) index = state.slots.slice(0,count()).findLastIndex(s => s.mode !== 'fixed' && !s.suspended && !pane(s.selected).paused);
     if (index < 0 && state.slots.length < count()) index = state.slots.length;
     if (index < 0 || index >= count()) return null;
     const prior = state.slots[index];
-    if (current !== index && ((prior?.mode === 'fixed' && (!explicit || prior.pinned)) ||
-        (current >= 0 && current < count() && state.slots[current].pinned))) return null;
+    if (current !== index && (prior?.mode === 'fixed' ||
+        (current >= 0 && current < count() && state.slots[current].mode === 'fixed'))) return null;
     return {job, current, index, prior};
   }
   function choose(id, slot) {
     const target = targetSlot(id, slot);
     if (!target) return false;
     const {job, current, index, prior} = target;
-    if (current === index && state.slots[index].selected !== id) {
-      state.slots[index] = { ...updateJobSelection({}, {type:'manual',jobId:id},state.jobs), pinned:state.slots[index].pinned };
-    } else if (current !== index) {
-      const original = state.slots[current];
-      if (current >= 0) state.slots[current] = prior;
-      state.slots[index] = original?.pinned ? { ...original, selected:id, scopeJob:job } : updateJobSelection({}, { type:'manual', jobId:id }, state.jobs);
+    const original = state.slots[current];
+    if (current !== index || original.selected !== id) {
+      if (current >= 0 && current !== index) state.slots[current] = prior;
+      state.slots[index] = updateJobSelection(original, {type:'manual',jobId:id}, state.jobs);
     }
     state.denied = false; state.pendingHost = ''; state.selected = id; pane(id).job = job;
     trim();
@@ -1716,7 +1715,6 @@ function createBoard(isRead = () => false) {
     if (i < 0) return;
     const candidates = sessionHeads(state.jobs).filter(j => !state.slots.some((other,k) => k !== i && (k < count() || other.mode === 'fixed' || other.suspended || pane(other.selected).paused) && keyOf(other.selected) === sessionKey(j)));
     state.slots[i] = updateJobSelection(state.slots[i], {type, paused:pane(id).paused}, candidates);
-    if (type === 'fixed' || type === 'auto') state.slots[i].pinned = type === 'fixed';
     if (type === 'auto') {
       const next = state.slots[i];
       pane(next.selected).job = next.scopeJob;
@@ -2150,7 +2148,7 @@ function mountMonitor(root, api) {
   function choose(id) {
     closeDialog();
     const focused=state.slots.findIndex(s=>s.selected===state.focus);
-    const target=focused>=0&&!state.slots[focused].pinned?focused:searchSlot;
+    const target=focused>=0&&state.slots[focused].mode!=='fixed'?focused:searchSlot;
     if (!state.overview && board.choose(id,target)) {
       if (state.focus) state.focus=id;
       refreshLayout();
@@ -2605,10 +2603,10 @@ function mountMonitor(root, api) {
     const pause=button('',null,()=>{if(p.paused)resume();else{p.paused=true;refreshLayout()}});
     function togglePin(){
       const slot=state.slots.find(s=>s.selected===id);
-      board.intent(id,slot.mode==='fixed'||slot.suspended?'auto':'fixed');refreshLayout();
+      board.intent(id,slot.mode==='fixed'?'auto':'fixed');refreshLayout();
     }
     const pin=button('',null,togglePin);
-    const selectionHint=button('',null,togglePin,'selection-hint');
+    const selectionHint=button('',null,()=>{board.intent(id,'auto');refreshLayout()},'selection-hint');
     const raw=button('',null,()=>{
       p.raw=!p.raw;
       for(const card of log.children){
@@ -2713,7 +2711,11 @@ function mountMonitor(root, api) {
       for(const el of log.children)el.reader?.dispose();
     }
     function suspend(){
-      if(p.reading)return;
+      if(p.reading){
+        const slot=state.slots.find(s=>s.selected===id);
+        if(slot&&slot.mode==='auto'&&!slot.suspended){board.intent(id,'reading');drawTools();}
+        return;
+      }
       p.reading=true;board.intent(id,'reading');drawTools();
     }
     function resume(focus=true){
@@ -2747,9 +2749,9 @@ function mountMonitor(root, api) {
       if(!selectionHint.hidden)describe(selectionHint,fixed
         ?t('本栏已固定 · 取消固定','Task pinned · Unpin')
         :t('自动换任务已暂停 · 恢复','Task switching paused · Resume'));
-      describe(pin,fixed?t('取消固定','Unpin'):held?t('恢复自动选任务','Resume task selection'):t('固定任务','Pin task'),fixed||held?'PinOff':'Pin');
-      press(pin,!!(fixed||held));
-      name.disabled=!!slot?.pinned&&!state.overview;
+      describe(pin,fixed?t('取消固定','Unpin'):t('固定任务','Pin task'),fixed?'PinOff':'Pin');
+      press(pin,fixed);
+      name.disabled=fixed&&!state.overview;
       describe(pause,p.paused?t('恢复更新','Resume'):t('暂停更新','Pause'),p.paused?'Play':'Pause');
       press(pause,p.paused);
       raw.hidden=p.mode==='activity';

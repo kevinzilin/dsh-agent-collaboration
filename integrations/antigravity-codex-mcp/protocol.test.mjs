@@ -26,7 +26,8 @@ test('Codex catalog is discoverable, accepts no launch overrides and does not co
 });
 
 test('all Antigravity aliases reject unsupported access and the one-shot route cannot bypass approval', async t => {
-  const h = harness(t, { serviceFactory: async () => ({ send: async () => assert.fail('cannot admit'), close: async () => {} }) });
+  const h = harness(t, { projectAccess: async ({ cwd }) => ({ cwd, review: false, develop: false, full: false, managed: false }),
+    serviceFactory: async () => ({ send: async () => assert.fail('cannot admit'), close: async () => {} }) });
   const {result} = await h.request('tools/list');
   const fields = name => result.tools.find(tool => tool.name === name).inputSchema.properties;
   assert.deepEqual(fields('collab_inspect').backend.enum, ['dsh','codex']);
@@ -43,7 +44,7 @@ test('all Antigravity aliases reject unsupported access and the one-shot route c
     return JSON.parse(reply.result.content[0].text).code;
   };
   for(const name of ['codex_send','delegate_to_codex','collab_send']) {
-    assert.equal(await call(name,{requestId:'test',access:'full'}),'PROJECT_ACCESS_UNSUPPORTED');
+    assert.equal(await call(name,{requestId:'test',access:'full'}),'PROJECT_ACCESS_DENIED');
   }
   for(const more of [{permissions:'approve-all'},{permissions:'unexpected'},{timeout:1}]) assert.equal(await call('codex_exec',more),more.permissions==='approve-all'?'PROJECT_ACCESS_UNSUPPORTED':'INVALID_INPUT');
   assert.equal(await call('codex_exec',{access:'full'}),'PROJECT_ACCESS_UNSUPPORTED');

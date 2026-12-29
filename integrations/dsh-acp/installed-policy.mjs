@@ -22,7 +22,7 @@ export function restrictForCodex(resolvedPolicy) {
     throw fault('DSH_ACP_POLICY_DENIED', 'Codex requires the approved installed v2 control overlay with read-only permission.');
   }
   // Never add a mode missing from either side of the private control channel.
-  policy.permissionModes = ['read-only', 'workspace-write'].filter(mode => permissionModes.includes(mode) && controlModes.includes(mode));
+  policy.permissionModes = ['read-only', 'workspace-write', 'danger-full-access'].filter(mode => permissionModes.includes(mode) && controlModes.includes(mode));
   policy.defaultPermissionMode = launch.env.DSH_PERMISSION_MODE = 'read-only';
   launch.control = { permissionModes: [...policy.permissionModes], toolGuard: 'codex' };
   // Do not start operator-supplied external MCP processes on behalf of Codex.

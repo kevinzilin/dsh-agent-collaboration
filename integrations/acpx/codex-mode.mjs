@@ -8,7 +8,7 @@ export function codexTaskText(text) {
 // Bind this turn on the very connection that will carry session/prompt.
 export async function confirmCodexMode({ permissions, setMode, signal }) {
   const mode = permissions === 'approve-writes' ? 'workspace-write'
-    : permissions === 'approve-all' ? 'agent' : 'read-only';
+    : permissions === 'approve-all' ? 'agent-full-access' : 'read-only';
   signal?.throwIfAborted();
   try {
     const response = await setMode(mode);

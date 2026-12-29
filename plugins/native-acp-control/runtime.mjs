@@ -30,7 +30,7 @@ export function createNativeControl({ ctx, permissionModes, toolGuard, canonical
   if (!Array.isArray(permissionModes) || !permissionModes.length || permissionModes.length > 3 || new Set(permissionModes).size !== permissionModes.length || permissionModes.some(mode => !Object.hasOwn(MODES, mode))) throw fail('INVALID', 'Trusted launch must supply an exact permission-mode allowlist.');
   const allowed = new Set(permissionModes), bound = new Map(); let disposed = false;
   const closing = new AbortController();
-  if (toolGuard !== undefined && (toolGuard !== 'codex' || !allowed.has('read-only') || allowed.has('danger-full-access'))) throw fail('DENIED', 'Unsupported guarded launch policy.');
+  if (toolGuard !== undefined && (toolGuard !== 'codex' || !allowed.has('read-only'))) throw fail('DENIED', 'Unsupported guarded launch policy.');
   const guarded = new WeakSet();
   function guardAgent(agent) {
     if (!toolGuard || guarded.has(agent)) return;

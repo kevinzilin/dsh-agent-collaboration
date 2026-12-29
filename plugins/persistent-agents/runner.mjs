@@ -47,7 +47,8 @@ function delegatedAntigravity(a) {
   const reserved = a.backend === 'antigravity' && /^cdx-ag-/i.test(a.session);
   if (delegated !== reserved || (delegated && (
     typeof a.session !== 'string' || !/^cdx-ag-[a-zA-Z0-9_-]+$/.test(a.session) || !isAbsolute(a.cwd) ||
-    !['ensure','status','send','configure','close'].includes(a.action) || a.permissions === 'approve-all'
+    !['ensure','status','send','configure','close'].includes(a.action) ||
+    (a.permissions === 'approve-all' && a.action !== 'send')
   ))) throw Object.assign(new Error('Invalid Codex-to-Antigravity runner scope or permissions'), {code:'INVALID_INPUT'});
   return delegated;
 }
@@ -233,7 +234,7 @@ async function runAdmitted(a, execute, deps, admission) {
         // Keep the authoritative scope lookup and requested choice separate from
         // subsequent CLI reads; a changed record must never redefine the request.
         const expectedIdentity=Object.freeze({...bindIdentity(found,a),...lifecycle().selectionFor(found,request)});
-        const {selection}=await run({...plain,action:'configure',stream:false,model:request.model,reasoning_effort:request.reasoningEffort},rawExecute,{...deps,turnRuntime,protectedLaunch,expectedIdentity});
+        const {selection}=await run({...plain,action:'configure',permissions:'deny-all',stream:false,model:request.model,reasoning_effort:request.reasoningEffort},rawExecute,{...deps,turnRuntime,protectedLaunch,expectedIdentity});
         return run({...plain,autoEnsure:false},rawExecute,{...deps,turnRuntime,protectedLaunch,expectedSelection:selection});
       },deps.turnRuntime);
       await persistTrace(a,result,deps);

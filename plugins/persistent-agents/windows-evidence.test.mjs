@@ -7,6 +7,9 @@ const cases = [
   ["PermissionError: [WinError 5] Access denied: 'C:\\test\\Temp\\PRIVATE'", 'WINDOWS_TEMP_DENIED'],
   ['CreateProcessAsUserW failed: 5 (Access denied)', 'WINDOWS_PROCESS_DENIED'],
   ["Access to the path '\\\\.\\pipe\\LOCAL\\PRIVATE' is denied.", 'WINDOWS_PIPE_DENIED'],
+  ["PermissionError: [WinError 5] Access is denied: '\\\\.\\pipe\\LOCAL\\PRIVATE'", 'WINDOWS_PIPE_DENIED'],
+  ["PermissionError: [WinError 5] Access is denied: '\\\\\\\\.\\\\pipe\\\\LOCAL\\\\PRIVATE'", 'WINDOWS_PIPE_DENIED'],
+  ["File \"C:\\Python313\\Lib\\asyncio\\windows_utils.py\", line 70, in pipe\n    h2 = _winapi.CreateFile(address)\nPermissionError: [WinError 5] Access is denied", 'WINDOWS_PIPE_DENIED'],
 ];
 function command(e, id, text, status, kind='execute', meta={}) {
   const send = update => e.observe({params:{update:{toolCallId:id,...update}}});
@@ -25,6 +28,8 @@ test('Windows evidence stays private and bounded to the last relevant public com
     command(e,'approval','','failed');
     assert.equal(e.cause(),code);
     command(e,'different','unrelated failure','failed');
+    assert.equal(e.cause(),undefined);
+    command(e,'nonpipe','_winapi.CreateFile("C:\\\\work\\\\file.txt")\nPermissionError: [WinError 5] Access is denied','failed');
     assert.equal(e.cause(),undefined);
     command(e,'retry',text,'failed');
     command(e,'success','ok','completed');

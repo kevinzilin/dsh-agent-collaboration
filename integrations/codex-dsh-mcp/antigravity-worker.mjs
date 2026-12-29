@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { assertNotAborted, assertTurnRuntime, prepareTurnRunner, run, withSessionLock, delegatedAgyArgv } from '../../plugins/persistent-agents/runner.mjs';
-import { authorizeWriteApproval } from '../collaboration-mcp-core/access.mjs';
+import { authorizeFullApproval, authorizeWriteApproval } from '../collaboration-mcp-core/access.mjs';
 import { standaloneAccess } from '../collaboration-mcp-core/project-grants.mjs';
 import { withExternalLaunch } from '../../plugins/persistent-agents/external-health.mjs';
 import { choices, modelCatalog } from '../collaboration-mcp-core/model-catalog.mjs';
@@ -108,6 +108,7 @@ if (parentPort && workerData?.backend === 'antigravity' && process.env.DSH_COLLA
       // session check. A rejected launcher must not strand a fresh binding.
       if (a.action === 'send') return withExternalLaunch(a, async () => {
         if (a.permissions === 'approve-writes') await authorizeWriteApproval('codex', 'antigravity', a.cwd, standalone ? standaloneAccess : undefined);
+        else if (a.permissions === 'approve-all') await authorizeFullApproval(a.cwd, 'antigravity', standalone ? { projectAccess: standaloneAccess } : undefined, 'codex');
         return diagnosticJob.run(diagnostic, boundOperation, a, root);
       });
       await delegatedAgyArgv(a.cwd);

@@ -126,7 +126,7 @@ export function mountMonitor(root, api) {
   function choose(id) {
     closeDialog();
     const focused=state.slots.findIndex(s=>s.selected===state.focus);
-    const target=focused>=0&&!state.slots[focused].pinned?focused:searchSlot;
+    const target=focused>=0&&state.slots[focused].mode!=='fixed'?focused:searchSlot;
     if (!state.overview && board.choose(id,target)) {
       if (state.focus) state.focus=id;
       refreshLayout();
@@ -581,10 +581,10 @@ export function mountMonitor(root, api) {
     const pause=button('',null,()=>{if(p.paused)resume();else{p.paused=true;refreshLayout()}});
     function togglePin(){
       const slot=state.slots.find(s=>s.selected===id);
-      board.intent(id,slot.mode==='fixed'||slot.suspended?'auto':'fixed');refreshLayout();
+      board.intent(id,slot.mode==='fixed'?'auto':'fixed');refreshLayout();
     }
     const pin=button('',null,togglePin);
-    const selectionHint=button('',null,togglePin,'selection-hint');
+    const selectionHint=button('',null,()=>{board.intent(id,'auto');refreshLayout()},'selection-hint');
     const raw=button('',null,()=>{
       p.raw=!p.raw;
       for(const card of log.children){
@@ -689,7 +689,11 @@ export function mountMonitor(root, api) {
       for(const el of log.children)el.reader?.dispose();
     }
     function suspend(){
-      if(p.reading)return;
+      if(p.reading){
+        const slot=state.slots.find(s=>s.selected===id);
+        if(slot&&slot.mode==='auto'&&!slot.suspended){board.intent(id,'reading');drawTools();}
+        return;
+      }
       p.reading=true;board.intent(id,'reading');drawTools();
     }
     function resume(focus=true){
@@ -723,9 +727,9 @@ export function mountMonitor(root, api) {
       if(!selectionHint.hidden)describe(selectionHint,fixed
         ?t('本栏已固定 · 取消固定','Task pinned · Unpin')
         :t('自动换任务已暂停 · 恢复','Task switching paused · Resume'));
-      describe(pin,fixed?t('取消固定','Unpin'):held?t('恢复自动选任务','Resume task selection'):t('固定任务','Pin task'),fixed||held?'PinOff':'Pin');
-      press(pin,!!(fixed||held));
-      name.disabled=!!slot?.pinned&&!state.overview;
+      describe(pin,fixed?t('取消固定','Unpin'):t('固定任务','Pin task'),fixed?'PinOff':'Pin');
+      press(pin,fixed);
+      name.disabled=fixed&&!state.overview;
       describe(pause,p.paused?t('恢复更新','Resume'):t('暂停更新','Pause'),p.paused?'Play':'Pause');
       press(pause,p.paused);
       raw.hidden=p.mode==='activity';

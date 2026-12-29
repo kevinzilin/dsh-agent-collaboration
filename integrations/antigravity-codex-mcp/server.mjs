@@ -284,7 +284,7 @@ const canAccess = job => standalone
   ? job.sourceBackend === 'antigravity' && job.backend === 'codex' && job.transport === 'acp'
   : !(job.sourceBackend === 'codex' && ['dsh', 'antigravity'].includes(job.backend));
 const service = () => servicePromise ??= (async () => {
-  const created = serviceFactory ? await serviceFactory() : createCollaborationService({ root: collaborationRoot(), execute, canAccess, trustedContext: { sourceBackend: 'antigravity', transport: 'acp' } });
+  const created = serviceFactory ? await serviceFactory() : createCollaborationService({ root: collaborationRoot(), execute, canAccess, trustedContext: { sourceBackend: 'antigravity', transport: 'acp', allowFullApproval: true } });
   if (closed) { await created.close(); throw error('MCP server closed', 'SERVER_CLOSED'); }
   return created;
 })();
@@ -358,7 +358,7 @@ rl.on('line', line => {
             : collaborationTools.some(t => t.name === name)
             ? await createCollaborationTools({ projectAccess, hostSessionId, service: await (monitorNames.has(name) ? appReader() : service()) })(name, message.params?.arguments ?? {})
             : nativeDshTools.some(t => t.name === name)
-              ? await createNativeDshTools({ native, service })(name, message.params?.arguments ?? {}, undefined, hostSessionId)
+              ? await createNativeDshTools({ native, service, projectAccess })(name, message.params?.arguments ?? {}, undefined, hostSessionId)
               : desktopAction(name)
               ? await callDesktop(desktopAction(name), message.params?.arguments ?? {}, { explicitStatus: name === 'dsh_desktop_status' })
               : await callTool(name, { ...(message.params?.arguments ?? {}), signal: controller.signal }, service);

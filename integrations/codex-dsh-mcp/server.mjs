@@ -70,7 +70,7 @@ export function startCodexDshMcp({ input = process.stdin, output = process.stdou
   function service(backend, execute) {
     if (closed) throw fail('SERVICE_CLOSED');
     return createCollaborationService({ root, canAccess: job => own(job) && job.backend === backend,
-      trustedContext: { sourceBackend: 'codex', transport: 'acp' }, execute });
+      trustedContext: { sourceBackend: 'codex', transport: 'acp', ...(backend === 'antigravity' && { allowFullApproval: true }) }, execute });
   }
   // Writable services create the journal directory. A monitor-only connection
   // must work against a missing store without ever creating one.
@@ -85,7 +85,7 @@ export function startCodexDshMcp({ input = process.stdin, output = process.stdou
       authorize: job => job.backend === backend && job.cwd === cwd && (!label || job.session === label) });
     return { jobs: page.jobs.map(external), hasMore: page.hasMore, partial: !!page.partial };
   };
-  const dispatch = createNativeDshTools({ native, service: dshService, caller: 'codex', history });
+  const dispatch = createNativeDshTools({ native, service: dshService, caller: 'codex', history, projectAccess });
   async function authorizeProject(job, getNative = native) {
     if (job.backend === 'antigravity') {
       if (await project(job.cwd).catch(error => {

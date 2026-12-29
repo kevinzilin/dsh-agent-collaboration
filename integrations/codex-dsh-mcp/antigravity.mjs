@@ -91,7 +91,7 @@ export async function dispatchAntigravity(name, args, { jobs, history, run, sign
       (has('reasoning_effort') && !['send','configure'].includes(action)) ||
       (action === 'configure' && !has('model') && !has('reasoning_effort')) ||
       [args.model, args.reasoning_effort].some(v => v && (v.length > 256 || v.startsWith('-') || v !== v.trim() || /[\x00-\x1f\x7f]/.test(v))) ||
-      (action === 'send' && (args.prompt.length > 200000 || !/^[\w.:-]{1,128}$/.test(args.requestId) || !['approve-reads','approve-writes','deny-all'].includes(args.permissions ?? 'approve-reads')))) throw fail('INVALID_INPUT');
+      (action === 'send' && (args.prompt.length > 200000 || !/^[\w.:-]{1,128}$/.test(args.requestId) || !['approve-reads','approve-writes','approve-all','deny-all'].includes(args.permissions ?? 'approve-reads')))) throw fail('INVALID_INPUT');
   const cwd = await project(args.cwd), session = `cdx-ag-${args.session ?? 'default'}`;
   const id = { backend: 'antigravity', cwd, session };
   if (signal.aborted) throw fail('ABORTED');

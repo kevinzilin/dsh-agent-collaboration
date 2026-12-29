@@ -44,9 +44,10 @@ function fixture(config = cfg, stored = record) {
 test('delegated process admits only its own Antigravity namespace, operations and approvals', t => {
   guard(t);
   for (const patch of [{backend:'codex'}, {session:'default'}, {session:'cdx-ag-'}, {session:[input.session]}, {cwd:'relative'},
-    {action:'configure',permissions:'approve-all'}, {action:'history'}, {action:'trace'}, {permissions:'approve-all'}]) {
+    {action:'configure',permissions:'approve-all'}, {action:'history'}, {action:'trace'}, {action:'ensure',permissions:'approve-all'}]) {
     assert.throws(() => validate({...input,...patch}),{code:'INVALID_INPUT'});
   }
+  validate({...input,action:'send',permissions:'approve-all'});
 });
 
 test('ordinary runner cannot take over reserved sessions; unrelated sessions are unchanged', async t => {

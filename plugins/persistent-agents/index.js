@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { publicOperationError, publicSelection } from '../../integrations/collab-core/projection.mjs';
 import { accessField, accessTools, authorizeExternalAccess, authorizeFullApproval, queryAccess } from '../../integrations/collaboration-mcp-core/access.mjs';
+import { projectAccess as readProjectAccess } from '../../integrations/collaboration-mcp-core/project-grants.mjs';
 export const name='persistent-external-agents';
 export const inject=['tools','subagents','subprocess','workingDirectory','profileContext'];
 const here=dirname(fileURLToPath(import.meta.url));
@@ -103,8 +104,14 @@ export async function apply(ctx,config,deps={}){
    const agentOptions={backend:args.backend,session:args.session??'default',autoEnsure:true,
      timeout:args.timeout??180,permissions};
    if(Object.keys(executionConfig).length)agentOptions.executionConfig=executionConfig;
-   if(agentOptions.permissions==='approve-all')await authorizeFullApproval(cwd,args.backend,deps.accessDeps);
-   else if(sender)agentOptions.sender=sender;
+   if(agentOptions.permissions==='approve-all'){
+     await authorizeFullApproval(cwd,args.backend,deps.accessDeps);
+     const grants=await (deps.accessDeps?.projectAccess??readProjectAccess)({sourceBackend:'dsh',backend:args.backend,cwd}).catch(()=>null);
+     if(grants?.unsandboxedDevelop===true){
+       agentOptions.monitorFull=true;
+       if(sender)agentOptions.sender=sender;
+     }
+   } else if(sender)agentOptions.sender=sender;
    const started=await ctx.subagents.startActivation({provider,parent:exec.agent,prompt:[{type:'text',text:args.prompt}],
      label:args.description,cwd,agentOptions,signal:exec.signal,delivery:'parent'});
    return {kind:'activation',name:started.name};

@@ -36,7 +36,7 @@ export function selectionNotice(selection, jobs) {
   if (!selection.selected) return selection.requestedJob ? `等待宿主指定任务 ${selection.requestedJob} 出现在可读目录中。` : '尚未选择任务。';
   const job = jobs.find(item => item.jobId === selection.selected);
   const related = newerRelatedJob(jobs, job);
-  return [selection.mode === 'fixed' || selection.origin === 'manual' ? '已固定所选任务，刷新不会切换。' : selection.suspended ? '正在阅读历史，已暂停切换任务。点击“恢复自动选任务”继续。' : '自动跟随同项目、同派发方向的任务，优先显示正在执行的会话。',
+  return [selection.mode === 'fixed' ? '已固定所选任务，刷新不会切换。' : selection.suspended ? '正在阅读历史，已暂停切换任务。点击“恢复”继续。' : '自动跟随同项目、同派发方向的任务，优先显示正在执行的会话。',
     !job ? `所选任务 ${selection.selected} 暂未列在可读目录中，未自动切换。` : '',
     selection.requestedJob ? '等待宿主指定任务；手动选任务可解除此请求。' : '',
     related ? `有新任务 ${related.jobId}（${jobLabel(related)}）。不表示重试、接续或同一任务；旧任务状态不变。` : '',

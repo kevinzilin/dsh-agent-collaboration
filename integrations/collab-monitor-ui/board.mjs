@@ -211,26 +211,23 @@ export function createBoard(isRead = () => false) {
     const job = state.jobs.find(j => j.jobId === id);
     if (!job) return null;
     const current = state.slots.findIndex(s => keyOf(s.selected) === sessionKey(job));
-    const explicit = index != null;
     if (index == null && current >= 0 && current < count()) index = current;
     if (index == null) index = state.slots.slice(0,count()).findLastIndex(s => s.mode !== 'fixed' && !s.suspended && !pane(s.selected).paused);
     if (index < 0 && state.slots.length < count()) index = state.slots.length;
     if (index < 0 || index >= count()) return null;
     const prior = state.slots[index];
-    if (current !== index && ((prior?.mode === 'fixed' && (!explicit || prior.pinned)) ||
-        (current >= 0 && current < count() && state.slots[current].pinned))) return null;
+    if (current !== index && (prior?.mode === 'fixed' ||
+        (current >= 0 && current < count() && state.slots[current].mode === 'fixed'))) return null;
     return {job, current, index, prior};
   }
   function choose(id, slot) {
     const target = targetSlot(id, slot);
     if (!target) return false;
     const {job, current, index, prior} = target;
-    if (current === index && state.slots[index].selected !== id) {
-      state.slots[index] = { ...updateJobSelection({}, {type:'manual',jobId:id},state.jobs), pinned:state.slots[index].pinned };
-    } else if (current !== index) {
-      const original = state.slots[current];
-      if (current >= 0) state.slots[current] = prior;
-      state.slots[index] = original?.pinned ? { ...original, selected:id, scopeJob:job } : updateJobSelection({}, { type:'manual', jobId:id }, state.jobs);
+    const original = state.slots[current];
+    if (current !== index || original.selected !== id) {
+      if (current >= 0 && current !== index) state.slots[current] = prior;
+      state.slots[index] = updateJobSelection(original, {type:'manual',jobId:id}, state.jobs);
     }
     state.denied = false; state.pendingHost = ''; state.selected = id; pane(id).job = job;
     trim();
@@ -241,7 +238,6 @@ export function createBoard(isRead = () => false) {
     if (i < 0) return;
     const candidates = sessionHeads(state.jobs).filter(j => !state.slots.some((other,k) => k !== i && (k < count() || other.mode === 'fixed' || other.suspended || pane(other.selected).paused) && keyOf(other.selected) === sessionKey(j)));
     state.slots[i] = updateJobSelection(state.slots[i], {type, paused:pane(id).paused}, candidates);
-    if (type === 'fixed' || type === 'auto') state.slots[i].pinned = type === 'fixed';
     if (type === 'auto') {
       const next = state.slots[i];
       pane(next.selected).job = next.scopeJob;

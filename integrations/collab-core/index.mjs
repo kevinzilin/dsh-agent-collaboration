@@ -51,7 +51,7 @@ function integer(value, min, max, field) {
   if (!Number.isSafeInteger(value) || value < min || value > max) throw fault('INVALID_INPUT', `${field} must be ${min}..${max}.`);
   return value;
 }
-function validate(input, metadataOnly) {
+function validate(input, metadataOnly, allowFullApproval = false) {
   if (!input || !['codex', 'antigravity', 'dsh'].includes(input.backend)) throw fault('INVALID_INPUT', 'Unsupported backend.');
   if (typeof input.cwd !== 'string' || !isAbsolute(input.cwd) || input.cwd.includes('\0')) throw fault('INVALID_INPUT', 'Absolute cwd required.');
   if (typeof input.session !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(input.session)) throw fault('INVALID_INPUT', 'Invalid session.');
@@ -60,6 +60,8 @@ function validate(input, metadataOnly) {
   const permissions = input.permissions ?? 'approve-reads';
   if (metadataOnly) {
     if (!['codex', 'antigravity'].includes(input.backend) || permissions !== 'approve-all') throw fault('INVALID_INPUT', 'Invalid metadata-only approval route.');
+  } else if (permissions === 'approve-all') {
+    if (!allowFullApproval || !['codex', 'antigravity'].includes(input.backend)) throw fault('INVALID_INPUT', 'Unrestricted approval requires an authorized ACP route.');
   } else if (!['deny-all', 'approve-reads', 'approve-writes'].includes(permissions)) throw fault('INVALID_INPUT', 'Only deny-all, approve-reads and approve-writes are supported.');
   const timeout = integer(input.timeout ?? 180, 10, 1800, 'timeout');
   const allowed = new Set(['backend', 'cwd', 'session', 'requestId', 'prompt', 'permissions', 'timeout', 'executionConfig']);
@@ -141,12 +143,15 @@ export function createCollaborationService({ root, execute, trustedContext = {},
   // Validate the construction-time snapshot, never a send field or an
   // inherited property. Approval is not a separate channel or request key.
   if (!trustedContext || typeof trustedContext !== 'object' || Array.isArray(trustedContext)) throw fault('INVALID_INPUT', 'Invalid trusted caller context.');
-  const provenance = Object.fromEntries(Object.entries(trustedContext).filter(([, value]) => value !== undefined));
+  const { allowFullApproval: rawFull, ...rawContext } = trustedContext;
+  const provenance = Object.fromEntries(Object.entries(rawContext).filter(([, value]) => value !== undefined));
   const metadataOnly = Object.hasOwn(provenance, 'metadataOnly') && provenance.metadataOnly === true;
-  if (Object.keys(trustedContext).some(k => !['sourceBackend', 'transport', 'metadataOnly'].includes(k)) ||
+  const allowFullApproval = Object.hasOwn(trustedContext, 'allowFullApproval') && rawFull === true;
+  if (Object.keys(trustedContext).some(k => !['sourceBackend', 'transport', 'metadataOnly', 'allowFullApproval'].includes(k)) ||
       (provenance.sourceBackend !== undefined && !['dsh', 'codex', 'antigravity'].includes(provenance.sourceBackend)) ||
       (provenance.transport !== undefined && !['acp', 'desktop-bridge'].includes(provenance.transport)) ||
-      (Object.hasOwn(trustedContext, 'metadataOnly') && (!metadataOnly || provenance.sourceBackend !== 'dsh' || provenance.transport !== 'acp'))) {
+      (Object.hasOwn(trustedContext, 'metadataOnly') && (!metadataOnly || provenance.sourceBackend !== 'dsh' || provenance.transport !== 'acp')) ||
+      (Object.hasOwn(trustedContext, 'allowFullApproval') && (!allowFullApproval || metadataOnly || !provenance.sourceBackend || provenance.transport !== 'acp'))) {
     throw fault('INVALID_INPUT', 'Invalid trusted caller context.');
   }
   const store = createStore(root);
@@ -198,7 +203,7 @@ export function createCollaborationService({ root, execute, trustedContext = {},
     if (snapshot.job.metadataOnly && result) {
       result = { answer: '', limitations: [], ...(result.error ? { error: publicError({ code: result.error.code }) } : {}) };
     }
-    const notices = [...(result?.warnings ?? []), ...(result?.limitations ?? [])].filter(text => ![FIRST_TURN_CORRECTION_WARNING, WINDOWS_GRANT_WARNING, 'Tool activity is a schema-limited observation, not a complete audit or independent verification.', 'Public-text filtering is not comprehensive secret detection.'].includes(text));
+    const notices = [...(result?.warnings ?? []), ...(result?.limitations ?? [])].filter(text => ![FIRST_TURN_CORRECTION_WARNING, WINDOWS_GRANT_WARNING, 'Trace not persisted for approve-all; a stored trace may belong to an earlier turn.', 'Tool activity is a schema-limited observation, not a complete audit or independent verification.', 'Public-text filtering is not comprehensive secret detection.'].includes(text));
     const job = { ...snapshot.job, state, version: snapshot.job.version + 1, updatedAt: now(), ...(result?.eventGap || notices.length || result?.truncated ? { observationGap: true } : {}) };
     const events = [event(job, snapshot.eventCount + 1, `job.${state}`, { state, version: job.version })];
     if (result?.eventGap) events.push(event(job, snapshot.eventCount + events.length + 1, 'observation.gap', result.eventGap));
@@ -392,7 +397,7 @@ export function createCollaborationService({ root, execute, trustedContext = {},
   const api = {
     async send(raw, { sender, declared, hostSessionId } = {}) {
       assertOpen();
-      const input = validate(raw, metadataOnly);
+      const input = validate(raw, metadataOnly, allowFullApproval);
       const turnModels = !metadataOnly && publicTurnModels({ sender, declared, requested: input.executionConfig }, input.backend);
       input.cwd = await channelDirectory(input);
       const channelId = channelFor(input);

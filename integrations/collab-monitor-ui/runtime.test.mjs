@@ -124,7 +124,7 @@ test('manual selection releases pending host pin and repeated input cannot undo 
   state = updateJobSelection(state, { type: 'manual', jobId: newSelectionJob.jobId });
   for (let i = 0; i < 3; i++) state = updateJobSelection(state, { type: 'snapshot' }, jobs);
   assert.equal(state.selected, newSelectionJob.jobId);
-  assert.match(selectionNotice(state, jobs), /固定所选任务.*刷新不会切换/);
+  assert.match(selectionNotice(state, jobs), /自动跟随/);
 });
 
 test('changed host input can reselect, absent pending input waits and manual action releases it', () => {
