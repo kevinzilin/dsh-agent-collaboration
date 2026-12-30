@@ -2,11 +2,11 @@
 
 面向 **DeepSeek Harness (DSH) / Codex / Antigravity** 的本地持久协作集成，包含共享任务存储、三端公开活动监控，以及可选的原生 DSH ACP 和桌面授权桥接。
 
-> 实验性源码发布，主要验证环境为 Windows、DSH `0.3.0-rc.5`、acpx `0.23.0`。不是 DSH 官方发行版，不包含 DSH 本体、第三方二进制、账号配置或凭据。请保留整个仓库布局；各插件存在跨目录引用，不可仅复制单个插件。插件不设置 `engines.dsh` 硬门禁，优先兼容不同 DSH 版本；版本差异导致的真实问题会以明确错误或诊断字段暴露，便于按版本修复。
+> 实验性源码发布，主要验证环境为 Windows（DSH 原生 ACP + 纯 Node.js 原生 ACP 持久层 + `@agentclientprotocol/codex-acp`）。不是 DSH 官方发行版，不包含 DSH 本体、第三方二进制、账号配置或凭据。请保留整个仓库布局；各插件存在跨目录引用，不可仅复制单个插件。插件不设置 `engines.dsh` 硬门禁，优先兼容不同 DSH 版本；版本差异导致的真实问题会以明确错误或诊断字段暴露，便于按版本修复。
 
 ## 双端独立运行
 
-Codex 和 Antigravity 可以直接互调，不需要安装或启动 DSH。两个 MCP 都支持 `--standalone`，只公开对端委派、查询和任务工具。见[独立运行配置与验收](docs/standalone.md)。`npm run test:standalone` 使用真实 ACPX 和模拟后端验证双向多轮协作。
+Codex 和 Antigravity 可以直接互调，不需要安装或启动 DSH。两个 MCP 都支持 `--standalone`，只公开对端委派、查询和任务工具。见[独立运行配置与验收](docs/standalone.md)。`npm run test:standalone` 使用内置原生 ACP 持久层和模拟后端验证双向多轮协作。
 
 ## 能做什么
 
@@ -16,6 +16,10 @@ Codex 和 Antigravity 可以直接互调，不需要安装或启动 DSH。两个
 - [项目权限、审查查询与迁移](docs/project-access.md)：`collab_access` 查当前方向能力，`collab_inspect` 查获批项目元数据。新版 MCP 新建原生 DSH 会话优先只读，工作区写入和 DSH 出站完整审批都需要独立的本机限时授权。
 - [工作区健康与复验](docs/workspace-health.md)：Windows 安装版原生 DSH 写委派核验实际权限，受限 PowerShell 按需单独诊断；Codex、Antigravity 检查启动前提，不用它代替执行验证。可用 `collab_check_workspace` 主动检查。
 - 异步任务返回 durable job ID；等待超时不等于任务取消。
+- 三端事件驱动自动唤醒与静默心跳提醒：
+  - **Codex**：派发后调用 `collab_notify`（`all`/`any`）通过 `codex queue --thread` 自动唤醒当前会话；默认 `timeoutMs = 0` 跟随任务直到终态或连接关闭，默认 `stallMs = 180000`（3 分钟无新增公开事件时发送 1 条固定脱敏提醒唤醒主控核查，绝不自动取消任务、不刷屏，新进展自动重置）。
+  - **Antigravity**：派发后可后台运行共享只读等待器 `node integrations/collab-core/wait-jobs.mjs --mode all|any --job <jobId>`（可选 `--stall-ms`），退出即唤醒。
+  - **DSH**：单任务支持原生结果回传，多任务支持 `external_subagent_batch`（`all`/`any`）并发汇聚唤醒。
 - DSH 侧栏与 Antigravity MCP 面板查看同一份已授权公开活动。
 - 原生 DSH ACP：显式项目目录、空闲时选择模型/强度/原生权限，重启后恢复原会话。
 - 可选桌面桥接：仅访问人工配对或创建授权的 DSH 桌面会话。
@@ -26,7 +30,7 @@ Codex 和 Antigravity 可以直接互调，不需要安装或启动 DSH。两个
 - 新 Codex 会话可以在首次委派时指定模型和推理强度，无需更改桌面默认模型。配置、核验和首条消息共用连接，重连后检查原生会话身份与选择。详见[持久会话用法](<plugins/persistent-agents/USAGE.md>)。
 - 配置只占用对应通道。队列断链且结果不明确时禁止自动重发；明确授权的 DSH `approve-all` 也经过请求去重，协作日志只保存必要元数据。
 - 历史预览只取结构化的公开文字，流式输出跨分片过滤常见凭据格式。过滤不能识别所有秘密，不会改写旧记录。
-- 首轮配置适配层依赖锁定的 acpx 版本和文件摘要。不匹配时停止，不修改全局依赖。升级时请在任务结束后一起更新共享同一存储的各端，再重启或重连对应服务，避免混用旧的准入规则。
+- 内置纯 Node.js 原生 ACP 客户端与独立持久会话存储（`~/.dsh-collab/acp-v1/`），不再依赖第三方 `acpx` 或运行时热补丁。升级时请在任务结束后一起更新共享同一存储的各端，再重启或重连对应服务，避免混用旧的准入规则。
 
 ## 监控与采集
 
@@ -41,7 +45,7 @@ Codex 和 Antigravity 可以直接互调，不需要安装或启动 DSH。两个
 
 **加载边界：**DSH 后续协作执行进程会读取新版代码；监控更新后刷新页面。Antigravity 和 Codex 常驻 MCP 需在当前工作安全结束后重连，单独重开面板不代表执行器已更新。不要将 unknown 当作空闲，不要为了升级重发任务或创建替代会话。
 
-批处理仍有条数、字节和时间上限，并非无限速率下的无损保证。acpx 内部队列不提供端到端背压；文件锁采用协作式竞争窗口，不保证跨进程 FIFO。详见[存储与事件契约](<integrations/collab-core/API.md>)。
+批处理仍有条数、字节和时间上限，并非无限速率下的无损保证。底层流式事件不提供端到端背压；文件锁采用协作式竞争窗口，不保证跨进程 FIFO。详见[存储与事件契约](<integrations/collab-core/API.md>)。
 
 ## 安装依赖与测试
 
@@ -60,7 +64,7 @@ npm test
 
 默认测试使用本地 fixture，不向真实模型发送请求。真实安装控制面 smoke 是手动 opt-in，见各组件说明；真实模型调用、跨平台沙箱或浏览器界面不由 fixture 通过结果担保。
 
-acpx 固定为 `0.23.0`，部分会话空闲检查依赖该版本的内部模块；不要只改版本号后直接运行。`@agentclientprotocol/codex-acp` 固定为 `2.13.0`。运行时路径说明见[持久 Agent 使用说明](<plugins/persistent-agents/USAGE.md>)。
+外部 Codex ACP 适配器依赖 `@agentclientprotocol/codex-acp`（`^2.13.0`，按主版本兼容），已移除 `acpx` 依赖。运行时路径说明见[持久 Agent 使用说明](<plugins/persistent-agents/USAGE.md>)。
 
 ### Windows x64 精简部署
 

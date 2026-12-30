@@ -55,15 +55,15 @@ enabled_tools = [
 - 旧 `enabled_tools` 白名单需显式加入两个只读查询和 `collab_check_workspace`，重连后才可见。主动检查不等于只读查询；原生 DSH 写沙箱首次初始化有持久权限副作用，见[健康检查](../../docs/workspace-health.md)。普通委派仍核验授权，不自动运行命令探针。参见[权限与迁移](../../docs/project-access.md)。原生写入需要本方向 `develop` 授权，模型授权不能代替项目授权。纯审查优先内建读、搜、列目录，拒绝时给出已核实内容和缺口，不尝试绕行。
 
 - 让 Codex “用 Antigravity 的 Gemini Neon、medium 强度审查当前项目”，再说“在刚才的会话切到 Gemini Carbon，强度改为 high，继续复核”。`antigravity_session catalog` 在临时会话查询原生 ID；指定 `model` 后读取该模型的强度。`delegate_to_antigravity` 首轮及空闲续聊可传 `model`、`reasoning_effort`，只切换用 `antigravity_session configure`。`history / status / close` 分别查询项目历史、检查已存会话、永久停用。原生进程可能需约 30 秒释放占用；空线程无法保证原 ID 恢复时拒绝替换。
-- Antigravity 不依赖 DSH 的 ACP 策略。需要项目固定版本的 ACPX、全局绝对路径 `agy acp` 启动项及已登录的 Antigravity。拒绝项目启动覆盖和自定义 ACPX 认证/审批策略，不注入 ACPX MCP，不转发 DSH 密钥；专用环境标记会使继承它的两个协作 MCP 拒绝回调。不假定第三方启动器一定继承标记。直接审批参数支持 `approve-reads` 和 `deny-all`。有项目授权时可传 `access:"develop"` 请求文件类审批，不提供操作系统沙箱。
+- Antigravity 不依赖 DSH 的 ACP 策略。使用内置纯 Node.js 原生 ACP 持久层与全局绝对路径 `agy acp` 启动项及已登录的 Antigravity。拒绝项目启动覆盖和自定义认证/审批策略，不注入外部 MCP，不转发 DSH 密钥；专用环境标记会使继承它的两个协作 MCP 拒绝回调。不假定第三方启动器一定继承标记。直接审批参数支持 `approve-reads` 和 `deny-all`。有项目授权时可传 `access:"develop"` 请求文件类审批，不提供操作系统沙箱。
 - 以 DSH 为目标，首轮或续聊在 `delegate_to_dsh` 传 `model`、`reasoningEffort`，单独切换用 `dsh_session configure`。从 `config` 的 `allowedSelections` 取原值，切换到提供强度的新模型需同时给出强度；仅改当前强度可省略模型。两个目标均不自动回退，后续沿用各自已确认的选择。
 - `delegate_to_dsh` 返回任务回执。每轮新 `requestId`，同一请求只对完全相同输入返回原回执。`dsh_session` 支持 `status / history / ensure / config / configure / close`，`history` 返回当前项目最近 50 个可见任务，可按会话过滤。普通续聊使用原标签；`close` 永久停用该标签。原生以规范化 cwd、`codex` 命名空间和 `cdx-` 内部标签隔离；对外用不含内部前缀的标签。
-- `collab_status / events / wait / result / cancel` 只接受来源、目标、通道与当前目录策略均匹配的任务。取消须使用最新版本；观察超时不取消。MCP 关闭不保证后台继续，结果不明确先查原任务，不能当作完成。Codex 发出的任务在 Codex 的协作监控查看。旧版 Antigravity MCP 须重连以加载新的可见性规则。
+- `collab_status / events / wait / notify / result / cancel` 只接受来源、目标、通道与当前目录策略均匹配的任务。`collab_notify` 默认 `timeoutMs = 0`（跟随任务生命周期直到终态或连接关闭）且默认 `stallMs = 180000`（连续 3 分钟无新增公开事件时发送 1 条固定脱敏提醒唤醒主控核查，绝不取消任务、不刷屏，有新进展自动重置）。取消须使用最新版本；观察超时不取消。MCP 关闭不保证后台继续，结果不明确先查原任务，不能当作完成。Codex 发出的任务在 Codex 的协作监控查看。旧版 Antigravity MCP 须重连以加载新的可见性规则。
 - 新会话只读；切换模型、强度、权限需要空闲且受原授权限制。不指定权限时延续已有模式，审查请显式选 `read-only`。原生工具守卫限制委派和显式提权；受托 Codex 默认禁用反向 `dsh`。这些工具限制不是任意 shell、同一操作系统账户或第三方程序的隔离边界。MCP 不是 Codex 沙箱权限的自动镜像。
 - 显式桌面调用：DSH 右侧“桌面配对”选 **Codex**，授权当前会话或创建会话，提交前核对权限和有效期。只提供非秘密配对 ID。创建模式需要等 `ready` 后使用返回的子会话句柄。凭据不扫描、不复用 Antigravity 配对。授权到期、撤销或 Host 重启后不自动续期。详见[桌面桥接](../../plugins/desktop-collaboration-bridge/README.md)。
 
 ## 验证和移除
 
-- `node integrations/codex-dsh-mcp/offline-smoke.mjs` 用临时 HOME、真实 ACPX 和模拟 ACP 后端验证首轮、切换、续聊，不调用在线模型。
+- `node integrations/codex-dsh-mcp/offline-smoke.mjs` 用临时 HOME、内置原生 ACP 持久层和模拟 ACP 后端验证首轮、切换、续聊，不调用在线模型。
 - 仓库根目录运行 `node scripts/test.mjs`。可选 `node integrations/codex-dsh-mcp/installed-smoke.mjs <Codex可执行文件绝对路径>`（临时 Codex Home、无模型生成）和 `node plugins/native-acp-control/installed-smoke.mjs <DSH可执行文件> <DSH安装目录> --codex`（临时 DSH Home、无模型生成）。
 - 卸载前先检查在途任务并撤销不再使用的桌面授权，再 `codex mcp remove dsh`，移除本技能并重启 Codex。不要删除共享历史或清理会话锁。
