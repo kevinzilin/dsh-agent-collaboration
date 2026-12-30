@@ -12,6 +12,7 @@ import { queryAccess, withAccessGuidance } from '../collaboration-mcp-core/acces
 const options = (model = 'model-a', effort = 'low') => [{ id: 'model', type: 'select', currentValue: model, options: ['model-a', 'model-b'].map(value => ({ value })) }, ...(model === 'model-a' ? [{ id: 'reasoning_effort', type: 'select', currentValue: effort, options: ['low', 'high'].map(value => ({ value })) }] : [])];
 const nativePolicy = permissionMode => ({ permissionMode, sandboxMode: permissionMode, approvalPolicy: permissionMode === 'danger-full-access' ? 'never' : 'ask' });
 async function setup(t, flags = {}) {
+  const nativeOptions = flags.options ?? options;
   const root = await mkdtemp(join(tmpdir(), 'dsh-acp-v2-')), cwd = join(root, 'project'); await mkdir(cwd);
   const config = { schemaVersion: 2, approved: true, profileScope: 'v2-fixture', policyRevision: 'r2', workspacePolicy: { mode: 'explicit-cwd' }, allowedSelections: [{ model: 'model-a', reasoningEffort: 'low' }, { model: 'model-a', reasoningEffort: 'high' }, { model: 'model-b' }], defaultSelection: { model: 'model-a', reasoningEffort: 'low' }, permissionPolicy: 'reject-all', permissionModes: ['read-only', 'workspace-write'], defaultPermissionMode: 'read-only', mcpServers: [], launch: { executable: process.execPath, args: [], env: {} } };
   const calls = [], states = new Map(), listeners = new Map(); let next = 0, launched = 0, release;
@@ -28,7 +29,7 @@ async function setup(t, flags = {}) {
         calls.push({ method, ...params });
         if (method === 'session/new') {
           if (flags.newError) throw Object.assign(new Error('private native details'), { code: flags.newError });
-          const sessionId = `native-${++next}`; states.set(sessionId, { cwd: params.cwd, options: options(), ...nativePolicy(flags.initialMode ?? 'read-only') });
+          const sessionId = `native-${++next}`; states.set(sessionId, { cwd: params.cwd, options: nativeOptions(), ...nativePolicy(flags.initialMode ?? 'read-only') });
           return { sessionId, configOptions: states.get(sessionId).options, ...(flags.newOverride ?? {}) };
         }
         const state = states.get(params.sessionId);
@@ -40,7 +41,7 @@ async function setup(t, flags = {}) {
         if (method === 'session/set_config_option') {
           if (flags.setterError) throw Object.assign(new Error('private native details'), { code: flags.setterError });
           if (flags.modelFail || (flags.rejectEffort && params.configId === 'reasoning_effort')) throw Object.assign(new Error('rejected'), { code: 'DSH_ACP_RPC_ERROR', rpcCode: -32602 });
-          state.options = flags.setterOverride ?? (params.configId === 'model' ? options(params.value) : options(state.options[0].currentValue, params.value));
+          state.options = flags.setterOverride ?? (params.configId === 'model' ? nativeOptions(params.value) : nativeOptions(state.options[0].currentValue, params.value));
           return { configOptions: state.options };
         }
         if (method === 'session/prompt') {
@@ -522,17 +523,48 @@ test('first explicit selection bypasses an unavailable default, then switches on
   assert.equal(x.calls.filter(c => c.method === 'session/resume').length, 1);
   assert.equal(x.calls.filter(c => c.method === 'session/prompt').length, 5);
 });
+test('unique bare names select native IDs on first turn and switch, retaining same-model effort', async t => {
+  const model = '["sub","gpt-6.3-astra"]';
+  const x = await setup(t, { options(current = 'model-a', effort) {
+    const result = options(current === model ? 'model-a' : current, effort);
+    result[0].currentValue = current;
+    result[0].options.push({ value: model });
+    return result;
+  } });
+  const selection = { model, reasoningEffort: 'high' };
+  const service = x.create({ ...x.config, allowedSelections: [...x.config.allowedSelections,
+    selection, { model, reasoningEffort: 'low' }, { model: '["sub","model-b"]' }] });
+  const send = (requestId, executionConfig) => service.execute({ ...x.identity, backend: 'dsh', requestId, prompt: 'hello', executionConfig });
+  const bare = { model: 'gpt-6.3-astra', reasoningEffort: 'high' };
+  await assert.rejects(send('invalid', { ...bare, reasoningEffort: 'off' }), { code: 'DSH_ACP_MODEL_NOT_ALLOWED' });
+  assert.equal(x.launched(), 0);
+  await send('first', bare);
+  assert.deepEqual((await service.status(x.identity)).selection, selection);
+  await send('same', { model: bare.model });
+  assert.deepEqual((await service.status(x.identity)).selection, selection);
+  await send('exact', { model: 'model-b' });
+  await send('switch', bare);
+  assert.deepEqual(x.calls.filter(c => c.configId === 'model').map(c => c.value), [model, 'model-b', model]);
+  assert.deepEqual((await service.status(x.identity)).selection, selection);
+});
+test('a shared bare name cannot select a provider even when only one matches the effort', async t => {
+  const x = await setup(t);
+  const service = x.create({ ...x.config, allowedSelections: [...x.config.allowedSelections,
+    { model: '["sub","shared"]', reasoningEffort: 'high' }, { model: '["other","shared"]' }] });
+  await assert.rejects(service.configure({ ...x.identity, model: 'shared', reasoningEffort: 'high' }), { code: 'DSH_ACP_MODEL_NOT_ALLOWED' });
+  assert.equal(x.launched(), 0);
+});
 test('first-turn invalid selections do not launch a client or mutate the session', async t => {
   const x = await setup(t);
   for (const executionConfig of [{ model: 'outside' }, { reasoningEffort: 'off' }, { model: 'model-b', reasoningEffort: 'high' }, { reasoningEffort: 'other' }])
-    await assert.rejects(x.send('bad', { executionConfig }), { code: 'DSH_ACP_POLICY_DENIED' });
+    await assert.rejects(x.send('bad', { executionConfig }), { code: 'DSH_ACP_MODEL_NOT_ALLOWED' });
   for (const executionConfig of [[], { model: null }, { reasoningEffort: 1 }, { model: 'bad\nchoice' }, { model: 'a'.repeat(257) }])
     await assert.rejects(x.send('bad', { executionConfig }), { code: 'DSH_ACP_INVALID_INPUT' });
   assert.equal(x.launched(), 0);
   assert.equal((await x.service.status(x.identity)).state, 'absent');
   await x.send('ok', { executionConfig: { model: 'model-b' } });
   const count = x.calls.length;
-  await assert.rejects(x.send('missing-effort', { executionConfig: { model: 'model-a' } }), { code: 'DSH_ACP_POLICY_DENIED' });
+  await assert.rejects(x.send('missing-effort', { executionConfig: { model: 'model-a' } }), { code: 'DSH_ACP_MODEL_NOT_ALLOWED' });
   assert.equal(x.calls.length, count);
 });
 test('first-turn setter rejection reserves the request; explicit correction cannot replay it', async t => {

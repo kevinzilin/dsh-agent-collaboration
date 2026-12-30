@@ -10,7 +10,7 @@ import { accessField, authorizeNativeAccess, checkNativeMode, resolveAccess, wit
 const str = { type: 'string', minLength: 1 };
 const identity = { cwd: { ...str, description: 'Absolute path of the current project or explicit user choice; never infer from the MCP process directory.' }, session: { type: 'string', default: 'default' } };
 const permissionMode = { ...str, enum: ['read-only','workspace-write','danger-full-access'], description: 'Native DSH permission preset. New v2 sessions prefer read-only. Workspace writes and unsandboxed full access require both project/operator policy and native approval. Switch only when idle; omit to retain the current mode.' };
-const model = { ...str, maxLength: 256, description: 'Exact native DSH model ID from dsh_session config (allowedSelections). When switching to a model with efforts, also specify its reasoningEffort. Omit to keep the existing or initial model.' };
+const model = { ...str, maxLength: 256, description: 'Exact native DSH model ID or a bare model name unique within the approved policy. For ambiguous names or the full list, see dsh_session config (allowedSelections). When switching to a model with efforts, also specify its reasoningEffort. Omit to keep the existing or initial model.' };
 const reasoningEffort = { ...str, maxLength: 256, description: 'Exact approved effort for the selected model. Use off only if listed for that model. May be changed alone on the current or initial model. Omit for models without efforts.' };
 const object = (properties, required) => ({ type: 'object', additionalProperties: false, properties, required });
 export const nativeDshTools = [

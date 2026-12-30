@@ -118,6 +118,7 @@ const diagnosticCodes = {
   DSH_ACP_CONFIG_INVALID: ['config', 'DSH ACP 配置无效', 'DSH ACP configuration is invalid', 'dsh'],
   DSH_ACP_CONFIG_UNAVAILABLE: ['config', '无法读取 DSH ACP 配置', 'DSH ACP configuration is unavailable', 'dsh'],
   DSH_ACP_CONFIGURATION_MISMATCH: ['config', 'DSH ACP 配置与请求不一致', 'DSH ACP settings differ from the request', 'dsh'],
+  DSH_ACP_MODEL_NOT_ALLOWED: ['config', '指定的 DSH 模型或推理强度不在已批准列表内', 'The requested DSH model or reasoning effort is not in the approved list', 'model'],
   DSH_ACP_POLICY_DENIED: ['policy', 'DSH 策略拒绝了请求', 'DSH policy denied the request', 'policy'],
   DSH_ACP_POLICY_CHANGED: ['policy', 'DSH 策略已变更', 'DSH policy changed', 'policy'],
   DSH_ACP_SESSION_BUSY: ['session', 'DSH 会话正在使用中', 'The DSH session is busy', 'busy'],

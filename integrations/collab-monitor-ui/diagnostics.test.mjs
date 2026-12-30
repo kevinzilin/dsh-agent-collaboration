@@ -30,6 +30,15 @@ test('every public error has a readable cause and next step in each language', (
   assert.doesNotMatch(legacy.summary, /加载|启动|配置|权限/);
 });
 
+test('DSH selection denial directs users to model configuration, not workspace authorization', () => {
+  const zh = display('DSH_ACP_MODEL_NOT_ALLOWED', 'zh').summary;
+  assert.match(zh, /会话配置 · 指定的 DSH 模型或推理强度不在已批准列表内。请核对可用模型/);
+  assert.doesNotMatch(zh, /工作区|授权|权限/);
+  const en = display('DSH_ACP_MODEL_NOT_ALLOWED', 'en').summary;
+  assert.match(en, /Session configuration.*reasoning effort is not in the approved list\. Check the requested model/);
+  assert.doesNotMatch(en, /workspace|authorization|permission/i);
+});
+
 test('a model rejected by the executor keeps its stage distinct from model selection', () => {
   const direct = display('MODEL_UNSUPPORTED','zh');
   assert.match(direct.summary, /任务失败 · 任务执行 · 指定模型不受支持/);

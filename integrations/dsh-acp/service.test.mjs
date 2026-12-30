@@ -65,7 +65,7 @@ test('denies prompt deployment overrides and off without sending', async t => {
   const x = await setup(t);
   await assert.rejects(x.service.ensure({ ...x.identity, args: ['--evil'] }), { code: 'DSH_ACP_INVALID_INPUT' });
   await x.service.ensure(x.identity);
-  await assert.rejects(x.service.configure({ ...x.identity, reasoningEffort: 'off' }), { code: 'DSH_ACP_POLICY_DENIED' });
+  await assert.rejects(x.service.configure({ ...x.identity, reasoningEffort: 'off' }), { code: 'DSH_ACP_MODEL_NOT_ALLOWED' });
   assert.equal(x.calls.some(([m]) => m === 'session/prompt'), false);
 });
 test('public collector drops thoughts raw tool input and think updates; awaits sink', async t => {

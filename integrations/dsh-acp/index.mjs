@@ -176,13 +176,27 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
       throw error;
     }
   }
+  const exactModels = new Set(config.allowedSelections.map(s => s.model));
+  const bareMap = new Map();
+  for (const model of exactModels) {
+    let pair;
+    try { pair = JSON.parse(model); } catch { continue; }
+    if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(s => typeof s === 'string' && s.length)) continue;
+    const bare = pair[1];
+    if (!bareMap.has(bare)) bareMap.set(bare, new Set());
+    bareMap.get(bare).add(model);
+  }
   const allowedSelection = selection => !!selection && config.allowedSelections.some(x => selectionKey(x) === selectionKey(selection));
   function requestedSelection(base, settings) {
-    const model = settings.model ?? base.model;
+    let model = settings.model ?? base.model;
+    if (settings.model !== undefined && !exactModels.has(model)) {
+      const candidates = bareMap.get(model);
+      if (candidates?.size === 1) model = candidates.values().next().value;
+    }
     // An effort belongs to its model. Never carry it across a model switch.
     const reasoningEffort = settings.reasoningEffort ?? (model === base.model ? base.reasoningEffort : undefined);
     const selection = { model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) };
-    if (!allowedSelection(selection)) throw fault('DSH_ACP_POLICY_DENIED', 'Model/effort selection is outside the approved snapshot.');
+    if (!allowedSelection(selection)) throw fault('DSH_ACP_MODEL_NOT_ALLOWED', 'Model/effort selection is outside the approved snapshot.');
     return selection;
   }
   function executionSettings(value) {
@@ -331,7 +345,7 @@ export function createDshAcpService({ root, trustedConfig, clientFactory = creat
     }
   }
   async function configureRecord(id, record, selected, permissionMode) {
-    if (!allowedSelection(selected)) throw fault('DSH_ACP_POLICY_DENIED', 'Model/effort selection is outside the approved snapshot.');
+    if (!allowedSelection(selected)) throw fault('DSH_ACP_MODEL_NOT_ALLOWED', 'Model/effort selection is outside the approved snapshot.');
     if (v2) validatePermission(permissionMode ?? record.permission?.permissionMode);
     const c = await client();
     // A separate configure may precede the write by a restart. Keep only the
