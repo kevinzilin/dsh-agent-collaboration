@@ -55,10 +55,33 @@ test('reject invalid inputs before accessing any reader', async () => {
   for (const jobIds of [undefined, 'x', [], [''], ['x', ' '], [1], [null]]) {
     await assert.rejects(waitJobs({ reader, jobIds }), /jobIds/);
   }
-  for (const timeoutMs of [0, -1, 1.5, Infinity, '10']) {
-    await assert.rejects(waitJobs({ reader, jobIds: ['x'], timeoutMs }), /timeoutMs/);
+  for (const ms of [-1, 1.5, Infinity, '10', Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(waitJobs({ reader, jobIds: ['x'], timeoutMs: ms }), /timeoutMs/);
+    await assert.rejects(waitJobs({ reader, jobIds: ['x'], stallMs: ms }), /stallMs/);
   }
   await assert.rejects(waitJobs({ reader, jobIds: ['x'], mode: 'either' }), /mode/);
+});
+
+test('continuous public events keep an unlimited wait active across stall deadlines', async () => {
+  let eventCount = 0;
+  const reader = { progress: () => ({ job: { state: ++eventCount === 6 ? 'completed' : 'running' }, eventCount }) };
+  const result = await waitJobs({ reader, jobIds: ['x'], timeoutMs: 0, stallMs: 10, pollMs: 10000,
+    signal: AbortSignal.timeout(2000) });
+  assert.equal(result.notifications[0].state, 'completed');
+});
+
+test('only new events or a changed state rearm a quiet job until cancellation', async () => {
+  const notices = [];
+  let scan = 0;
+  const reader = { progress() {
+    scan++;
+    const state = scan >= 12 ? 'cancelled' : scan >= 8 ? 'cancelling' : 'running';
+    return { job: { state, version: scan }, eventCount: scan < 5 ? 4 : 5 };
+  } };
+  const result = await waitJobs({ reader, jobIds: ['x'], stallMs: 5, pollMs: 12,
+    onStall: async batch => notices.push(...batch.map(n => n.state)) });
+  assert.deepEqual(notices, ['running', 'running', 'cancelling']);
+  assert.equal(result.notifications[0].state, 'cancelled');
 });
 
 test('already completed jobs return on the first scan without taking a lock; duplicate IDs collapse', async t => {
@@ -189,7 +212,7 @@ test('abort and reader errors release listeners and allow immediate Windows dire
   const root = await fixture(t);
   const controller = new AbortController();
   const reader = { status(jobId) { setImmediate(() => controller.abort()); return { jobId, state: 'running' }; } };
-  await assert.rejects(waitJobs({ root, reader, jobIds: ['x'], signal: controller.signal, timeoutMs: 1000 }), { name: 'AbortError' });
+  await assert.rejects(waitJobs({ root, reader, jobIds: ['x'], signal: controller.signal }), { name: 'AbortError' });
   assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
   const { signal } = new AbortController();
   await assert.rejects(waitJobs({ root, jobIds: [`job-${randomUUID()}`], signal }), { code: 'JOB_NOT_FOUND' });
@@ -197,7 +220,7 @@ test('abort and reader errors release listeners and allow immediate Windows dire
   await rm(join(root, 'jobs'), { recursive: true });
 });
 
-test('CLI emits exactly one safe JSON line and exits naturally with 0, 2 or 1', async t => {
+test('CLI emits exactly one safe JSON line for completion, timeout, stall or error', async t => {
   const root = await fixture(t);
   const { jobId } = await journal(root, 'completed');
   const active = await journal(root, 'running');
@@ -217,6 +240,12 @@ test('CLI emits exactly one safe JSON line and exits naturally with 0, 2 or 1', 
     timedOut: false, mode: 'any', notifications: [notificationOf({ jobId, state: 'completed' })],
   });
   assert.deepEqual(run(2, '--job', active.jobId, '--timeout-ms', '35'), { timedOut: true, mode: 'all', notifications: [] });
+  const before = await readFile(active.path);
+  assert.deepEqual(run(3, '--job', active.jobId, '--timeout-ms', '0', '--stall-ms', '25'), {
+    timedOut: false, stalled: true, mode: 'all', notifications: [{ jobId: active.jobId, state: 'running',
+      summary: '任务长时间无新增进展，尚未终止；请用 collab_status / collab_events 核查后决定继续等待或 collab_cancel' }],
+  });
+  assert.deepEqual(await readFile(active.path), before);
   assert.deepEqual(run(1, '--job', `job-${randomUUID()}`), { error: 'JOB_NOT_FOUND' });
   assert.deepEqual(run(1, '--job', jobId, '--mode', 'private-secret'), { error: 'WAIT_FAILED' });
   assert.deepEqual(run(1, '--private-secret'), { error: 'WAIT_FAILED' });

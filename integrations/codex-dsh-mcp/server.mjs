@@ -23,7 +23,7 @@ const monitorTools = collaborationTools.filter(t => monitorNames.has(t.name)).ma
     description: 'Open the read-only monitor for authorized ACP jobs sent by Codex. Omit arguments to follow this thread’s latest dispatch. Set cwd or jobId only for explicit navigation. Requires an MCP Apps host to display the panel. Does not start tasks.' } : tool);
 const instructions = 'Delegate to native DSH for ordinary work. Supply the real absolute project cwd, use the same session label for follow-ups and a fresh requestId per turn. Inspect dsh_session history after reconnects. Request read-only for reviews, workspace-write only for authorized edits. Read the original job via collab_wait and collab_result; accepted or unknown is not success. Do not retry ambiguous work, create replacements, or delegate back to Codex. Desktop tools are only for an explicitly requested desktop session with a Codex-specific owner grant; never read or request bearer tokens.';
 const projectTools = accessTools('codex');
-const notifyInstructions = ' After dispatching one or more asynchronous jobs, optionally register collab_notify (any/all). On notification, read each reported job via collab_result.';
+const notifyInstructions = ' After dispatching one or more asynchronous jobs, optionally register collab_notify (any/all). On terminal notification, read each reported job via collab_result; on a non-terminal stall reminder, inspect collab_status/collab_events before deciding to wait or collab_cancel.';
 const peerTools = [...antigravityTools, ...projectTools, ...monitorTools, notifyTool, ...collaborationTools.filter(t => jobNames.has(t.name)).map(t => t.name === 'collab_wait' ? { ...t, annotations: { readOnlyHint: true } } : t)];
 const tools = [...codexNativeTools, ...peerTools,
   ...desktopTools.map(t => ({ ...t, description: 'Only for explicit desktop requests with a Codex pairing. ' + t.description }))];
@@ -102,14 +102,18 @@ export function startCodexDshMcp({ input = process.stdin, output = process.stdou
       if (authorized.cwd !== job.cwd) throw fail('DSH_ACP_POLICY_DENIED');
     }
   }
-  async function authorizedJob(jobId, expectedThread) {
+  async function authorizedProgress(jobId, expectedThread) {
     if (typeof jobId !== 'string' || !/^job-[a-f0-9-]{36}$/.test(jobId)) throw fail('INVALID_INPUT');
-    const job = await reader.status(jobId);
+    const progress = await reader.progress(jobId);
+    const { job } = progress;
     if (expectedThread && job.hostSessionId && job.hostSessionId !== expectedThread) throw fail('JOB_NOT_FOUND');
     await authorizeProject(job);
-    return job;
+    return progress;
   }
-  const notifier = createCodexNotifier({ root, reader: { status: (id, thread) => authorizedJob(id, thread) }, enqueue });
+  async function authorizedJob(jobId, expectedThread) {
+    return (await authorizedProgress(jobId, expectedThread)).job;
+  }
+  const notifier = createCodexNotifier({ root, reader: { status: authorizedJob, progress: authorizedProgress }, enqueue });
   function monitor(signal, hostSessionId) {
     return createCollaborationTools({ service: {
       async list({ limit, cwd, projectsOnly }) {

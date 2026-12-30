@@ -170,7 +170,7 @@ test('collab_notify accepts only host thread metadata and checks every job befor
   const { call, rpc } = f.connect({ enqueue: item => { sent.push(item); delivered.resolve(item); } });
   const schema = (await rpc('tools/list')).result.tools.find(tool => tool.name === 'collab_notify').inputSchema;
   assert.equal(schema.additionalProperties, false);
-  assert.deepEqual(Object.keys(schema.properties).sort(), ['jobIds', 'mode', 'timeoutMs']);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['jobIds', 'mode', 'stallMs', 'timeoutMs']);
   assert.match((await rpc('initialize', {})).result.instructions, /collab_notify.*collab_result/);
   const { jobId } = await call('delegate_to_dsh', f.request);
   await call('collab_wait', { jobId, timeoutMs: 3000 });
@@ -178,12 +178,13 @@ test('collab_notify accepts only host thread metadata and checks every job befor
   const args = { jobIds: [jobId], mode: 'any', timeoutMs: 1000 };
   for (const bad of [{ threadId: randomUUID() }, { command: 'queue' }, { url: 'http://example.invalid' },
     { jobIds: [] }, { jobIds: Array(17).fill(jobId) }, { jobIds: [1] }, { mode: 'ANY' },
-    { timeoutMs: 999 }, { timeoutMs: 1800001 }, { timeoutMs: 1000.5 }])
+    { timeoutMs: 999 }, { timeoutMs: 3600001 }, { timeoutMs: 1000.5 },
+    { stallMs: 999 }, { stallMs: 1800001 }, { stallMs: 1000.5 }])
     assert.equal((await call('collab_notify', { ...args, ...bad }, meta)).code, 'INVALID_INPUT');
   for (const invalid of [undefined, { threadId: 'bad' }])
     assert.equal((await call('collab_notify', args, invalid)).code, 'THREAD_UNAVAILABLE');
   assert.equal((await call('collab_notify', { ...args, jobIds: [jobId, 'job-' + randomUUID()] }, meta)).code, 'JOB_NOT_FOUND');
-  assert.deepEqual(await call('collab_notify', args, meta), { registered: true, ...args });
+  assert.deepEqual(await call('collab_notify', args, meta), { registered: true, ...args, stallMs: 180000 });
   const item = await delivered.promise;
   assert.equal(item.threadId, threadId);
   assert.deepEqual(item.notifications.map(n => n.jobId), [jobId]);

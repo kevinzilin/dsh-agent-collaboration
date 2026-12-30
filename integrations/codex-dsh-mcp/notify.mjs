@@ -1,16 +1,17 @@
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { notificationOf, waitJobs } from '../collab-core/wait-jobs.mjs';
+import { notificationOf, stallNotificationOf, waitJobs } from '../collab-core/wait-jobs.mjs';
 
 export const notifyTool = {
   name: 'collab_notify',
-  description: 'Register one completion notification in this Codex thread while connected. Timeout is silent.',
+  description: 'Follow jobs until terminal by default while connected. After stallMs without progress (default 3 minutes), send one read-only reminder per quiet period without stopping jobs. Zero disables reminders. Explicit timeout is silent.',
   inputSchema: {
     type: 'object', additionalProperties: false, required: ['jobIds'],
     properties: {
       jobIds: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, maxItems: 16 },
       mode: { type: 'string', enum: ['all', 'any'], default: 'all' },
-      timeoutMs: { type: 'integer', minimum: 1000, maximum: 1800000, default: 900000 },
+      timeoutMs: { type: 'integer', minimum: 0, maximum: 3600000, default: 0, description: '0 or 1000–3600000 ms' },
+      stallMs: { type: 'integer', minimum: 0, maximum: 1800000, default: 180000, description: '0 or 1000–1800000 ms' },
     },
   },
 };
@@ -33,7 +34,8 @@ export async function enqueueCodexNotification({ threadId, notifications, codexP
       throw fail('INVALID_INPUT');
     // Only the manual probe can supply free text. Job summaries come from the core projection.
     const probe = notifications.length === 1 && jobId === 'wakeup-probe' && state === 'completed';
-    if (!probe && summary !== notificationOf({ jobId, state }).summary) throw fail('INVALID_INPUT');
+    if (!probe && summary !== notificationOf(item).summary && summary !== stallNotificationOf(item)?.summary)
+      throw fail('INVALID_INPUT');
     return { jobId, state, summary };
   });
   codexPath ??= (await import('../acpx/runtime-paths.mjs')).resolveCodexLaunchPaths().codexPath;
@@ -44,11 +46,13 @@ export async function enqueueCodexNotification({ threadId, notifications, codexP
 export function createCodexNotifier({ reader, root, resolveCodexPath, enqueue = enqueueCodexNotification, maxActive = 32 }) {
   const lifetime = new AbortController();
   let active = 0;
-  async function register({ threadId, jobIds, mode = fields.mode.default, timeoutMs = fields.timeoutMs.default, signal }) {
+  async function register({ threadId, jobIds, mode = fields.mode.default, timeoutMs = fields.timeoutMs.default,
+    stallMs = fields.stallMs.default, signal }) {
     checkThread(threadId);
     if (!Array.isArray(jobIds) || !jobIds.length || jobIds.length > fields.jobIds.maxItems ||
         jobIds.some(id => typeof id !== 'string' || !id.trim()) || !fields.mode.enum.includes(mode) ||
-        !Number.isInteger(timeoutMs) || timeoutMs < fields.timeoutMs.minimum || timeoutMs > fields.timeoutMs.maximum)
+        Object.entries({ timeoutMs, stallMs }).some(([key, ms]) =>
+          !Number.isInteger(ms) || (ms !== 0 && ms < 1000) || ms > fields[key].maximum))
       throw fail('INVALID_INPUT');
     signal = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal;
     signal.throwIfAborted();
@@ -60,29 +64,43 @@ export function createCodexNotifier({ reader, root, resolveCodexPath, enqueue = 
         signal.throwIfAborted();
       }
       const codexPath = resolveCodexPath?.();
-      void deliver({ reader: { status: id => reader.status(id, threadId) }, root, jobIds, mode, timeoutMs, signal }, threadId, codexPath);
-      return { registered: true, jobIds, mode, timeoutMs };
+      const scoped = {
+        status: id => reader.status(id, threadId),
+        progress: reader.progress && (id => reader.progress(id, threadId)),
+      };
+      void deliver({ reader: scoped, root, jobIds, mode, timeoutMs, stallMs, signal }, threadId, codexPath);
+      return { registered: true, jobIds, mode, timeoutMs, stallMs };
     } catch (error) {
       active--;
       throw error;
     }
   }
   async function deliver(options, threadId, codexPath) {
-    const { signal } = options;
-    let stage = 'wait';
-    try {
-      const { timedOut, notifications } = await waitJobs(options);
-      if (signal.aborted || timedOut || !notifications.length) return;
+    const { signal, reader } = options;
+    async function send(batch, stall) {
       const confirmed = [];
-      for (const item of notifications) {
-        try { await options.reader.status(item.jobId); confirmed.push(item); } catch {}
+      for (const item of batch) {
+        if (signal.aborted) return;
+        try {
+          const job = await reader.status(item.jobId);
+          if (!stall || job.state === item.state) confirmed.push(item);
+        } catch {
+          if (!signal.aborted) console.error('collab_notify authorization check failed');
+        }
       }
       if (signal.aborted || !confirmed.length) return;
-      stage = 'queue';
-      await enqueue({ threadId, notifications: confirmed, codexPath, signal });
+      try {
+        await enqueue({ threadId, notifications: confirmed, codexPath, signal });
+      } catch {
+        // Child process errors may contain the command and payload.
+        if (!signal.aborted) console.error(stall ? 'collab_notify stall queue failed' : 'collab_notify queue failed');
+      }
+    }
+    try {
+      const result = await waitJobs({ ...options, onStall: batch => send(batch, true) });
+      if (!result.timedOut) await send(result.notifications, false);
     } catch {
-      // Child process errors may contain the command and payload.
-      if (!signal.aborted) console.error('collab_notify ' + stage + ' failed for ' + options.jobIds.join(','));
+      if (!signal.aborted) console.error('collab_notify wait failed');
     } finally {
       active--;
     }

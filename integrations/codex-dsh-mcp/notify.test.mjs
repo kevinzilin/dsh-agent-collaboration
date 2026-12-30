@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { setImmediate, setTimeout } from 'node:timers/promises';
-import { notificationOf } from '../collab-core/wait-jobs.mjs';
+import { notificationOf, stallNotificationOf } from '../collab-core/wait-jobs.mjs';
 import { createCodexNotifier, enqueueCodexNotification } from './notify.mjs';
 
 const threadId = randomUUID();
@@ -22,7 +22,9 @@ test('all sends only terminal projections in one shell-free queue invocation', {
     } }),
   });
   t.after(notifier.dispose);
-  assert.deepEqual(await notifier.register({ threadId, jobIds }), { registered: true, jobIds, mode: 'all', timeoutMs: 900000 });
+  assert.deepEqual(await notifier.register({ threadId, jobIds }), {
+    registered: true, jobIds, mode: 'all', timeoutMs: 0, stallMs: 180000,
+  });
   await done.promise;
   assert.equal(calls.length, 1);
   const [{ file, argv, options }] = calls;
@@ -32,13 +34,56 @@ test('all sends only terminal projections in one shell-free queue invocation', {
   assert.equal(options.windowsHide, true);
 });
 
-test('queue rejects invalid threads, nonterminal states and extra payload fields before launch', async () => {
+test('queue accepts only fixed reminders for pending jobs and rejects extra fields', async () => {
   const valid = notificationOf(jobs[0]);
+  const reminders = ['accepted', 'running', 'cancelling'].map(state => stallNotificationOf({ jobId: valid.jobId, state }));
+  await enqueueCodexNotification({ threadId, notifications: reminders, codexPath: 'fake',
+    execFile(file, argv, options, cb) { assert.deepEqual(JSON.parse(argv.at(-1)), reminders); cb(null); } });
   const send = (threadId, notifications) => enqueueCodexNotification({ threadId, notifications,
     codexPath: 'fake', execFile: () => assert.fail('unexpected launch') });
   await assert.rejects(send(threadId + ' --resume', [valid]), { code: 'THREAD_UNAVAILABLE' });
-  for (const bad of [[], [null], [{ ...valid, state: 'running' }], [{ ...valid, summary: 'private' }], [{ ...valid, cwd: 'private' }], [jobs[0]]])
+  for (const bad of [[], [null], [{ ...valid, state: 'running' }], [{ ...valid, summary: 'private' }],
+    [{ ...reminders[0], state: 'completed' }], [{ ...reminders[1], summary: 'private' }], [{ ...valid, cwd: 'private' }], [jobs[0]]])
     await assert.rejects(send(threadId, bad), { code: 'INVALID_INPUT' });
+});
+
+test('registration enforces zero or the allowed millisecond range', async t => {
+  const notifier = createCodexNotifier({ reader: { status: () => jobs[0] }, enqueue() {} });
+  t.after(notifier.dispose);
+  const args = { threadId, jobIds: [jobIds[0]] };
+  for (const [key, max] of [['timeoutMs', 3600000], ['stallMs', 1800000]]) {
+    for (const ms of [-1, 1, 999, 1000.5, max + 1, '1000'])
+      await assert.rejects(notifier.register({ ...args, [key]: ms }), { code: 'INVALID_INPUT' });
+    for (const ms of [0, 1000, max])
+      assert.equal((await notifier.register({ ...args, [key]: ms }))[key], ms);
+  }
+});
+
+test('failed stall delivery is redacted and cancellation still reaches the thread', { timeout: 10000 }, async t => {
+  const log = t.mock.method(console, 'error', () => {});
+  const jobId = jobIds[0], sent = [], done = Promise.withResolvers();
+  let state = 'running';
+  const reader = {
+    status: () => ({ jobId, state }),
+    progress(id, thread) {
+      assert.equal(thread, threadId);
+      return { job: { jobId: id, state }, eventCount: 1 };
+    },
+  };
+  const notifier = createCodexNotifier({ reader, async enqueue({ notifications }) {
+    sent.push(notifications);
+    if (state === 'running') {
+      state = 'cancelled';
+      throw Error('private command');
+    }
+    done.resolve();
+  } });
+  t.after(notifier.dispose);
+  await notifier.register({ threadId, jobIds: [jobId], stallMs: 1000 });
+  await done.promise;
+  assert.deepEqual(sent, [[stallNotificationOf({ jobId, state: 'running' })], [notificationOf({ jobId, state })]]);
+  assert.equal(log.mock.callCount(), 1);
+  assert.doesNotMatch(log.mock.calls[0].arguments.join(' '), /private/);
 });
 
 test('any reports only finished jobs, but all times out silently even with partial results', { timeout: 4000 }, async t => {

@@ -575,6 +575,10 @@ export function createCollaborationReader({ root, canAccess = () => true, source
       return { idle: true, channelId };
     },
     async status(jobId) { return observed(await store.read(jobId, { summary: true })); },
+    async progress(jobId) {
+      const snapshot = await store.read(jobId, { summary: true });
+      return { job: observed(snapshot), eventCount: snapshot.eventCount };
+    },
     async list({ limit = 50, offset = 0, authorize, cwd, projectsOnly = false, hostSessionId } = {}) {
       integer(offset, 0, 10000, 'offset');
       integer(limit, 1, 500, 'limit');
