@@ -23,7 +23,7 @@ enabled_tools = [
   "collab_access", "collab_inspect", "collab_check_workspace",
   "collab_open_monitor", "collab_app_snapshot", "collab_app_events",
   "delegate_to_dsh", "dsh_session", "delegate_to_antigravity", "antigravity_session",
-  "collab_status", "collab_events", "collab_wait", "collab_result", "collab_cancel",
+  "collab_status", "collab_events", "collab_wait", "collab_notify", "collab_result", "collab_cancel",
   "dsh_desktop_send", "dsh_desktop_status", "dsh_desktop_events", "dsh_desktop_result",
   "dsh_desktop_create_session", "dsh_desktop_creation_status", "dsh_desktop_list_created", "dsh_desktop_get_model", "dsh_desktop_set_model"
 ]

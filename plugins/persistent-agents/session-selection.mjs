@@ -19,8 +19,7 @@ function snapshot(state) {
   if (configOptions.filter(o => o.category === 'model' || o.id === 'model').length > 1 ||
       configOptions.filter(o => o.category === 'thought_level' || o.id === 'reasoning_effort' || o.id === 'thought_level').length > 1 ||
       (model && model === effort)) mismatch('Ambiguous native selection');
-  const legacy = state?.models?.currentModelId ?? state?.currentModelId;
-  if (model && legacy !== undefined && model.currentValue !== legacy) mismatch('Conflicting native model values');
+  const legacy = model ? undefined : state?.models?.currentModelId ?? state?.currentModelId;
   return { configOptions, model, effort, selection: {
     model: model?.currentValue ?? legacy, reasoningEffort: effort?.currentValue,
   } };

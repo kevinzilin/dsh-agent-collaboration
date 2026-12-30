@@ -57,9 +57,26 @@ test('reject unsupported choices, duplicate IDs, missing and inconsistent receip
   await assert.rejects(configureSelection({}, { configOptions: [model('a'), model('a')] }), mismatch);
   await assert.rejects(configureSelection({}, { configOptions: [model('a'), effort(undefined)] }), mismatch);
   for (const result of [undefined, {}, session, { configOptions: [model('b')] },
-    { configOptions: [model('b'), effort('low'), effort('low')] },
-    { configOptions: [model('b'), effort('low')], models: { currentModelId: 'a' } }]) {
+    { configOptions: [model('b'), effort('low'), effort('low')] }]) {
     await assert.rejects(configureSelection({ setOption: () => result }, session, { model: 'b' }), mismatch);
+  }
+});
+
+test('configOptions model is authoritative over compound legacy models.currentModelId', async () => {
+  for (const [id, modelId, level, currentModelId] of [
+    ['reasoning_effort', 'gpt-6.3-astra', 'medium', 'gpt-6.3-astra[medium]'],
+    ['thought_level', 'gemini-4-neon', 'high', 'gemini-4-neon-high'],
+  ]) {
+    const native = {
+      sessionId: 's',
+      models: { currentModelId },
+      configOptions: [
+        option('model', modelId, [modelId], 'model'),
+        option(id, level, [level], 'thought_level'),
+      ],
+    };
+    const result = await configureSelection({}, native);
+    assert.deepEqual(result.selection, { model: modelId, reasoningEffort: level });
   }
 });
 
