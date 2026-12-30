@@ -44,11 +44,53 @@ test('partial changes preserve the other setting and never invoke mode during co
   }
 });
 
-test('saved preferences are verified without replaying them', async () => {
-  const savedSelection = { model: 'a', reasoningEffort: 'low' };
-  assert.deepEqual((await configureSelection({}, session, { savedSelection })).selection, savedSelection);
-  for (const saved of [{ model: 'b' }, { reasoningEffort: 'high' }])
-    await assert.rejects(configureSelection({}, session, { savedSelection: saved }), mismatch);
+test('resume replays only changed preferences unless explicitly requested', async () => {
+  const low = { model: 'a', reasoningEffort: 'low' };
+  const high = { model: 'a', reasoningEffort: 'high' };
+  const both = { model: 'b', reasoningEffort: 'high' };
+  const raise = ['s', 'reasoning_effort', 'high'];
+  const switchModel = ['s', 'model', 'b'];
+  for (const [savedSelection, request, expected, controls] of [
+    [low, {}, low, []],
+    [high, {}, high, [raise]],
+    [high, high, high, [['s', 'model', 'a'], raise]],
+    [high, { model: 'a' }, high, [['s', 'model', 'a'], raise]],
+    [both, {}, both, [switchModel, raise]],
+    [high, { model: 'b' }, { model: 'b', reasoningEffort: 'low' }, [switchModel]],
+  ]) {
+    const calls = [];
+    const configOptions = structuredClone(session.configOptions);
+    const client = { setOption(...args) {
+      calls.push(args);
+      configOptions.find(o => o.id === args[1]).currentValue = args[2];
+      return { configOptions };
+    } };
+    const result = await configureSelection(client, session, { savedSelection, ...request });
+    assert.deepEqual(calls, controls);
+    assert.deepEqual(result.selection, expected);
+  }
+});
+
+test('model replay resets initially matching effort and triggers effort replay', async () => {
+  const loaded = { sessionId: 's', configOptions: [model('a'), effort('high')] };
+  const savedSelection = { model: 'b', reasoningEffort: 'high' };
+  const calls = [];
+  const client = { setOption(...args) {
+    calls.push(args);
+    const level = args[1] === 'model' ? 'medium' : args[2];
+    return { configOptions: [model('b'), option('reasoning_effort', level, ['medium', 'high'])] };
+  } };
+  const result = await configureSelection(client, loaded, { savedSelection });
+  assert.deepEqual(calls, [['s', 'model', 'b'], ['s', 'reasoning_effort', 'high']]);
+  assert.deepEqual(result.selection, savedSelection);
+});
+
+test('unadvertised, unconfirmed or failed replay is a configuration mismatch', async () => {
+  for (const savedSelection of [{ model: 'missing' }, { reasoningEffort: 'missing' }])
+    await assert.rejects(configureSelection({}, session, { savedSelection }), mismatch);
+  const savedSelection = { model: 'a', reasoningEffort: 'high' };
+  for (const setOption of [() => session, () => { throw Error('rejected'); }])
+    await assert.rejects(configureSelection({ setOption }, session, { savedSelection }), mismatch);
 });
 
 test('reject unsupported choices, duplicate IDs, missing and inconsistent receipts', async () => {

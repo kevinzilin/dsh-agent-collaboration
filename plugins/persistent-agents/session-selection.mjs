@@ -38,19 +38,26 @@ export async function configureSelection(client, session, {
   signal?.throwIfAborted();
   const { sessionId } = session;
   let current = snapshot(session);
-  verify(current, savedSelection);
-  const expected = { model: model ?? current.selection.model,
-    reasoningEffort: reasoningEffort ?? current.selection.reasoningEffort };
+  const targetModel = model ?? savedSelection?.model;
+  const targetEffort = reasoningEffort ?? (model === undefined || model === savedSelection?.model
+    ? savedSelection?.reasoningEffort : undefined);
+  const finalExpected = { model: targetModel ?? current.selection.model,
+    reasoningEffort: targetEffort ?? current.selection.reasoningEffort };
 
   // A model switch can replace the effort control and its entire catalog.
-  for (const [key, value] of [['model', model], ['effort', reasoningEffort]]) {
-    if (value === undefined) continue;
+  for (const [key, value, explicit] of [
+    ['model', targetModel, model !== undefined],
+    ['effort', targetEffort, reasoningEffort !== undefined],
+  ]) {
+    const selKey = key === 'model' ? 'model' : 'reasoningEffort';
+    if (value === undefined || (!explicit && current.selection[selKey] === value)) continue;
     const option = current[key];
     const legacy = key === 'model' && !option && Array.isArray(session.models?.availableModels) &&
       session.models.availableModels.some(m => m.modelId === value);
     if (!legacy && (!Array.isArray(option?.options) || !optionValues(option).some(o => o.value === value))) {
-      if (key === 'model') throw Object.assign(new Error('Model not advertised by backend'), { code: 'MODEL_UNSUPPORTED' });
-      mismatch('Reasoning effort not advertised for this model');
+      if (key === 'model' && explicit)
+        throw Object.assign(new Error('Model not advertised by backend'), { code: 'MODEL_UNSUPPORTED' });
+      mismatch(key === 'model' ? 'Model not advertised by backend' : 'Reasoning effort not advertised for this model');
     }
     let response;
     try {
@@ -62,8 +69,9 @@ export async function configureSelection(client, session, {
     signal?.throwIfAborted();
     current = snapshot(response);
     if (!legacy && current[key]?.id !== option.id) mismatch(`Missing native ${key} receipt`);
-    verify(current, key === 'model' && reasoningEffort !== undefined ? { model } : expected);
+    if (key === 'model') verify(current, targetEffort !== undefined ? { model: targetModel } : finalExpected);
   }
+  verify(current, finalExpected);
   if (backend === 'codex' && confirmMode) {
     const response = await confirmCodexMode({ permissions, signal,
       setMode: value => client.setOption(sessionId, 'mode', value) });

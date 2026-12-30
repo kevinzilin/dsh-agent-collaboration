@@ -154,6 +154,21 @@ test('configure persists native ID before controls; strict resume sends once aft
   assert.doesNotMatch(JSON.stringify([saved, result]), /PRIVATE/);
 });
 
+test('Codex replays saved effort before prompting when a fresh process loads local defaults', async t => {
+  const { input, deps, calls, writes, options, read } = await fixture(t);
+  await sendTurn({ ...input, executionConfig: { reasoningEffort: 'high' } }, deps);
+  assert.equal((await read()).selection.reasoningEffort, 'high');
+  options.find(o => o.id === 'reasoning_effort').currentValue = 'low';
+  calls.length = writes.length = 0;
+  const result = await sendTurn({ ...input, requestId: 'r2' }, deps);
+  assert.deepEqual(calls, ['spawn', 'initialize', 'session/load', 'session/set_config_option',
+    'session/set_config_option', 'session/prompt', 'retire']);
+  assert.equal(writes[2].configId, 'reasoning_effort');
+  assert.equal(writes[2].value, 'high');
+  assert.equal(result.text, 'answer token=[REDACTED] ok');
+  assert.equal((await read()).selection.reasoningEffort, 'high');
+});
+
 test('Antigravity first send uses one process, applies executionConfig and does not run Codex mode', async t => {
   const { input, deps, calls, writes } = await fixture(t);
   const result = await sendTurn({ ...input, backend: 'antigravity', executionConfig: { model: 'new', reasoningEffort: 'high' } }, deps);
